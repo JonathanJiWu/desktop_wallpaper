@@ -1,6 +1,6 @@
 """A stand-in for GitHub: serves the folders owner/repository/... below a directory.
 
-    python mock_github.py <directory> <port>
+    python mock_github.py <directory> <port> [seconds to wait before sending a file]
 
 Point the app at it with WALLPAPER_GITHUB_SERVER=http://127.0.0.1:<port>
 """
@@ -8,11 +8,13 @@ Point the app at it with WALLPAPER_GITHUB_SERVER=http://127.0.0.1:<port>
 import hashlib
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(sys.argv[1])
+DELAY = float(sys.argv[3]) if len(sys.argv) > 3 else 0
 
 
 def files(repository):
@@ -49,6 +51,7 @@ class GitHub(BaseHTTPRequestHandler):
             case ["api", "repos", owner, name, "git", "trees", _] if (ROOT / owner / name).is_dir():
                 status, content = 200, json.dumps(tree(ROOT / owner / name)).encode()
             case ["raw", owner, name, "c0ffee", *path] if (ROOT / owner / name).joinpath(*path).is_file():
+                time.sleep(DELAY)
                 status, content = 200, (ROOT / owner / name).joinpath(*path).read_bytes()
         self.send_response(status)
         self.send_header("Content-Length", str(len(content)))

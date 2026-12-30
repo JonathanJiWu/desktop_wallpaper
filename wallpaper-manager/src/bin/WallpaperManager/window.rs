@@ -354,10 +354,15 @@ impl Main {
         // From here on in units of 1/96 inch, whatever the screen.
         let units = |pixels: i32| pixels * 96 / self.dpi.get() as i32;
         let (width, height) = (units(area.right), units(area.bottom));
+        // All at once, and without copying pixels that may already belong to another control.
+        // SAFETY: plain calls with our own controls.
+        let batch = RefCell::new(unsafe { BeginDeferWindowPos(32) }.unwrap_or_default());
         let place = |id: i32, x: i32, y: i32, w: i32, h: i32| {
             let (x, y, w, h) = (self.scaled(x), self.scaled(y), self.scaled(w), self.scaled(h));
-            // SAFETY: moves one of our controls.
-            let _ = unsafe { MoveWindow(self.item(id), x, y, w, h, true) };
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+            // SAFETY: as above.
+            let result = unsafe { DeferWindowPos(*batch.borrow(), self.item(id), None, x, y, w, h, flags) };
+            *batch.borrow_mut() = result.unwrap_or_default();
         };
         const EDGE: i32 = 12;
         const GAP: i32 = 8;
@@ -380,12 +385,6 @@ impl Main {
         place(COLLECTIONS_HEADING, EDGE, EDGE, left, HEADING);
         place(COLLECTIONS, EDGE, list_top, left, list_height);
         row(&[(ADD, 84), (REFRESH, 85), (REMOVE, 85)], EDGE, buttons);
-        let list = self.item(COLLECTIONS);
-        let _ = unsafe { GetClientRect(list, &mut area) };
-        let count = self.scaled(92);
-        send(list, LVM_SETCOLUMNWIDTH, 0, (area.right - count) as isize);
-        send(list, LVM_SETCOLUMNWIDTH, 1, count as isize);
-
         let x = EDGE + left + EDGE;
         place(WALLPAPERS_HEADING, x, EDGE, width - x - EDGE, HEADING);
         place(WALLPAPERS, x, list_top, width - x - EDGE, list_height);
@@ -408,6 +407,15 @@ impl Main {
 
         place(STATUS, EDGE, status, width - 2 * EDGE - 84 - GAP, ROW);
         place(STOP, width - EDGE - 84, status, 84, ROW);
+        // SAFETY: as above.
+        let _ = unsafe { EndDeferWindowPos(batch.into_inner()) };
+
+        let list = self.item(COLLECTIONS);
+        // SAFETY: plain query.
+        let _ = unsafe { GetClientRect(list, &mut area) };
+        let count = self.scaled(92);
+        send(list, LVM_SETCOLUMNWIDTH, 0, (area.right - count) as isize);
+        send(list, LVM_SETCOLUMNWIDTH, 1, count as isize);
     }
 
     /// Shows how things stand on disk.
@@ -459,9 +467,13 @@ impl Main {
             let check = (1 + u32::from(collection.enabled)) << 12;
             ui::list_set_state(list, index, check, LVIS_STATEIMAGEMASK.0);
         }
-        // Keep the collection open that was, or show the first one.
+        // Open the collection that was just added. Otherwise stay where we are, or begin with
+        // the first one.
         let was_open = self.open.borrow().as_ref().map(|open| open.dir.clone());
-        let selected = rows.iter().position(|row| Some(&row.collection.dir) == was_open.as_ref()).unwrap_or(0);
+        let is_new = |row: &Row| self.rows.borrow().iter().all(|old| old.collection.dir != row.collection.dir);
+        let added = rows.iter().position(is_new).filter(|_| was_open.is_some());
+        let stay = || rows.iter().position(|row| Some(&row.collection.dir) == was_open.as_ref());
+        let selected = added.or_else(stay).unwrap_or(0);
         let open = rows.get(selected).map(|row| row.collection.clone());
         *self.open.borrow_mut() = open;
         *self.rows.borrow_mut() = rows;
@@ -770,12 +782,12 @@ impl Main {
             }
         }
         if let Some(text) = progress {
-            set_text(self.item(STATUS), &text);
             // Let new wallpapers appear while they are downloaded, but not too often.
             if self.last_look.get().is_none_or(|time| time.elapsed() > Duration::from_secs(1)) {
                 self.reload();
                 self.last_look.set(Some(Instant::now()));
             }
+            set_text(self.item(STATUS), &text);
         }
         if let Some(problem) = problem {
             ui::show_error(Some(self.window), &problem);
