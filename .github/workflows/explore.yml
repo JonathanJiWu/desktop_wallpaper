@@ -1,0 +1,113 @@
+# Temporary: why does the window's process outlive the window after Preview?
+name: Explore the test machines
+on:
+  push:
+    paths: ['.github/workflows/explore.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  explore:
+    runs-on: windows-11-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/tests/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: WallpaperManager-windows-x64
+          path: package
+          run-id: 52679684862
+          github-token: ${{ github.token }}
+      - name: Explore
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = (New-Item out -ItemType Directory -Force).FullName
+          function Note([string] $text) { Say $text }
+          function Say([string] $text) { $line = "$(Get-Date -Format HH:mm:ss.fff) $text"; Write-Host $line; Add-Content "$out\log.txt" $line }
+          . wallpaper-manager\tests\desktop.ps1
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) { [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false); Start-Sleep 4 }
+          Say "$page welcome pages"
+
+          # A collection with two pictures from the stand-in for GitHub
+          $pictures = "$out\github\octo\colors"
+          New-Item $pictures -ItemType Directory -Force | Out-Null
+          foreach ($color in 'Red', 'Blue') {
+              $bitmap = New-Object System.Drawing.Bitmap 1600, 900
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap); $graphics.Clear([System.Drawing.Color]::FromName($color))
+              $bitmap.Save("$pictures\$color.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp); $graphics.Dispose(); $bitmap.Dispose()
+          }
+          $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8099'
+          $server = Start-Process python -ArgumentList "wallpaper-manager\tests\mock_github.py `"$out\github`" 8099" -PassThru -WindowStyle Hidden
+          Start-Sleep 2
+          & powershell -NoProfile -ExecutionPolicy Bypass -File package\install.ps1 -Quiet
+          $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
+          Say (& "$programs\wallpaper.exe" add octo/colors)
+
+          function Get-Threads($process) {
+              $process.Refresh()
+              ($process.Threads | ForEach-Object { "$($_.Id):$($_.ThreadState)$(if ($_.ThreadState -eq 'Wait') { "/$($_.WaitReason)" })" }) -join ' '
+          }
+          # Seconds between Preview and closing the window; 0: without Preview
+          foreach ($pause in 0, 1, 5, 20, 1) {
+              Say "=== closing $pause s after Preview"
+              Start-Process "$programs\WallpaperManager.exe"
+              $window = Wait-Window WallpaperManagerWindow
+              Start-Sleep 3
+              $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+              Say "threads before: $(Get-Threads $process)"
+              if ($pause) {
+                  [Ui]::Press($window, 111, 0x24); Start-Sleep -Milliseconds 300
+                  [Ui]::Click($window, 113)
+                  Start-Sleep $pause
+              }
+              $middle = [Ui]::At($area.Width / 2, $area.Height / 2)
+              Say "in the middle: $([Ui]::Name($middle)); main window of the process: $($process.MainWindowHandle), ours: $window; threads: $(Get-Threads $process)"
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              $sent = $process.CloseMainWindow()
+              $gone = Wait-Until -Seconds 30 { [Ui]::Window('WallpaperManagerWindow') -eq 0 }
+              Say "close sent: $sent, window gone: $gone after $($watch.ElapsedMilliseconds) ms"
+              if (-not $process.WaitForExit(3000)) {
+                  Say "still alive after $($watch.ElapsedMilliseconds) ms: $(Get-Threads $process)"
+                  if ($pause -eq 5) {
+                      & rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump $process.Id "$out\hanging.dmp" full
+                      Start-Sleep 4
+                  }
+              }
+              $exited = $process.WaitForExit(60000)
+              Say "exited: $exited after $($watch.ElapsedMilliseconds) ms"
+              if (-not $exited) { $process | Stop-Process -Force }
+              if ($pause) {
+                  $viewers = @(Get-Process | Where-Object { $_.ProcessName -match 'Photo|OpenWith|mspaint' })
+                  Say "viewers: $(($viewers | ForEach-Object { "$($_.ProcessName) $($_.Id) parent $((Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").ParentProcessId)" }) -join ', '); ours was $($process.Id)"
+                  if ($pause -ne 1) {
+                      $viewers | Stop-Process -Force
+                      Start-Sleep 1
+                  }
+              }
+          }
+          # Who holds the folder of the program?
+          & "$programs\wallpaper.exe" exit
+          Start-Sleep 1
+          Set-Location C:\
+          Rename-Item $programs moved -ErrorVariable problem -ErrorAction SilentlyContinue
+          Say "renaming the program's folder while Photos is open: $(if ($problem) { $problem[0] } else { 'works' })"
+          Get-Process | Where-Object { $_.ProcessName -match 'Photo|OpenWith' } | Stop-Process -Force
+          Start-Sleep 1
+          if ($problem) {
+              Rename-Item $programs moved -ErrorVariable problem -ErrorAction SilentlyContinue
+              Say "and after it was closed: $(if ($problem) { $problem[0] } else { 'works' })"
+          }
+          Stop-Process $server
+          exit 0
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: explore
+          path: |
+            out/log.txt
+            out/hanging.dmp
