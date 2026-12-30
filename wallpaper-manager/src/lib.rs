@@ -15,5 +15,7 @@ pub mod sync;
 mod testing;
 pub mod text;
 pub mod url;
+#[cfg(windows)]
+pub mod win;
 
 pub use error::{Error, Result};

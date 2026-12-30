@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use crate::app::App;
 use crate::source::Source;
 use crate::store::{Collection, Mode};
-use crate::sync::{Event, Report};
-use crate::{Error, text};
+use crate::sync::{Event, LocalImage, Report};
+use crate::{Error, files, text};
 
 /// Name, arguments and purpose of every command. An empty name separates groups in the help.
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -330,11 +330,7 @@ fn list_wallpapers(app: &App, collection: &Collection, json: bool, out: &mut dyn
     let images = app.images(&settings, collection);
     if json {
         let folder = app.folder(&settings).join(&collection.dir);
-        let to_json = |image: &crate::sync::LocalImage| {
-            // Joined part by part so that Windows gets its own kind of slashes.
-            let file = image.path.split('/').fold(folder.clone(), |path, part| path.join(part));
-            json!({ "name": image.path, "bytes": image.size, "file": file })
-        };
+        let to_json = |image: &LocalImage| json!({ "name": image.path, "bytes": image.size, "file": files::join(&folder, &image.path) });
         return print_json(out, &images.iter().map(to_json).collect());
     }
     writeln!(out, "{}: {}", collection.name(), text::count(images.len(), "wallpaper"))?;

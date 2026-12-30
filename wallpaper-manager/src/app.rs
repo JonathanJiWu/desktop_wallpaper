@@ -218,9 +218,11 @@ impl App<'_> {
         if !folder.is_absolute() {
             return Err(Error::new("Give the full path of the folder, for example D:\\Wallpapers."));
         }
+        // Among other things, this gives a path like D:/Wallpapers the slashes Windows expects.
+        let folder = &std::path::absolute(folder).map_err(|error| files::cannot_save(folder, error))?;
         let settings = self.settings();
         let old = self.folder(&settings);
-        if folder == old {
+        if *folder == old {
             return Ok(());
         }
         let failed = |error| files::cannot_save(folder, error);
@@ -323,7 +325,7 @@ impl App<'_> {
     }
 
     fn apply(&self, settings: &Settings, state: &mut State, image: &str) -> Result<()> {
-        self.system.set_wallpaper(&self.folder(settings).join(image), settings.mode)?;
+        self.system.set_wallpaper(&files::join(&self.folder(settings), image), settings.mode)?;
         state.changed = self.system.now();
         state.problem = None;
         Ok(())
@@ -351,7 +353,7 @@ impl App<'_> {
 
     /// The file of the current wallpaper, if it still exists.
     pub fn current_file(&self, settings: &Settings, state: &State) -> Option<PathBuf> {
-        state.rotation.current().map(|image| self.folder(settings).join(image)).filter(|file| file.is_file())
+        state.rotation.current().map(|image| files::join(&self.folder(settings), image)).filter(|file| file.is_file())
     }
 
     /// Finds public wallpaper repositories on GitHub.

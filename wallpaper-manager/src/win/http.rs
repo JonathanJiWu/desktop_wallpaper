@@ -1,0 +1,272 @@
+use std::ffi::c_void;
+use std::io::{self, Read};
+use std::ptr;
+use std::sync::OnceLock;
+
+use windows::Win32::Networking::WinHttp::*;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::github::{Http, Response};
+use crate::{Error, Result};
+
+/// HTTP through WinHTTP, which brings the system's certificates and proxy settings with it.
+/// Costs nothing until the first request.
+#[derive(Default)]
+pub struct WinHttp {
+    session: OnceLock<Handle>,
+}
+
+/// A WinHTTP handle that is closed when no longer needed.
+struct Handle(*mut c_void);
+
+// SAFETY: WinHTTP handles may be used from any thread.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Handle {
+    fn new(handle: *mut c_void) -> Result<Handle> {
+        if handle.is_null() { Err(offline(windows::core::Error::from_thread())) } else { Ok(Handle(handle)) }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is valid and not used again.
+        let _ = unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+impl WinHttp {
+    fn session(&self) -> Result<*mut c_void> {
+        if self.session.get().is_none() {
+            // If two threads get here at once, one of the sessions is dropped.
+            let _ = self.session.set(open_session()?);
+        }
+        Ok(self.session.get().map_or(ptr::null_mut(), |session| session.0))
+    }
+}
+
+fn open_session() -> Result<Handle> {
+    let agent = HSTRING::from(concat!("WallpaperManager/", env!("CARGO_PKG_VERSION")));
+    // SAFETY: plain calls with valid arguments; the options are optional extras.
+    unsafe {
+        let session =
+            Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000).map_err(offline)?;
+        for (option, value) in [
+            (WINHTTP_OPTION_DECOMPRESSION, WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE),
+            (WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_PROTOCOL_FLAG_HTTP2),
+        ] {
+            let _ = WinHttpSetOption(Some(session.0), option, Some(&value.to_ne_bytes()));
+        }
+        Ok(session)
+    }
+}
+
+impl Http for WinHttp {
+    fn get(&self, address: &str, headers: &[(&str, &str)]) -> Result<Response> {
+        let (secure, host, port, path) = split(address).ok_or_else(|| Error::new(format!("Bad address: {address}")))?;
+        let headers: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+        let headers: Vec<u16> = headers.encode_utf16().collect();
+        let accept = [w!("*/*"), PCWSTR::null()];
+        // SAFETY: every pointer outlives the call it is passed to, and the handles stay open for
+        // as long as they are used.
+        unsafe {
+            let connection = Handle::new(WinHttpConnect(self.session()?, &HSTRING::from(host), port, 0))?;
+            let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+            let path = HSTRING::from(path);
+            let (method, none) = (w!("GET"), PCWSTR::null());
+            let request =
+                Handle::new(WinHttpOpenRequest(connection.0, method, &path, none, none, accept.as_ptr(), flags))?;
+            let headers = (!headers.is_empty()).then_some(headers.as_slice());
+            WinHttpSendRequest(request.0, headers, None, 0, 0, 0).map_err(offline)?;
+            WinHttpReceiveResponse(request.0, ptr::null_mut()).map_err(offline)?;
+
+            let mut lines = raw_headers(&request).into_iter();
+            // The first line is "HTTP/1.1 200 OK".
+            let status = lines.next().and_then(|line| line.split(' ').nth(1)?.parse().ok()).unwrap_or(0);
+            let headers =
+                lines.filter_map(|line| line.split_once(':').map(|(k, v)| (k.into(), v.trim().into()))).collect();
+            Ok(Response { status, headers, body: Box::new(Body { request, _connection: connection }) })
+        }
+    }
+}
+
+struct Body {
+    request: Handle,
+    _connection: Handle,
+}
+
+impl Read for Body {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut read = 0;
+        let size = buffer.len().try_into().unwrap_or(u32::MAX);
+        // SAFETY: the buffer is at least `size` bytes long.
+        unsafe { WinHttpReadData(self.request.0, buffer.as_mut_ptr().cast(), size, &mut read) }
+            .map_err(|error| io::Error::other(reason(&error)))?;
+        Ok(read as usize)
+    }
+}
+
+/// The status line and the headers.
+fn raw_headers(request: &Handle) -> Vec<String> {
+    let mut size = 0;
+    let mut query = |buffer: Option<*mut c_void>| {
+        // SAFETY: `size` says how large the buffer is; without one, the call only reports the size.
+        unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                PCWSTR::null(),
+                buffer,
+                &mut size,
+                ptr::null_mut(),
+            )
+        }
+        .is_ok()
+        .then_some(size as usize)
+        .ok_or(size as usize)
+    };
+    let mut text = vec![0u16; query(None).unwrap_or_else(|size| size).div_ceil(2)];
+    match query(Some(text.as_mut_ptr().cast())) {
+        Ok(size) => String::from_utf16_lossy(&text[..size / 2]).lines().map(Into::into).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Takes `https://host:port/path` apart.
+fn split(address: &str) -> Option<(bool, &str, u16, &str)> {
+    let (scheme, rest) = address.split_once("://")?;
+    let secure = match scheme {
+        "https" => true,
+        "http" => false,
+        _ => return None,
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    match host.split_once(':') {
+        Some((host, port)) => Some((secure, host, port.parse().ok()?, path)),
+        None => Some((secure, host, if secure { 443 } else { 80 }, path)),
+    }
+}
+
+fn offline(error: windows::core::Error) -> Error {
+    Error::Offline(reason(&error))
+}
+
+/// Windows has no texts for the errors of WinHTTP.
+fn reason(error: &windows::core::Error) -> String {
+    // The low half of the code is the original error number.
+    match error.code().0 as u32 & 0xFFFF {
+        12002 => "it took too long to answer".into(),
+        12007 => "its name couldn't be looked up".into(),
+        12029 => "it was impossible to connect".into(),
+        12030 | 12152 => "the connection broke".into(),
+        12175 | 12037 | 12038 | 12045 | 12157 => "the secure connection failed".into(),
+        code => format!("error {code}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    use super::*;
+
+    /// Answers one connection per reply and returns the requests it got.
+    fn serve(replies: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let answer = |reply: Vec<u8>| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let request: Vec<_> = lines.map_while(|line| line.ok().filter(|line| !line.is_empty())).collect();
+                stream.write_all(&reply).unwrap();
+                request.join("\n")
+            };
+            replies.into_iter().map(answer).collect()
+        });
+        (address, handle)
+    }
+
+    fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n", body.len());
+        [head.as_bytes(), body].concat()
+    }
+
+    #[test]
+    fn fetches_status_headers_and_a_large_body() {
+        let body: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        let (address, server) = serve(vec![reply("200 OK", "X-RateLimit-Remaining: 42\r\n", &body)]);
+        let http = WinHttp::default();
+        let mut response =
+            http.get(&format!("{address}/a%20b.png?x=1&y=2"), &[("Authorization", "Bearer secret")]).unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.headers.contains(&("X-RateLimit-Remaining".into(), "42".into())), "{:?}", response.headers);
+        let mut received = Vec::new();
+        response.body.read_to_end(&mut received).unwrap();
+        assert!(received == body, "{} bytes", received.len());
+
+        let request = &server.join().unwrap()[0];
+        assert!(request.starts_with("GET /a%20b.png?x=1&y=2 HTTP/1.1"), "{request}");
+        assert!(
+            request.contains("Authorization: Bearer secret") && request.contains("User-Agent: WallpaperManager/"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn error_pages_are_answers_too() {
+        let (address, _server) = serve(vec![reply("404 Not Found", "", b"nope")]);
+        let response = WinHttp::default().get(&format!("{address}/x"), &[]).unwrap();
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn redirects_are_followed() {
+        let (target, _server) = serve(vec![reply("200 OK", "", b"here")]);
+        let (address, _redirect) =
+            serve(vec![reply("301 Moved Permanently", &format!("Location: {target}/new\r\n"), b"")]);
+        let mut response = WinHttp::default().get(&format!("{address}/old"), &[]).unwrap();
+        let mut body = String::new();
+        response.body.read_to_string(&mut body).unwrap();
+        assert_eq!((response.status, body.as_str()), (200, "here"));
+    }
+
+    #[test]
+    fn a_dead_server_counts_as_offline() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let error = WinHttp::default().get(&format!("http://127.0.0.1:{port}/"), &[]).err().unwrap();
+        assert!(matches!(&error, Error::Offline(why) if why.contains("connect")), "{error}");
+        let error = WinHttp::default().get("http://does-not-exist.invalid/", &[]).err().unwrap();
+        assert!(matches!(&error, Error::Offline(_)), "{error}");
+    }
+
+    #[test]
+    fn a_connection_that_breaks_never_looks_like_a_complete_file() {
+        let mut cut = reply("200 OK", "", &[7; 100_000]);
+        cut.truncate(50_000);
+        let (address, _server) = serve(vec![cut]);
+        let mut response = WinHttp::default().get(&address, &[]).unwrap();
+        let mut body = Vec::new();
+        assert!(response.body.read_to_end(&mut body).is_err() || body.len() < 100_000);
+    }
+
+    #[test]
+    fn several_downloads_can_run_at_once() {
+        let http = WinHttp::default();
+        thread::scope(|scope| {
+            for n in 0..4u8 {
+                let http = &http;
+                scope.spawn(move || {
+                    let (address, _server) = serve(vec![reply("200 OK", "", &vec![n; 200_000])]);
+                    let mut body = Vec::new();
+                    http.get(&address, &[]).unwrap().body.read_to_end(&mut body).unwrap();
+                    assert!(body == vec![n; 200_000]);
+                });
+            }
+        });
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -10,6 +10,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{Error, Result};
+
+/// Joins a relative path with forward slashes, using the kind of slashes the system prefers.
+pub fn join(folder: &Path, relative: &str) -> PathBuf {
+    relative.split('/').fold(folder.into(), |path, part| path.join(part))
+}
 
 /// None if the file is missing or can't be understood.
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -42,9 +47,10 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// Moves a folder, also to another drive, merging it into what may already be there.
+/// Moves a folder, also to another drive, merging it into a folder that may already be there.
 pub fn move_tree(from: &Path, to: &Path) -> io::Result<()> {
-    if !from.exists() || fs::rename(from, to).is_ok() {
+    // Windows would happily let the folder replace a file of that name.
+    if !from.exists() || (!to.exists() && fs::rename(from, to).is_ok()) {
         return Ok(());
     }
     if !from.is_dir() {

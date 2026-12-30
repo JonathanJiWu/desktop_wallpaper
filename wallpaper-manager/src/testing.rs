@@ -157,6 +157,11 @@ pub struct FakeSystem {
 
 impl System for FakeSystem {
     fn set_wallpaper(&self, image: &Path, mode: Mode) -> Result<()> {
+        assert!(
+            !cfg!(windows) || !image.to_string_lossy().contains('/'),
+            "Windows needs backslashes: {}",
+            image.display()
+        );
         if !image.is_file() || self.broken.lock().unwrap().iter().any(|text| image.to_string_lossy().contains(text)) {
             return Err(Error::new("Windows can't show this image."));
         }
