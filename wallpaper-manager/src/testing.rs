@@ -55,7 +55,16 @@ impl FakeHttp {
 
     /// Lets the connection break once before the reply that was already prepared.
     pub fn break_once(&self, address: &str, start: &[u8]) {
-        self.replies.lock().unwrap().get_mut(address).unwrap().insert(0, Reply::Broken(start.into()));
+        self.push_first(address, Reply::Broken(start.into()));
+    }
+
+    /// Refuses once before the reply that was already prepared.
+    pub fn refuse_once(&self, address: &str) {
+        self.push_first(address, Reply::Answer { status: 404, headers: vec![], body: vec![] });
+    }
+
+    fn push_first(&self, address: &str, reply: Reply) {
+        self.replies.lock().unwrap().get_mut(address).unwrap().insert(0, reply);
     }
 
     pub fn offline(&self, address: &str) {

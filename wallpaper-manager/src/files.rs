@@ -60,6 +60,16 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     patiently(|| fs::rename(from, to))
 }
 
+/// Deletes a file, if it is there.
+pub fn delete(path: &Path) -> Result<()> {
+    match patiently(|| fs::remove_file(path)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(Error::new(format!("Can't delete {}: {error}", path.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Tries for up to a second. Virus scanners and backup programs like to hold files for a moment,
 /// during which Windows refuses to open or replace them.
 fn patiently<T>(action: impl Fn() -> io::Result<T>) -> io::Result<T> {

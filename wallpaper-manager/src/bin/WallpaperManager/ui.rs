@@ -3,6 +3,7 @@
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::thread;
 
 use wallpaper_manager::win::Com;
 use windows::Win32::Foundation::*;
@@ -289,9 +290,15 @@ impl Drop for Fonts {
     }
 }
 
-pub fn open(window: HWND, what: &str) {
-    // SAFETY: the strings outlive the call.
-    unsafe { ShellExecuteW(Some(window), w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
+/// Opens a file, a folder or a link in the program that Windows uses for it. The window doesn't
+/// wait for that: it can take long, for example if Windows has to ask for a program first.
+pub fn open(what: &str) {
+    let what = HSTRING::from(what);
+    thread::spawn(move || {
+        let _com = Com::new();
+        // SAFETY: COM is initialised, and the strings outlive the call.
+        unsafe { ShellExecuteW(None, w!("open"), &what, None, None, SW_SHOWNORMAL) };
+    });
 }
 
 /// Lets the user choose a folder. None if they change their mind.

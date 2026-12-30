@@ -637,12 +637,12 @@ impl Main {
             }
             (PREVIEW, BN_CLICKED) => {
                 if let Some(image) = self.selected_image() {
-                    ui::open(self.window, &app.file(&app.settings(), &image).display().to_string());
+                    ui::open(&app.file(&app.settings(), &image).display().to_string());
                 }
             }
             (OPEN_FOLDER, BN_CLICKED) => {
                 if let Some(open) = open {
-                    ui::open(self.window, &app.folder(&app.settings()).join(open.dir).display().to_string());
+                    ui::open(&app.folder(&app.settings()).join(open.dir).display().to_string());
                 }
             }
             (TOGGLE, BN_CLICKED) => {

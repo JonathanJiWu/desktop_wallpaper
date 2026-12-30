@@ -112,13 +112,23 @@ impl Entry {
 
 struct Plan {
     keep: Manifest,
-    download: Vec<(RemoteImage, String)>,
-    stale: Vec<String>,
+    download: Vec<Order>,
+    /// Images that are gone from the repository, by id.
+    stale: Vec<(String, Entry)>,
     total: usize,
     left_out: usize,
     /// Bytes to download, and of everything chosen, as far as known.
     to_download: u64,
     size: u64,
+}
+
+/// An image to download, and where to.
+struct Order {
+    image: RemoteImage,
+    file: String,
+    /// The version it replaces, by id. That one stays on record until then: if the download
+    /// fails, nobody would know any more whose file it is.
+    old: Option<(String, Entry)>,
 }
 
 enum Outcome {
@@ -146,21 +156,25 @@ impl Job<'_> {
         let manifest_path = self.dir.join(MANIFEST);
         let before: Manifest = files::read_json_or_default(&manifest_path)?;
 
-        let plan = self.plan(listing.images, &before);
-        for file in &plan.stale {
-            delete(self.dir, file);
+        let mut plan = self.plan(listing.images, &before);
+        let mut removed = 0;
+        for (id, entry) in plan.stale {
+            if delete(self.dir, &entry.file).is_ok() {
+                removed += 1;
+            } else {
+                // Some program is using it, so leave it to the next refresh.
+                plan.keep.images.insert(id, entry);
+            }
+        }
+        for order in &plan.download {
+            plan.keep.images.extend(order.old.clone());
         }
         let count = plan.download.len();
         (self.on_event)(Event::Found { total: plan.total, to_download: count, bytes: plan.to_download });
 
         let progress = Mutex::new(Progress {
             manifest: plan.keep,
-            report: Report {
-                total: plan.total,
-                removed: plan.stale.len(),
-                left_out: plan.left_out,
-                ..Report::default()
-            },
+            report: Report { total: plan.total, removed, left_out: plan.left_out, ..Report::default() },
             bytes: 0,
             saved: Instant::now(),
         });
@@ -175,22 +189,25 @@ impl Job<'_> {
                 let (progress, room, next, stop, full) = (&progress, &room, &next, &stop, &full);
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) && !self.cancelled() {
-                        let Some((image, file)) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                        let result = self.download(commit, image, file, &part, room);
+                        let Some(order) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        let result = self.download(commit, order, &part, room);
 
                         let mut progress = progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         match result {
                             Ok(Outcome::Saved(entry)) => {
                                 progress.report.downloaded += 1;
                                 progress.bytes += entry.size;
-                                progress.manifest.images.insert(image.sha.clone(), entry);
+                                if let Some((id, _)) = &order.old {
+                                    progress.manifest.images.remove(id);
+                                }
+                                progress.manifest.images.insert(order.image.sha.clone(), entry);
                                 if progress.saved.elapsed() > Duration::from_secs(10) {
                                     let _ = files::write_json(&self.dir.join(MANIFEST), &progress.manifest);
                                     progress.saved = Instant::now();
                                 }
                             }
                             Ok(Outcome::NotAnImage) => {
-                                progress.manifest.not_images.insert(image.sha.clone());
+                                progress.manifest.not_images.insert(order.image.sha.clone());
                                 progress.report.skipped += 1;
                                 progress.report.total -= 1;
                             }
@@ -259,11 +276,11 @@ impl Job<'_> {
         }
 
         // Files the program may replace or delete: those it has downloaded and nobody has edited.
-        let own: HashMap<_, _> = before
+        let mut own: HashMap<_, _> = before
             .images
             .iter()
             .filter(|(id, entry)| entry.is_untouched(self.dir, id))
-            .map(|(_, entry)| (entry.file.to_lowercase(), entry))
+            .map(|(id, entry)| (entry.file.to_lowercase(), (id.clone(), entry.clone())))
             .collect();
         let mut taken: HashSet<_> = keep.images.values().map(|entry| entry.file.to_lowercase()).collect();
         let mut download = Vec::new();
@@ -271,9 +288,9 @@ impl Job<'_> {
             let within = image.path.strip_prefix(&self.source.folder).unwrap_or(&image.path).trim_start_matches('/');
             loop {
                 let file = unique_local_path(within, &image.sha, &mut taken);
-                let own_file = own.contains_key(&file.to_lowercase());
-                let Some(entry) = Entry::of(self.dir, &file).filter(|_| !own_file) else {
-                    download.push((image, file));
+                let old = own.remove(&file.to_lowercase());
+                let Some(entry) = Entry::of(self.dir, &file).filter(|_| old.is_none()) else {
+                    download.push(Order { image, file, old });
                     break;
                 };
                 // Downloaded by a run that was interrupted before it could take note?
@@ -285,18 +302,16 @@ impl Job<'_> {
             }
         }
 
-        let stale =
-            own.values().filter(|entry| !taken.contains(&entry.file.to_lowercase())).map(|entry| entry.file.clone());
         Plan {
-            stale: stale.collect(),
+            stale: own.into_iter().filter(|(name, _)| !taken.contains(name)).map(|(_, old)| old).collect(),
             total,
             left_out: total - keep.images.len() - download.len(),
-            to_download: download.iter().map(|(image, _)| image.size).sum(),
+            to_download: download.iter().map(|order| order.image.size).sum(),
             size: keep
                 .images
                 .values()
                 .map(|entry| entry.size)
-                .chain(download.iter().map(|(image, _)| image.size))
+                .chain(download.iter().map(|order| order.image.size))
                 .sum(),
             keep,
             download,
@@ -305,31 +320,18 @@ impl Job<'_> {
 
     /// Downloads an image. If the connection breaks, it is given a few more chances, because a
     /// long download shouldn't end with the first hiccup.
-    fn download(
-        &self,
-        commit: &str,
-        image: &RemoteImage,
-        file: &str,
-        part: &Path,
-        room: &AtomicI64,
-    ) -> Result<Outcome> {
+    fn download(&self, commit: &str, order: &Order, part: &Path, room: &AtomicI64) -> Result<Outcome> {
         for attempt in 1..3 {
-            match self.try_download(commit, image, file, part, room) {
+            match self.try_download(commit, order, part, room) {
                 Err(Error::Offline(_)) if !self.cancelled() => thread::sleep(self.github.retry_delay * attempt),
                 result => return result,
             }
         }
-        self.try_download(commit, image, file, part, room)
+        self.try_download(commit, order, part, room)
     }
 
-    fn try_download(
-        &self,
-        commit: &str,
-        image: &RemoteImage,
-        file: &str,
-        part: &Path,
-        room: &AtomicI64,
-    ) -> Result<Outcome> {
+    fn try_download(&self, commit: &str, order: &Order, part: &Path, room: &AtomicI64) -> Result<Outcome> {
+        let image = &order.image;
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let mut download = self.github.open(self.source, commit, image).map_err(|error| match error {
             Error::Other(problem) => about(&problem),
@@ -339,7 +341,7 @@ impl Job<'_> {
         if room.fetch_sub(extra, Ordering::Relaxed) < extra {
             return Ok(Outcome::NoRoom);
         }
-        let result = self.save(&mut download, image, file, part);
+        let result = self.save(&mut download, order, part);
         if !matches!(result, Ok(Outcome::Saved(_))) {
             room.fetch_add(extra, Ordering::Relaxed);
         }
@@ -347,7 +349,8 @@ impl Job<'_> {
     }
 
     /// Writes a download to its place, but only once it has proved to be complete.
-    fn save(&self, download: &mut Download, image: &RemoteImage, file: &str, part: &Path) -> Result<Outcome> {
+    fn save(&self, download: &mut Download, order: &Order, part: &Path) -> Result<Outcome> {
+        let Order { image, file, old } = order;
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let lost = |error: std::io::Error| Error::Offline(error.to_string());
         let mut start = Vec::new();
@@ -382,6 +385,10 @@ impl Job<'_> {
             return Ok(Outcome::NotAnImage);
         }
 
+        let is_ours = old.as_ref().is_some_and(|(id, entry)| entry.is_untouched(self.dir, id));
+        if !is_ours && Entry::of(self.dir, file).is_some() {
+            return Err(about("this file was changed during the download, so it stays as it is."));
+        }
         let target = self.dir.join(file);
         fs::create_dir_all(target.parent().unwrap_or(self.dir))
             .and_then(|()| files::replace(part, &target))
@@ -413,7 +420,8 @@ pub fn scan(dir: &Path) -> Vec<LocalImage> {
     images
 }
 
-/// Deletes what was downloaded. Files that came from elsewhere or were edited stay.
+/// Deletes what was downloaded. Files that came from elsewhere or were edited stay. If one can't
+/// be deleted, everything that is left stays on record for another attempt.
 pub fn remove(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -421,12 +429,12 @@ pub fn remove(dir: &Path) -> Result<()> {
     let lock = lock(dir)?;
     let manifest: Manifest = files::read_json_or_default(&dir.join(MANIFEST))?;
     for (_, entry) in manifest.images.iter().filter(|(id, entry)| entry.is_untouched(dir, id)) {
-        delete(dir, &entry.file);
+        delete(dir, &entry.file)?;
     }
     delete_partial_downloads(dir);
-    delete(dir, MANIFEST);
+    delete(dir, MANIFEST)?;
     drop(lock);
-    delete(dir, LOCK);
+    let _ = delete(dir, LOCK);
     delete_empty_folders(dir);
     Ok(())
 }
@@ -453,7 +461,7 @@ fn part_name(worker: usize) -> String {
 /// These are left behind only when a download was interrupted.
 fn delete_partial_downloads(dir: &Path) {
     for worker in 0..WORKERS {
-        delete(dir, &part_name(worker));
+        let _ = delete(dir, &part_name(worker));
     }
 }
 
@@ -468,14 +476,15 @@ fn delete_empty_folders(dir: &Path) {
 }
 
 /// Deletes a file and the folders this leaves empty.
-fn delete(dir: &Path, file: &str) {
-    let path = dir.join(file);
-    let _ = fs::remove_file(&path);
+fn delete(dir: &Path, file: &str) -> Result<()> {
+    let path = files::join(dir, file);
+    files::delete(&path)?;
     for folder in path.ancestors().skip(1).take_while(|folder| *folder != dir) {
         if fs::remove_dir(folder).is_err() {
             break;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -755,6 +764,85 @@ mod tests {
 
         remove(fixture.dir.path()).unwrap();
         assert_eq!(fixture.dir.files(), ["a.png".to_string()].into());
+    }
+
+    #[test]
+    fn an_unfinished_refresh_of_changed_images_leaves_no_old_versions_behind() {
+        // As when someone has compressed all images anew.
+        for stopped in [true, false] {
+            let fixture = Fixture::new();
+            fixture.publish(&many(20));
+            fixture.sync().unwrap();
+            let mut newer = many(20);
+            for (n, (_, body)) in newer.iter_mut().enumerate() {
+                *body = image(100 + n, 3000);
+            }
+            fixture.publish(&newer);
+            let cancel = AtomicBool::new(false);
+            if stopped {
+                let stop = |event| cancel.store(matches!(event, Event::Progress { .. }), Ordering::Relaxed);
+                assert!(fixture.sync_with(&stop, &cancel).unwrap().cancelled);
+            } else {
+                fixture.http.refuse_once("raw/octo/walls/c0ffee/007.png");
+                assert_eq!(fixture.sync().unwrap().failed, 1);
+            }
+            assert_eq!(fixture.images().len(), 20);
+
+            fixture.publish(&newer);
+            fixture.sync().unwrap();
+            assert_eq!(fixture.images().len(), 20);
+            assert_eq!(fixture.read("007.png"), image(107, 3000));
+            remove(fixture.dir.path()).unwrap();
+            assert!(!fixture.dir.path().exists());
+        }
+    }
+
+    #[test]
+    fn what_the_user_does_during_a_refresh_is_respected() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000))]);
+        fixture.sync().unwrap();
+        fixture.publish(&[("a.png", image(2, 2000)), ("b.png", image(3, 2000))]);
+        let edit = |event| {
+            if matches!(event, Event::Found { .. }) {
+                std::fs::write(fixture.dir.path().join("a.png"), "mine").unwrap();
+                std::fs::write(fixture.dir.path().join("b.png"), "mine, too").unwrap();
+            }
+        };
+        let report = fixture.sync_with(&edit, &AtomicBool::new(false)).unwrap();
+        assert_eq!((report.downloaded, report.failed), (0, 2));
+
+        // The next refresh finds other names for the images.
+        assert_eq!(fixture.sync().unwrap().downloaded, 2);
+        assert_eq!(fixture.images().len(), 4);
+        remove(fixture.dir.path()).unwrap();
+        assert_eq!(fixture.dir.files(), ["a.png".to_string(), "b.png".to_string()].into());
+        assert_eq!((fixture.read("a.png"), fixture.read("b.png")), (b"mine".to_vec(), b"mine, too".to_vec()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_in_use_is_deleted_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = Fixture::new();
+        fixture.publish(&many(2));
+        fixture.sync().unwrap();
+        // Like a program that lets others read what it shows, but not delete it.
+        let show = |file| File::options().read(true).share_mode(1).open(fixture.dir.path().join(file)).unwrap();
+
+        fixture.publish(&many(1));
+        let shown = show("001.png");
+        assert_eq!(fixture.sync().unwrap(), Report { total: 1, ..Report::default() });
+        drop(shown);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 1, removed: 1, ..Report::default() });
+
+        let shown = show("000.png");
+        let problem = remove(fixture.dir.path()).unwrap_err().to_string();
+        assert!(problem.contains("000.png"), "{problem}");
+        drop(shown);
+        remove(fixture.dir.path()).unwrap();
+        assert!(!fixture.dir.path().exists());
     }
 
     #[test]

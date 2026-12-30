@@ -190,7 +190,7 @@ impl Dialog {
             (SEARCH, BN_CLICKED) => self.start_search(&text_of(self.item(LINK))),
             (VISIT, BN_CLICKED) => {
                 if let Some(source) = self.link().and_then(|link| Source::parse(&link).ok()) {
-                    ui::open(self.window, &source.url());
+                    ui::open(&source.url());
                 }
             }
             (CANCEL, BN_CLICKED) => self.done.set(true),
