@@ -1,0 +1,121 @@
+# Temporary: looks at GitHub's test machines. Why has the one with Windows 11 no taskbar?
+name: Explore the test machines
+on:
+  push:
+    paths: ['.github/workflows/explore.yml']
+permissions:
+  contents: read
+jobs:
+  explore:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Explore
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = (New-Item out -ItemType Directory -Force).FullName
+          function Say([string] $text) { Write-Host $text; Add-Content "$out\log.txt" $text }
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          Add-Type @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Look {
+              delegate bool Visit(IntPtr window, IntPtr extra);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr extra);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int size);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+              [StructLayout(LayoutKind.Sequential)] struct Place { public int Left, Top, Right, Bottom; }
+              [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Place place);
+              [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string name, string title);
+              public static bool TaskbarVisible { get { return IsWindowVisible(FindWindow("Shell_TrayWnd", null)); } }
+              public static string[] Windows() {
+                  List<string> all = new List<string>();
+                  EnumWindows((window, extra) => {
+                      StringBuilder name = new StringBuilder(200), title = new StringBuilder(200);
+                      GetClassName(window, name, 200); GetWindowText(window, title, 200);
+                      uint process; GetWindowThreadProcessId(window, out process);
+                      Place p; GetWindowRect(window, out p);
+                      all.Add((IsWindowVisible(window) ? "shown  " : "hidden ") + name + " '" + title + "' " + process + " " + p.Left + "," + p.Top + "-" + p.Right + "," + p.Bottom);
+                      return true;
+                  }, IntPtr.Zero);
+                  return all.ToArray();
+              }
+          }
+          '@
+          function Look([string] $name) {
+              Say "=== $name"
+              Say "Taskbar window: $([Look]::FindWindow('Shell_TrayWnd', $null)), visible: $([Look]::TaskbarVisible)"
+              [Look]::Windows() | Where-Object { $_ -like 'shown*' -or $_ -match 'Tray|OOBE|Oobe' } | ForEach-Object { Say "  $_" }
+              $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($picture)
+              $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+              $picture.Save("$out\$name.png"); $graphics.Dispose(); $picture.Dispose()
+          }
+          function Processes { (Get-Process | Sort-Object ProcessName | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ' ' }
+          function Restart-Explorer { Stop-Process -Name explorer -Force; Start-Sleep 3; if (-not (Get-Process explorer -ErrorAction Ignore)) { Start-Process explorer }; Start-Sleep 10 }
+
+          Look '0-before'
+          Say (Processes)
+          foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE', 'HKLM:\SYSTEM\Setup', 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',
+                  'HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudExperienceHost', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy') {
+              Say "--- $key"
+              $values = Get-ItemProperty $key -ErrorAction Ignore
+              if ($values) { $values.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' -and $_.Name -notmatch 'Password' } | ForEach-Object { Say "  $($_.Name) = $($_.Value)" } }
+          }
+
+          if (-not [Look]::TaskbarVisible) {
+              $oobe = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE'
+              foreach ($name in 'SkipUserOOBE', 'SkipMachineOOBE', 'PrivacyConsentStatus') { New-ItemProperty $oobe $name -Value 1 -PropertyType DWord -Force | Out-Null }
+              Remove-ItemProperty $oobe LaunchUserOOBE -ErrorAction Ignore
+              New-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Force | New-ItemProperty -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
+              Get-Process UserOOBEBroker, CloudExperienceHostBroker, WWAHost, msoobe, oobeldr, FirstLogonAnim -ErrorAction Ignore | ForEach-Object { Say "Ending $($_.ProcessName)"; $_ | Stop-Process -Force }
+              Restart-Explorer
+              Look '1-welcome-ended'
+          }
+          if (-not [Look]::TaskbarVisible) {
+              Get-Process sihost, ShellExperienceHost, StartMenuExperienceHost, ShellHost, UserOOBEBroker, WWAHost -ErrorAction Ignore | ForEach-Object { Say "Ending $($_.ProcessName)"; $_ | Stop-Process -Force }
+              Restart-Explorer
+              Look '2-shell-restarted'
+          }
+          if (-not [Look]::TaskbarVisible) {
+              [Look]::ShowWindow([Look]::FindWindow('Shell_TrayWnd', $null), 5) | Out-Null
+              Start-Sleep 3
+              Look '3-taskbar-shown'
+          }
+          Say (Processes)
+
+          # What does opening a picture do, first as it is, then with a program for it?
+          $file = "$out\test.bmp"
+          $picture = New-Object System.Drawing.Bitmap 100, 100; $picture.Save($file, [System.Drawing.Imaging.ImageFormat]::Bmp); $picture.Dispose()
+          foreach ($key in 'HKCU:\Software\Classes\.bmp', 'HKLM:\SOFTWARE\Classes\.bmp', 'HKLM:\SOFTWARE\Classes\Paint.Picture\shell\open\command', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.bmp\UserChoice') {
+              Say "$key = $((Get-Item $key -ErrorAction Ignore | ForEach-Object { $_.GetValue('') }))"
+          }
+          $known = (Get-Process).Id
+          $job = Start-Job { param($file) Start-Process $file } -ArgumentList $file
+          Start-Sleep 15
+          Say "Opening it as it is: $($job.State), new processes: $((Get-Process | Where-Object { $_.Id -notin $known } | ForEach-Object ProcessName) -join ', ')"
+          Look '4-picture-opened'
+          Get-Process OpenWith -ErrorAction Ignore | Stop-Process -Force
+          New-Item 'HKCU:\Software\Classes\WallpaperTest\shell\open\command' -Force | Set-ItemProperty -Name '(default)' -Value "cmd /c echo %1> `"$out\opened.txt`""
+          New-Item 'HKCU:\Software\Classes\.bmp' -Force | Set-ItemProperty -Name '(default)' -Value WallpaperTest
+          $job = Start-Job { param($file) Start-Process $file } -ArgumentList $file
+          Start-Sleep 10
+          Say "Opening it with a program for it: $($job.State), result: $(Get-Content "$out\opened.txt" -ErrorAction Ignore)"
+          Look '5-picture-opened-again'
+          exit 0
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: explore-${{ matrix.os }}
+          path: out
