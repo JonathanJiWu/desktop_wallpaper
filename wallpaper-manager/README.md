@@ -3,8 +3,8 @@
 Turns public GitHub repositories into a desktop slideshow for Windows 11. Add a repository, and its images are
 downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode, until you say otherwise.
 
-It is a small native program: 1.2 MB on disk, about 2 MB of memory while it waits, no processor time, nothing else to
-install, no administrator rights, no service.
+It is a small native program: 1.2 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
+to install, no administrator rights, no service.
 
 ## Install
 
@@ -131,6 +131,9 @@ Everything is in `%LOCALAPPDATA%\WallpaperManager`. That isn't in a folder that 
 }
 ```
 
+If you change `folder` here, write every backslash twice: `"D:\\Wallpapers"`. `wallpaper folder D:\Wallpapers` is
+easier, and it moves the files, too.
+
 GitHub allows 60 requests an hour without an account; adding or refreshing a collection takes one. If that isn't
 enough, put a [personal access token](https://github.com/settings/personal-access-tokens) in the environment variable
 `WALLPAPER_GITHUB_TOKEN`. It is only sent to GitHub. A token that can read a private repository also makes that
@@ -157,8 +160,8 @@ Measured by `tests/e2e.ps1` on Windows Server 2025, which has the same core and 
 | | |
 | --- | --- |
 | Program files | 1.2 MB |
-| Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 1 thread, 0 ms of processor time in 45 s |
-| One change of wallpaper | 9 ms of processor time |
+| Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 0 ms of processor time in 45 s |
+| One change of wallpaper | 9 to 31 ms of processor time |
 | Window | 7 MB, given back when it is closed |
 
 On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 11 to 13 MB and the
