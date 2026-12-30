@@ -186,6 +186,9 @@ impl Tray {
             let _ = SetForegroundWindow(self.window);
             let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
             let choice = TrackPopupMenuEx(menu, flags.0, x.into(), y.into(), self.window, None);
+            // Without this, the menu would disappear at once the next time it is opened. So says
+            // the documentation of TrackPopupMenuEx, and so it is.
+            let _ = PostMessageW(Some(self.window), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             choice.0 as usize
         };

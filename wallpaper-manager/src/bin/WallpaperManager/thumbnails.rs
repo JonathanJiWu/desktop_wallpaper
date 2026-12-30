@@ -4,14 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::{mem, ptr, slice, thread};
+use std::{fs, mem, ptr, slice, thread};
 
-use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::*;
-use windows::core::{HSTRING, Result};
+use windows::core::Result;
 
 use wallpaper_manager::win::Com;
 
@@ -180,10 +179,13 @@ fn work(queue: &Queue, deliver: impl Fn(Thumbnail)) {
 
 /// Decodes an image, scaled to cover the thumbnail and cropped to its shape.
 fn load(factory: &IWICImagingFactory, file: &Path, (width, height): (i32, i32)) -> Result<Vec<u8>> {
-    // SAFETY: the buffer has the size that CopyPixels is told.
+    // Windows would keep the file open meanwhile, and then nobody could delete it.
+    let content = fs::read(file)?;
+    // SAFETY: `content` outlives the stream, and `pixels` has the size that CopyPixels is told.
     unsafe {
-        let name = HSTRING::from(file.as_os_str());
-        let decoder = factory.CreateDecoderFromFilename(&name, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(&content)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
         let (mut full_width, mut full_height) = (0, 0);
         frame.GetSize(&mut full_width, &mut full_height)?;
@@ -203,5 +205,36 @@ fn load(factory: &IWICImagingFactory, file: &Path, (width, height): (i32, i32)) 
         let mut pixels = vec![0; (width * height * 4) as usize];
         converter.CopyPixels(ptr::null(), width as u32 * 4, &mut pixels)?;
         Ok(pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use super::*;
+
+    /// The right to delete a file.
+    const DELETE: u32 = 0x1_0000;
+
+    #[test]
+    fn a_file_can_be_deleted_while_its_thumbnail_is_made() {
+        // The smallest image there is: one red pixel.
+        let mut bitmap = b"BM\x3A\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+        bitmap.resize(54, 0);
+        bitmap.extend([0, 0, 0xFF, 0]);
+        let file = std::env::temp_dir().join(format!("thumbnail-{}.bmp", std::process::id()));
+        fs::write(&file, bitmap).unwrap();
+
+        // Windows lets nobody open a file that is being deleted unless they don't mind.
+        let deleting = File::options().access_mode(DELETE).open(&file).unwrap();
+        let _com = Com::new();
+        // SAFETY: COM is initialised.
+        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let pixels = load(&factory, &file, (2, 1));
+        drop(deleting);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(pixels.unwrap(), [0, 0, 0xFF, 0xFF].repeat(2));
     }
 }
