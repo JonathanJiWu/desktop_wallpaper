@@ -21,7 +21,7 @@ param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] 
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-New-Item $Output -ItemType Directory -Force | Out-Null
+$Output = (New-Item $Output -ItemType Directory -Force).FullName
 $results = New-Object System.Collections.Generic.List[string]
 $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
 $data = "$env:LOCALAPPDATA\WallpaperManager"
@@ -75,18 +75,6 @@ function Get-Screen {
 
 function Save-Screen([string] $Name) { $screen = Get-Screen; $screen.Save("$Output\$Name.png"); $screen.Dispose() }
 
-# Whether the desktop has a color at a place given in fractions of the screen.
-function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [double] $Seconds = 10) {
-    $expected = [System.Drawing.Color]::FromName($Color)
-    Wait-Until -Seconds $Seconds {
-        $screen = Get-Screen
-        $actual = $screen.GetPixel([int] ($screen.Width * $X), [int] ($screen.Height * $Y))
-        $screen.Dispose()
-        $script:seen = "$($actual.R),$($actual.G),$($actual.B)"
-        ([Math]::Abs($actual.R - $expected.R) + [Math]::Abs($actual.G - $expected.G) + [Math]::Abs($actual.B - $expected.B)) -lt 30
-    }
-}
-
 # Operates the controls of a window by their numbers in src/bin/WallpaperManager.
 Add-Type @'
 using System;
@@ -101,6 +89,24 @@ public static class Ui {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, string b);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, StringBuilder b);
 
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int size);
+
+    // The top-level window that can be seen at a place on the screen, and what it is.
+    public static IntPtr At(int x, int y) { return GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2); }
+    public static string Name(IntPtr window) {
+        StringBuilder name = new StringBuilder(200), title = new StringBuilder(200);
+        GetClassName(window, name, name.Capacity);
+        SendMessage(window, 0xD, (IntPtr) title.Capacity, title);
+        return name + " '" + title + "'";
+    }
+    public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
+    public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
+    public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
+
     public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }
     public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
     public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
@@ -112,6 +118,38 @@ public static class Ui {
     }
 }
 '@
+# Gets everything out of the way that would hide the desktop.
+function Clear-Desktop {
+    [Ui]::Close([Ui]::Window('WallpaperManagerWindow'))
+    (New-Object -ComObject Shell.Application).MinimizeAll()
+    Start-Sleep 2
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    foreach ($try in 1..8) {
+        $cover = foreach ($spot in (0.5, 0.5), (0.98, 0.05), (0.7, 0.7)) {
+            $window = [Ui]::At([int] ($area.Width * $spot[0]), [int] ($area.Height * $spot[1]))
+            if (-not [Ui]::IsDesktop($window)) { $window }
+        }
+        if (-not $cover) { return }
+        foreach ($window in $cover) {
+            Note "The desktop is hidden by $([Ui]::Name($window))"
+            if ($try -le 4) { [Ui]::Minimize($window) } else { [Ui]::Close($window) }
+        }
+        Start-Sleep 1
+    }
+}
+
+# Whether the desktop has a color at a place given in fractions of the screen.
+function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [double] $Seconds = 10) {
+    $expected = [System.Drawing.Color]::FromName($Color)
+    Wait-Until -Seconds $Seconds {
+        $screen = Get-Screen
+        $actual = $screen.GetPixel([int] ($screen.Width * $X), [int] ($screen.Height * $Y))
+        $screen.Dispose()
+        $script:seen = "$($actual.R),$($actual.G),$($actual.B)"
+        ([Math]::Abs($actual.R - $expected.R) + [Math]::Abs($actual.G - $expected.G) + [Math]::Abs($actual.B - $expected.B)) -lt 30
+    }
+}
+
 $ids = @{
     Collections = 101; Add = 102; Refresh = 103; WallpapersHeading = 110; Wallpapers = 111; Toggle = 122; Next = 124; NextChange = 127
     Startup = 141; Status = 150; Link = 201; Results = 204; Ok = 1
@@ -243,7 +281,8 @@ try {
     Save-Screen 'window'
 
     # 5. Fill, and the other modes
-    (New-Object -ComObject Shell.Application).MinimizeAll()
+    Clear-Desktop
+    Save-Screen 'cleared'
     $desktop = 'HKCU:\Control Panel\Desktop'
     foreach ($name in 'red.png', 'green.jpg', 'blue.bmp') {
         wallpaper set $name | Out-Null
@@ -252,20 +291,20 @@ try {
     $registry = Get-ItemProperty $desktop
     Check '5. Fill is the default' ($registry.WallpaperStyle -eq '10' -and $registry.TileWallpaper -eq '0') "WallpaperStyle $($registry.WallpaperStyle)"
     wallpaper set small.png | Out-Null
-    Check '5. Fill covers the whole screen' ((Test-Desktop Magenta 0.5 0.5) -and (Test-Desktop Magenta 0.02 0.05)) $seen
+    Check '5. Fill covers the whole screen' ((Test-Desktop Magenta 0.5 0.5) -and (Test-Desktop Magenta 0.98 0.05)) $seen
     Check '5. The desktop itself confirms it' ([Desktop]::Wallpaper -eq (Status).current_file -and [Desktop]::Position -eq 4) "$([Desktop]::Wallpaper), position $([Desktop]::Position)"
+    $positions = @{ Center = 0; Tile = 1; Stretch = 2; Fit = 3; Fill = 4; Span = 5 }
     $styles = [ordered] @{ Fit = '6 0'; Stretch = '2 0'; Center = '0 0'; Tile = '0 1'; Span = '22 0'; Fill = '10 0' }
     foreach ($mode in $styles.Keys) {
         wallpaper mode $mode | Out-Null
-        $registry = Get-ItemProperty $desktop
-        $style = "$($registry.WallpaperStyle) $($registry.TileWallpaper)"
-        Check "5. Display mode $mode" ($style -eq $styles[$mode]) "WallpaperStyle and TileWallpaper: $style"
+        # The desktop writes this down with some delay.
+        $applied = Wait-Until { $r = Get-ItemProperty $desktop; "$($r.WallpaperStyle) $($r.TileWallpaper)" -eq $styles[$mode] }
+        Check "5. Display mode $mode" ($applied -and [Desktop]::Position -eq $positions[$mode]) "position $([Desktop]::Position), WallpaperStyle and TileWallpaper $($styles[$mode]): $applied"
         if ($mode -eq 'Center') {
             $middle = Test-Desktop Magenta 0.5 0.5
-            Check '5. Center leaves a small image small' ($middle -and -not (Test-Desktop Magenta 0.02 0.05 1)) "corner $seen"
+            Check '5. Center leaves a small image small' ($middle -and -not (Test-Desktop Magenta 0.98 0.05 1)) "corner $seen"
             wallpaper next | Out-Null
-            $registry = Get-ItemProperty $desktop
-            Check '5. The next wallpaper keeps the display mode' ($registry.WallpaperStyle -eq '0' -and $registry.TileWallpaper -eq '0')
+            Check '5. The next wallpaper keeps the display mode' ([Desktop]::Position -eq 0)
             wallpaper set small.png | Out-Null
         }
     }

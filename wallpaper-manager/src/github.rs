@@ -152,9 +152,16 @@ impl<'a> GitHub<'a> {
         }
     }
 
-    /// Finds public wallpaper repositories, most popular first.
+    /// Finds public wallpaper repositories, most popular first. Programs that have to do with
+    /// wallpapers are more popular than wallpapers; what sets collections apart is their size,
+    /// given in kilobytes.
     pub fn search(&self, words: &str) -> Result<Vec<Repo>> {
-        let query = url::encode(format!("{} wallpapers", words.trim()).trim());
+        let query = match (words.trim(), Source::parse(words)) {
+            ("", _) => "wallpapers in:name size:>20000".into(),
+            (_, Ok(Source { owner, repo, .. })) => format!("repo:{owner}/{repo}"),
+            (words, _) => format!("{words} wallpapers size:>5000"),
+        };
+        let query = url::encode(&query);
         let address = format!("{}/search/repositories?q={query}&sort=stars&order=desc&per_page=50", self.api);
         let response = self.get(&address)?;
         if response.status != 200 {
@@ -481,7 +488,7 @@ mod tests {
             { "full_name": "cat/pics", "description": null, "stargazers_count": 3, "size": 10 },
         ]});
         http.reply(
-            "api/search/repositories?q=blue%20sky%20wallpapers&sort=stars&order=desc&per_page=50",
+            "api/search/repositories?q=blue%20sky%20wallpapers%20size%3A%3E5000&sort=stars&order=desc&per_page=50",
             200,
             &[],
             items.to_string(),
@@ -493,6 +500,17 @@ mod tests {
                 Repo { name: "cat/pics".into(), about: String::new(), stars: 3, megabytes: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn a_search_without_words_shows_popular_collections_and_a_link_finds_that_repository() {
+        let http = FakeHttp::default();
+        for words in ["", "https://github.com/octo/walls/tree/main/x"] {
+            let _ = github(&http).search(words);
+        }
+        let requests = http.requests.lock().unwrap();
+        assert!(requests[0].contains("?q=wallpapers%20in%3Aname%20size%3A%3E20000&"), "{}", requests[0]);
+        assert!(requests[1].contains("?q=repo%3Aocto%2Fwalls&"), "{}", requests[1]);
     }
 
     #[test]

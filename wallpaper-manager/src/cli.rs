@@ -739,7 +739,7 @@ mod tests {
         let world = world();
         let items = r#"{"items":[{"full_name":"octo/walls","description":"Nice\nones","stargazers_count":1200,"size":350000}]}"#;
         world.http.reply(
-            "api/search/repositories?q=dark%20forest%20wallpapers&sort=stars&order=desc&per_page=50",
+            "api/search/repositories?q=dark%20forest%20wallpapers%20size%3A%3E5000&sort=stars&order=desc&per_page=50",
             200,
             &[],
             items,

@@ -186,14 +186,7 @@ impl Dialog {
                 // Enter after typing words to search for.
                 None => self.start_search(&text_of(self.item(LINK))),
             },
-            (SEARCH, BN_CLICKED) => {
-                // Someone who pastes a link and clicks Search wants to see that repository.
-                let words = self
-                    .link()
-                    .and_then(|link| Source::parse(&link).ok())
-                    .map(|source| format!("{} {}", source.owner, source.repo));
-                self.start_search(&words.unwrap_or_else(|| text_of(self.item(LINK))));
-            }
+            (SEARCH, BN_CLICKED) => self.start_search(&text_of(self.item(LINK))),
             (VISIT, BN_CLICKED) => {
                 if let Some(source) = self.link().and_then(|link| Source::parse(&link).ok()) {
                     ui::open(self.window, &source.url());
