@@ -17,7 +17,9 @@ const LARGEST: u64 = 40 << 20;
 
 pub struct Preview {
     pub source: Source,
-    pub listing: Listing,
+    pub commit: String,
+    /// None if it isn't complete.
+    pub listing: Option<Listing>,
     /// Every different image once, from all over the repository.
     pub images: Vec<RemoteImage>,
 }
@@ -25,11 +27,12 @@ pub struct Preview {
 impl App<'_> {
     /// Finds out what a repository has. That is a single request, however large it is.
     pub fn preview(&self, source: &Source) -> Result<Preview> {
-        let listing = self.github.list_images(source)?;
+        let (listing, is_complete) = self.github.glance(source)?;
         let mut seen = HashSet::new();
         let mut images: Vec<_> = listing.images.iter().filter(|image| seen.insert(&image.sha)).cloned().collect();
         images.sort_by_cached_key(|image| (image.size.max(QUICK), hash(0, &image.sha)));
-        Ok(Preview { source: source.clone(), listing, images })
+        let commit = listing.commit.clone();
+        Ok(Preview { source: source.clone(), commit, listing: is_complete.then_some(listing), images })
     }
 
     /// Loads an image without saving it. Gives up as soon as nobody is interested any more.
@@ -67,6 +70,9 @@ impl Preview {
     /// How many wallpapers there are and how much there is to download.
     pub fn summary(&self, limit_mb: Option<u32>) -> String {
         let count = text::count(self.images.len(), "wallpaper");
+        if self.listing.is_none() {
+            return format!("more than {count}");
+        }
         if self.images.iter().any(|image| image.size <= MAX_LFS_POINTER) {
             // They are kept in Git LFS, where their sizes aren't known.
             return count;
@@ -84,8 +90,10 @@ impl Preview {
 mod tests {
     use std::cell::Cell;
 
+    use serde_json::json;
+
     use super::*;
-    use crate::testing::{World, image};
+    use crate::testing::{World, image, node};
 
     fn source() -> Source {
         Source::parse("octo/walls").unwrap()
@@ -102,7 +110,8 @@ mod tests {
             size: *size,
         };
         let images: Vec<_> = sizes.iter().enumerate().map(to_image).collect();
-        Preview { source: source(), listing: Listing { commit: "c0ffee".into(), images: images.clone() }, images }
+        let listing = Listing { commit: "c0ffee".into(), images: images.clone() };
+        Preview { source: source(), commit: "c0ffee".into(), listing: Some(listing), images }
     }
 
     #[test]
@@ -120,11 +129,33 @@ mod tests {
         for (image, content) in
             preview.images.iter().map(|image| (image, if image.path == "a.png" { &first } else { &second }))
         {
-            assert_eq!(world.app().load(&source(), &preview.listing.commit, image, &|| true).unwrap(), *content);
+            assert_eq!(world.app().load(&source(), &preview.commit, image, &|| true).unwrap(), *content);
         }
         assert_eq!(world.dir.files(), [].into());
         assert_eq!(world.http.requests_containing("git/trees"), 1);
         assert_eq!(world.http.requests_containing("raw/"), 2);
+    }
+
+    /// GitHub cuts off listings that are very long. To see all of it takes a request for every
+    /// folder, of which there are only so many an hour.
+    #[test]
+    fn a_very_large_repository_takes_no_more_requests_than_others() {
+        let world = World::new();
+        let listing = |count: usize| {
+            let nodes: Vec<_> = (0..count).map(|n| node(&format!("a/{n}.png"), &format!("sha{n}"), 5000)).collect();
+            json!({ "sha": "c0ffee", "tree": nodes, "truncated": true }).to_string()
+        };
+        let address = "api/repos/octo/walls/git/trees/HEAD?recursive=1";
+        world.http.reply(address, 200, &[], listing(3));
+        let first = preview(&world);
+        assert_eq!((first.images.len(), first.summary(None).as_str()), (3, "more than 3 wallpapers"));
+        assert!(first.listing.is_none(), "adding it takes the whole listing");
+        assert_eq!(world.http.requests.lock().unwrap().len(), 1);
+
+        world.http.forget();
+        world.http.reply(address, 200, &[], listing(0));
+        let error = world.app().preview(&source()).err().unwrap().to_string();
+        assert!(error.contains("too large"), "{error}");
     }
 
     #[test]

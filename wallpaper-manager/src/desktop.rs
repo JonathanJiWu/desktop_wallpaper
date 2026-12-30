@@ -6,15 +6,18 @@ use std::path::PathBuf;
 use crate::app::App;
 use crate::monitor::{Image, Monitor};
 use crate::picture::{Size, Sizes};
-use crate::rotation::{Choice, Scene};
+use crate::rotation::{Choice, Rotation, Scene};
 use crate::store::{Collection, Mode, Settings, State};
 use crate::{Error, Result, sync};
 
 /// Seconds to wait after no wallpaper could be shown, unless the interval is shorter.
 const RETRY_AFTER: u64 = 5 * 60;
 
-/// Images that Windows can't show shouldn't end the slideshow, but if there are this many, it is
-/// probably not because of the images.
+/// Images that Windows can't show shouldn't hold up the slideshow. After so many of them, a monitor
+/// gets something that has been shown before.
+const MANY_FAILURES: usize = 5;
+
+/// With so many of them, it is probably not because of the images.
 const MOST_FAILURES: usize = 20;
 
 /// Where one wallpaper goes: to a monitor, or to all of them.
@@ -140,9 +143,11 @@ impl App<'_> {
         }
     }
 
-    /// Whether a place shows this image, or something that isn't ours at all.
+    /// Whether a place shows this image, or something that isn't from a collection at all.
     fn is_right(&self, settings: &Settings, image: &str, place: &Place) -> bool {
-        let is_ours = |shown: &PathBuf| shown.starts_with(self.folder(settings));
+        let folder = self.folder(settings);
+        let is_ours =
+            |shown: &PathBuf| settings.collections.iter().any(|other| shown.starts_with(folder.join(&other.dir)));
         place.shows.iter().all(|shown| *shown == self.file(settings, image) || !is_ours(shown))
     }
 
@@ -168,7 +173,7 @@ impl App<'_> {
         let before = self.state().rotation.current().to_vec();
         // If this fails, nothing has changed, and there will be another opportunity.
         let again = if disturbed { Again::IfWrong } else { Again::Never };
-        let _ = self.change(|change| change.settle(again, new));
+        let _ = self.change(|change| if change.settings.slideshow { change.settle(again, new) } else { Ok(()) });
         // To announce something every time would make the tray try again at once, and forever.
         if self.state().rotation.current() != before {
             self.system.announce();
@@ -225,6 +230,41 @@ impl App<'_> {
     }
 }
 
+/// What the places can show, given what the others show in `scene`.
+fn options<'a>(
+    places: &[Place],
+    images: &'a [Image],
+    rotation: &Rotation,
+    scene: &[Option<String>],
+    new: New,
+) -> Vec<Choice<'a>> {
+    let accepted: Vec<_> = images.iter().filter(|image| !rotation.is_refused(&image.name)).collect();
+    let images = if accepted.is_empty() { images.iter().collect() } else { accepted };
+    let of_place = |(index, place): (usize, &Place)| {
+        let others = scene.iter().enumerate().filter(|(other, _)| *other != index);
+        let taken: Vec<_> = others.filter_map(|(_, image)| image.as_deref()).collect();
+        let choice = match &place.monitor {
+            None => images.iter().map(|image| image.name.as_str()).collect(),
+            Some(monitor) => {
+                let choice = monitor.choose_from(&images);
+                let is_enough = choice.iter().any(|image| !taken.contains(image));
+                if new == New::Suitable {
+                    if is_enough && monitor.is_suited_by_any(&images) { choice } else { Vec::new() }
+                } else if is_enough {
+                    choice
+                } else {
+                    // To be different matters most. Only if there is nothing else, two show the same.
+                    let rest: Vec<_> =
+                        images.iter().copied().filter(|image| !taken.contains(&image.name.as_str())).collect();
+                    if rest.is_empty() { choice } else { monitor.choose_from(&rest) }
+                }
+            }
+        };
+        Choice { monitor: place.key, images: choice }
+    };
+    places.iter().enumerate().map(of_place).collect()
+}
+
 /// One change of what is on the desktop, during which no other process can interfere.
 struct Change<'a> {
     app: &'a App<'a>,
@@ -261,23 +301,30 @@ impl Change<'_> {
         self.need_images()?;
         let mut problem = Error::new("There is no earlier wallpaper.");
         let mut rotation = self.state.rotation.clone();
-        let exists = |image: &str| self.images.iter().any(|other| other.name == image);
+        let is_enabled = |image: &str| self.images.iter().any(|other| other.name == image);
         let usable = |scene: &Scene| -> Option<Vec<String>> {
-            let images = self.places.iter().map(|place| find_in(scene, place).filter(|image| exists(image)));
+            let images = self.places.iter().map(|place| find_in(scene, place).filter(|image| is_enabled(image)));
             images.map(|image| image.map(String::from)).collect()
         };
+        let mut changed = 0;
         while let Some(images) = if back { rotation.earlier(usable) } else { rotation.later(usable) } {
-            let result = images.iter().enumerate().try_for_each(|(index, image)| self.put(index, image));
-            match result {
-                Ok(()) => {
-                    let scene = self.to_scene(images.into_iter().map(Some).collect());
-                    self.state.away = without(rotation.current(), &scene);
-                    rotation.replace(scene);
-                    self.state.rotation = rotation;
-                    self.restart_countdown();
-                    return Ok(());
-                }
-                Err(error) => problem = error,
+            let mut shows =
+                |(index, image): (usize, &String)| self.put(index, image).map_err(|error| problem = error).is_ok();
+            let count = images.iter().enumerate().take_while(|image| shows(*image)).count();
+            if count == images.len() {
+                let scene = self.to_scene(images.into_iter().map(Some).collect());
+                self.state.away = without(rotation.current(), &scene);
+                rotation.replace(scene);
+                self.state.rotation = rotation;
+                self.restart_countdown();
+                return Ok(());
+            }
+            changed = changed.max(count);
+        }
+        // Monitors that have already gone back return to what the others still show.
+        for (index, place) in self.places.iter().enumerate().take(changed) {
+            if let Some(image) = find_in(self.state.rotation.current(), place) {
+                let _ = self.put(index, image);
             }
         }
         Err(problem)
@@ -302,7 +349,8 @@ impl Change<'_> {
             Some((place.key, if other == index { image } else { old.next()? }.to_string()))
         };
         let scene = self.places.iter().enumerate().filter_map(of_place).collect();
-        self.state.rotation.show(scene);
+        self.state.rotation.show(scene, image);
+        self.state.away.clear();
         self.restart_countdown();
         Ok(())
     }
@@ -321,32 +369,44 @@ impl Change<'_> {
         }))
     }
 
-    /// Makes sure that every place has a wallpaper. Those that have one keep it, and monitors that
-    /// come back get back what they had.
+    /// Makes sure that every place has a wallpaper.
     fn settle(&mut self, again: Again, new: New) -> Result<()> {
         let before = self.state.rotation.current().to_vec();
-        let mut images = vec![None; self.places.len()];
-        // One that was on all monitors goes to the first one that it suits.
-        let mut spare = before.first().filter(|(key, _)| *key == 0 || self.places[0].monitor.is_none());
-        let mut problem = None;
-        for (index, found) in images.iter_mut().enumerate() {
-            let key = self.places[index].key;
-            let own = |scene: &'_ Scene| scene.iter().find(|(other, _)| *other == key).map(|(_, image)| image.clone());
-            let is_there = |image: &String| self.app.file(self.settings, image).is_file();
-            let there = own(&before);
-            let image = there.clone().or_else(|| own(&self.state.away));
-            let image =
-                image.or_else(|| spare.take_if(|(_, image)| self.suits(index, image)).map(|(_, image)| image.clone()));
-            let Some(image) = image.filter(is_there) else { continue };
-            let is_done = there.is_some()
-                && match again {
-                    Again::Never => true,
-                    Again::IfWrong => self.app.is_right(self.settings, &image, &self.places[index]),
-                    Again::Always => false,
-                };
-            let result = if is_done { Ok(()) } else { self.put(index, &image) };
+        let own = |scene: &[(u32, String)], place: &Place| {
+            let entry = scene.iter().find(|(key, _)| *key == place.key);
+            entry.map(|(_, image)| image.clone()).filter(|image| self.exists(image))
+        };
+        // Places that have a wallpaper keep it.
+        let mut plan: Vec<_> = self.places.iter().map(|place| own(&before, place)).collect();
+        let is_done = |(place, image): (&Place, &Option<String>)| match (image, again) {
+            (None, _) | (_, Again::Always) => false,
+            (Some(_), Again::Never) => true,
+            (Some(image), Again::IfWrong) => self.app.is_right(self.settings, image, place),
+        };
+        let done: Vec<_> = self.places.iter().zip(&plan).map(is_done).collect();
+        // Monitors that come back get back what they had, unless another one has that by now.
+        for (index, place) in self.places.iter().enumerate() {
+            let image = own(&self.state.away, place).filter(|image| !plan.contains(&Some(image.clone())));
+            if plan[index].is_none() {
+                plan[index] = image;
+            }
+        }
+        // What was for all monitors stays on the first that it suits, or simply on the first.
+        let for_all = before.first().filter(|(key, _)| *key == 0 || self.places[0].monitor.is_none());
+        let spare = for_all.map(|(_, image)| image).filter(|image| self.exists(image));
+        if let Some(image) = spare.filter(|image| !plan.contains(&Some(image.to_string()))) {
+            let open = || (0..plan.len()).filter(|index| plan[*index].is_none());
+            if let Some(index) = open().find(|index| self.suits(*index, image)).or_else(|| open().next()) {
+                plan[index] = Some(image.clone());
+            }
+        }
+
+        let (mut images, mut problem) = (vec![None; self.places.len()], None);
+        for (index, image) in plan.into_iter().enumerate() {
+            let Some(image) = image else { continue };
+            let result = if done[index] { Ok(()) } else { self.put(index, &image) };
             match result {
-                Ok(()) => *found = Some(image),
+                Ok(()) => images[index] = Some(image),
                 Err(error) => problem = Some(error),
             }
         }
@@ -371,38 +431,44 @@ impl Change<'_> {
 
     /// Finds wallpapers for the places that have none. Returns the last thing that went wrong.
     fn fill(&mut self, images: &mut [Option<String>], new: New) -> Option<Error> {
-        let mut problem = None;
-        let mut failures = 0;
-        while failures < MOST_FAILURES {
-            let of_place = |(index, place): (usize, &Place)| {
-                let others = images.iter().enumerate().filter(|(other, _)| *other != index);
-                let taken: Vec<_> = others.filter_map(|(_, image)| image.as_deref()).collect();
-                let free = self.images.iter().filter(|image| !taken.contains(&image.name.as_str())).collect::<Vec<_>>();
-                let choice = match &place.monitor {
-                    None => free.iter().map(|image| image.name.as_str()).collect(),
-                    Some(monitor) if new == New::Suitable => {
-                        let suits = |image: &&&Image| image.size.is_some_and(|size| monitor.suits(size));
-                        free.iter().filter(suits).map(|image| image.name.as_str()).collect()
+        let (mut failures, mut problem) = (vec![0; self.places.len()], None);
+        loop {
+            let rotation = &mut self.state.rotation;
+            let mut choices = options(&self.places, &self.images, rotation, images, new);
+            if rotation.renew_round(&choices, images) {
+                choices = options(&self.places, &self.images, rotation, images, new);
+            }
+            for (choice, failures) in choices.iter_mut().zip(&failures) {
+                if *failures >= MOST_FAILURES {
+                    choice.images.clear();
+                } else if *failures >= MANY_FAILURES {
+                    let is_safe = |image: &&str| {
+                        rotation.has_shown(image) && !images.iter().flatten().any(|taken| taken == image)
+                    };
+                    let all = || self.images.iter().map(|image| image.name.as_str());
+                    let safe: Vec<_> = choice.images.iter().copied().filter(is_safe).collect();
+                    let safe = if safe.is_empty() { all().filter(is_safe).collect() } else { safe };
+                    if !safe.is_empty() {
+                        choice.images = safe;
                     }
-                    // To be different matters most. Only if there is nothing else, two show the same.
-                    Some(monitor) if free.is_empty() => monitor.choose_from(&self.images.iter().collect::<Vec<_>>()),
-                    Some(monitor) => monitor.choose_from(&free),
-                };
-                Choice { monitor: place.key, images: choice }
-            };
-            let choices: Vec<_> = self.places.iter().enumerate().map(of_place).collect();
-            let picked = self.state.rotation.pick(&choices, images, &mut || RandomState::new().hash_one(0));
-            let Some((index, image)) = picked else { break };
+                }
+            }
+            let picked = rotation.pick(&choices, images, &mut || RandomState::new().hash_one(0));
+            let Some((index, image)) = picked else { return problem };
             match self.put(index, &image) {
                 Ok(()) => images[index] = Some(image),
                 Err(error) => {
                     problem = Some(error);
-                    failures += 1;
+                    failures[index] += 1;
+                    self.state.rotation.refuse(&image);
                     self.images.retain(|other| other.name != image);
                 }
             }
         }
-        problem
+    }
+
+    fn exists(&self, image: &str) -> bool {
+        self.app.file(self.settings, image).is_file()
     }
 
     fn put(&self, index: usize, image: &str) -> Result<()> {
@@ -945,6 +1011,228 @@ mod tests {
         );
     }
 
+    fn refuse(world: &World, kinds: &[&str]) {
+        *world.system.broken.lock().unwrap() = kinds.iter().map(|kind| kind.to_string()).collect();
+    }
+
+    #[test]
+    fn images_that_windows_refuses_do_not_slow_down_the_slideshow() {
+        let world = World::new();
+        world.connect(&[WIDE]);
+        world.app().stop().unwrap();
+        world.add_pictures("octo/walls", &[(30, "bad", 3840, 2160), (8, "good", 3840, 2160)]);
+        refuse(&world, &["bad"]);
+        world.app().start().unwrap();
+        let mut seen = HashSet::new();
+        for _ in 0..100 {
+            let before = world.screens();
+            world.app().advance().unwrap();
+            assert_ne!(world.screens(), before);
+            seen.extend(world.screens());
+        }
+        assert_eq!(seen.len(), 8, "{seen:?}");
+        // What Windows accepts in the end takes part again.
+        refuse(&world, &[]);
+        for _ in 0..2 * 38 {
+            world.app().advance().unwrap();
+            seen.extend(world.screens());
+        }
+        assert_eq!(seen.len(), 38, "{seen:?}");
+    }
+
+    #[test]
+    fn if_going_back_fails_everything_stays_as_it_was() {
+        let world = world(&[WIDE, UPRIGHT], 6, 6);
+        world.app().advance().unwrap();
+        let (before, state) = (world.screens(), world.app().state());
+        refuse(&world, &["tall"]);
+        assert!(world.app().previous().is_err());
+        assert_eq!((world.screens(), world.app().state()), (before, state));
+    }
+
+    #[test]
+    fn a_monitor_for_which_everything_is_refused_does_not_hold_up_the_other() {
+        let world = World::new();
+        world.connect(&[WIDE, UPRIGHT]);
+        world.app().stop().unwrap();
+        world.add_pictures("octo/walls", &[(60, "wide", 3840, 2160), (25, "tall", 2160, 3840)]);
+        refuse(&world, &["tall"]);
+        world.app().start().unwrap();
+        world.app().arrange(false);
+        for _ in 0..100 {
+            let before = world.screens();
+            world.app().advance().unwrap();
+            let screens = world.screens();
+            assert!(
+                screens[0] != before[0] && screens[1] != before[1] && screens[0] != screens[1],
+                "{before:?}, {screens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn monitors_do_not_end_up_with_the_same_wallpaper_when_they_come_and_go() {
+        for _ in 0..10 {
+            let world = world(&[WIDE], 50, 0);
+            // A laptop is closed when it is connected to a monitor, and opened later.
+            world.connect(&[WIDE_TOO]);
+            world.app().arrange(true);
+            let alone = world.screens();
+            world.connect(&[WIDE, WIDE_TOO]);
+            world.app().arrange(true);
+            let screens = world.screens();
+            assert_eq!(screens[1], alone[0]);
+            assert_ne!(screens[0], screens[1]);
+        }
+    }
+
+    #[test]
+    fn a_picked_wallpaper_is_not_replaced_by_what_was_there_before() {
+        let pick = |world: &World| {
+            world.app().show("octo__walls/tall-7.png", None, (0, 0)).unwrap();
+            assert!(world.screens().contains(&"tall-7.png".to_string()));
+        };
+        // A tablet is turned back.
+        let tablet = world(&[WIDE], 8, 8);
+        tablet.connect(&[("first", 1080, 1920)]);
+        tablet.app().arrange(true);
+        pick(&tablet);
+        tablet.connect(&[WIDE]);
+        tablet.app().arrange(true);
+        assert_eq!(tablet.screens(), ["tall-7.png"]);
+
+        // A laptop is taken away from its monitor.
+        let laptop = world(&[WIDE], 8, 8);
+        laptop.connect(&[UPRIGHT]);
+        laptop.app().arrange(true);
+        pick(&laptop);
+        laptop.connect(&[WIDE]);
+        laptop.app().arrange(true);
+        assert_eq!(laptop.screens(), ["tall-7.png"]);
+
+        let spanned = world(&[WIDE, UPRIGHT], 8, 8);
+        spanned.app().set_mode(Mode::Span).unwrap();
+        pick(&spanned);
+        spanned.app().set_mode(Mode::Fill).unwrap();
+        assert_eq!(spanned.screens()[1], "tall-7.png");
+    }
+
+    #[test]
+    fn a_pause_during_a_download_ends_all_changes() {
+        let world = World::new();
+        world.connect(&[WIDE, UPRIGHT]);
+        world.publish_pictures("octo/walls", &[(30, "wide", 3840, 2160)]);
+        let count = Mutex::new(0);
+        let watch = |_| {
+            world.pass_time(2);
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            if *count == 10 {
+                world.app().stop().unwrap();
+            }
+        };
+        world.app().add("octo/walls", None, &watch, &AtomicBool::new(false)).unwrap();
+        assert_eq!(world.screens()[1], "none");
+        world.app().start().unwrap();
+        assert!(world.screens()[1].starts_with("wide"));
+    }
+
+    #[test]
+    fn large_monitors_share_what_is_just_enough_for_one() {
+        const HUGE: [(&str, u32, u32); 3] = [("first", 3840, 2160), ("second", 3840, 2160), ("third", 3840, 2160)];
+        for monitors in [&HUGE[..2], &HUGE] {
+            let world = World::new();
+            world.connect(monitors);
+            world.add_pictures("octo/walls", &[(10, "large", 3840, 2160), (30, "small", 1920, 1080)]);
+            for _ in 0..20 {
+                world.app().advance().unwrap();
+                assert!(world.screens().iter().all(|image| image.starts_with("large")), "{:?}", world.screens());
+            }
+        }
+    }
+
+    #[test]
+    fn with_one_suitable_wallpaper_for_two_monitors_the_others_still_take_turns() {
+        let world = world(&[WIDE, WIDE_TOO], 1, 60);
+        let mut seen = HashSet::new();
+        for _ in 0..60 {
+            world.app().advance().unwrap();
+            seen.extend(world.screens());
+        }
+        assert!(seen.len() >= 60, "only {} different ones", seen.len());
+    }
+
+    #[test]
+    fn a_round_goes_on_after_a_time_with_other_monitors() {
+        let world = World::new();
+        world.connect(&[WIDE]);
+        world.add_pictures("octo/walls", &[(12, "large", 3840, 2160), (88, "small", 1920, 1080)]);
+        let (mut seen, desk) = (HashSet::new(), [("third", 3840, 2160), ("fourth", 3840, 2160)]);
+        for _ in 0..8 {
+            world.connect(&[WIDE]);
+            world.app().arrange(true);
+            for _ in 0..10 {
+                world.app().advance().unwrap();
+                seen.extend(world.screens());
+            }
+            world.connect(&desk);
+            world.app().arrange(true);
+            for _ in 0..10 {
+                world.app().advance().unwrap();
+            }
+        }
+        // The large ones may well come more often.
+        assert!(
+            seen.iter().filter(|image| image.starts_with("small")).count() >= 65,
+            "only {} different ones",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn after_an_update_a_wallpaper_that_suits_no_monitor_stays_on_the_first() {
+        let world = world(&[], 6, 6);
+        let state = r#"{ "rotation": { "history": ["octo__walls/tall-3.png"], "cursor": 0 }, "changed": 999000 }"#;
+        std::fs::write(world.dir.path().join("settings/state.json"), state).unwrap();
+        world.connect(&[WIDE, WIDE_TOO]);
+        world.app().arrange(true);
+        let screens = world.screens();
+        assert!(screens[0] == "tall-3.png" && screens[1].starts_with("wide"), "{screens:?}");
+        assert_eq!(world.app().state().changed, 999_000);
+    }
+
+    #[test]
+    fn pictures_next_to_the_collections_are_not_ours() {
+        let world = world(&[WIDE], 6, 0);
+        let count = change_count(&world);
+        let own = world.dir.path().join("wallpapers/holiday.jpg");
+        world.system.screens.lock().unwrap().insert("first".into(), own);
+        world.app().arrange(true);
+        assert_eq!((world.screens(), change_count(&world)), (vec!["holiday.jpg".to_string()], count));
+    }
+
+    #[test]
+    fn a_large_monitor_gets_something_large_even_during_a_refresh() {
+        let world = World::new();
+        world.connect(&[WIDE]);
+        let kinds = [(20, "large", 3840, 2160), (40, "small", 1920, 1080)];
+        world.add_pictures("octo/walls", &kinds);
+        let found = Mutex::new(Vec::new());
+        let watch = |_| {
+            for id in ["a", "b", "c", "d", "e", "f"] {
+                world.connect(&[WIDE, (id, 3840, 2160)]);
+                world.app().arrange(true);
+                found.lock().unwrap().push(world.screens()[1].clone());
+            }
+        };
+        let collection = world.app().find("octo/walls").unwrap();
+        world.http.forget();
+        world.publish_pictures("octo/walls", &[kinds[0], kinds[1], (4, "new", 1920, 1080)]);
+        world.app().refresh(&collection, &watch, &AtomicBool::new(false)).unwrap();
+        let found = found.into_inner().unwrap();
+        assert!(found.len() > 6 && found.iter().all(|image| image.starts_with("large")), "{found:?}");
+    }
+
     /// Monitors that come and go and are turned, and a user who does everything there is to do, in
     /// any order. What the slideshow believes must be what is there.
     #[test]
@@ -963,8 +1251,11 @@ mod tests {
             let all: Vec<_> =
                 world.app().enabled_images(&world.app().settings()).into_iter().map(|(name, _)| name).collect();
             let (last_attempt, mut steps) = (Cell::new(0), Vec::new());
+            // In every other history, the user picks no wallpapers and Windows refuses none. If there
+            // were always enough, no two may ever be the same.
+            let (is_simple, mut always_enough) = (seed % 2 == 1, true);
             for _ in 0..40 {
-                let step = random(12);
+                let (step, before) = (random(13), world.app().state().rotation);
                 let mut fresh = false;
                 match step {
                     0..=2 => {
@@ -980,13 +1271,25 @@ mod tests {
                     }
                     5 => world.app().next().unwrap(),
                     6 => _ = world.app().previous(),
-                    7 => _ = world.app().show(&all[random(all.len())], Some(random(4)).filter(|n| *n > 0), (0, 0)),
+                    7 => {
+                        let (image, on) = (&all[random(all.len())], Some(random(4)).filter(|number| *number > 0));
+                        let _ = if is_simple { Ok(()) } else { world.app().show(image, on, (0, 0)) };
+                    }
                     8 => world.app().set_mode([Mode::Fill, Mode::Fit, Mode::Span][random(3)]).unwrap(),
                     9 => {
                         world.app().stop().unwrap();
                         world.app().start().unwrap();
                     }
                     10 => world.app().set_enabled(&world.app().find("cat").unwrap(), random(2) == 0).unwrap(),
+                    11 => {
+                        world.app().stop().unwrap();
+                        let count = change_count(&world);
+                        world.connect(&[WIDE, UPRIGHT]);
+                        world.app().keep_time(&last_attempt, true);
+                        assert_eq!(change_count(&world), count, "history {seed}: it is paused");
+                        world.app().start().unwrap();
+                    }
+                    _ if is_simple => {}
                     _ => {
                         // For a moment, many images can't be shown.
                         *world.system.broken.lock().unwrap() = vec![format!("-{}.png", random(3)), "tall".into()];
@@ -994,13 +1297,15 @@ mod tests {
                         world.system.broken.lock().unwrap().clear();
                     }
                 }
-                world.app().keep_time(&last_attempt, step <= 2);
+                world.app().keep_time(&last_attempt, step <= 2 || step == 11);
                 steps.push(step);
 
                 let (settings, state) = (world.app().settings(), world.app().state());
                 let (monitors, screens) = (world.app().system.monitors(), world.screens());
                 let shown = world.app().shown(&settings, &state);
                 let context = format!("history {seed}, steps {steps:?}, {screens:?}, {:?}", world.current());
+                let keys: Vec<_> = state.rotation.current().iter().chain(&state.away).map(|(key, _)| key).collect();
+                assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len(), "{context}, away: {:?}", state.away);
                 if monitors.is_empty() {
                     continue;
                 }
@@ -1012,17 +1317,22 @@ mod tests {
                     let image = &shown.iter().find(of_this).expect(&context).image;
                     assert_eq!(image.rsplit('/').next().unwrap(), screen, "{context}");
                 }
-                if fresh && !one_for_all {
-                    let images = world.app().enabled_images(&settings);
+                let images = world.app().enabled_images(&settings);
+                always_enough &= images.len() >= monitors.len();
+                if (fresh || is_simple && always_enough) && !one_for_all {
                     let different: HashSet<_> = screens.iter().collect();
                     assert_eq!(different.len(), monitors.len().min(images.len()), "{context}");
+                }
+                if fresh && !one_for_all {
                     for (monitor, screen) in monitors.iter().zip(&screens) {
                         let size = |name: &str| Size::of(&world.app().file(&settings, name)).unwrap().unwrap();
                         let suits = |name: &str| monitor.suits(size(name));
                         let is_on = |name: &str, screen: &String| name.ends_with(&format!("/{screen}"));
                         let (found, _) = images.iter().find(|(name, _)| is_on(name, screen)).expect(&context);
                         let is_free = |name: &str| !screens.iter().any(|screen| is_on(name, screen));
-                        let better = images.iter().find(|(name, _)| suits(name) && is_free(name));
+                        // In the middle of the change, a new round may have given some another chance.
+                        let refused = |name: &str| before.is_refused(name) || state.rotation.is_refused(name);
+                        let better = images.iter().find(|(name, _)| suits(name) && is_free(name) && !refused(name));
                         assert!(suits(found) || better.is_none(), "{screen}, not {better:?}: {context}");
                     }
                 }

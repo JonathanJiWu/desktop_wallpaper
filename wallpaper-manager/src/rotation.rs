@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -18,6 +18,8 @@ pub struct Rotation {
     cursor: usize,
     /// How many turns the images have had in this round.
     turns: BTreeMap<u32, u32>,
+    /// How often Windows has refused images in this round.
+    refused: BTreeMap<u32, u32>,
 }
 
 /// What is shown at one time: the monitors, by a number of their own, and an image for each. The
@@ -38,6 +40,22 @@ impl Rotation {
         self.history.get(self.cursor).map_or(&[], Vec::as_slice)
     }
 
+    /// Begins a new round if there is something to pick, but everything that these monitors can show
+    /// has had its turn. The rest is for others, which may come back. Returns whether it did, for
+    /// then there may be more to choose from.
+    pub fn renew_round(&mut self, choices: &[Choice], scene: &[Option<String>]) -> bool {
+        let mut open = choices.iter().zip(scene).filter(|(_, image)| image.is_none());
+        let images = || choices.iter().flat_map(|choice| &choice.images);
+        let is_over =
+            open.any(|(choice, _)| !choice.images.is_empty()) && images().all(|image| self.turns_of(image) > 0);
+        if is_over {
+            let over: HashSet<_> = images().map(|image| id(image)).collect();
+            self.turns.retain(|id, _| !over.contains(id));
+            self.refused.clear();
+        }
+        is_over
+    }
+
     /// Picks an image for one of the monitors that have none in `scene` yet, the one with the
     /// least choice first. Returns its position and the image, or None if there is nothing to do.
     pub fn pick(
@@ -49,34 +67,44 @@ impl Rotation {
         let open = (0..choices.len()).filter(|&index| scene[index].is_none() && !choices[index].images.is_empty());
         let index = open.min_by_key(|&index| choices[index].images.len())?;
         let Choice { monitor, images } = &choices[index];
-        if choices.iter().flat_map(|choice| &choice.images).all(|image| self.turns_of(image) > 0) {
-            // Everything has been shown, so a new round begins.
-            self.turns.clear();
-        }
-        let free = |image: &&str| !scene.iter().flatten().any(|taken| taken == image);
         let recent = self.recent(images);
-        let mut options: Vec<_> =
-            images.iter().copied().filter(|image| free(image) && !recent.contains(image)).collect();
+        let free = |image: &&str| !scene.iter().flatten().any(|taken| taken == image);
+        let there_now = self.current().iter().find(|(other, _)| other == monitor).map(|(_, image)| image.as_str());
+        // With few images, something has to come again right away. At best, it changes places.
+        let acceptable: [&dyn Fn(&&str) -> bool; 4] = [
+            &|image| free(image) && !recent.contains(image),
+            &|image| free(image) && Some(*image) != there_now,
+            &free,
+            &|_| true,
+        ];
+        let options = acceptable.iter().map(|accept| images.iter().copied().filter(accept).collect::<Vec<_>>());
+        let mut options = options.into_iter().find(|options| !options.is_empty())?;
         let fewest = options.iter().map(|image| self.turns_of(image)).min();
         options.retain(|image| Some(self.turns_of(image)) == fewest);
-        // With so few images, something has to come again right away. At best, it changes places.
-        let there_now = self.current().iter().find(|(other, _)| other == monitor).map(|(_, image)| image.as_str());
-        let fallbacks: [&dyn Fn(&&str) -> bool; 3] =
-            [&|image| free(image) && Some(*image) != there_now, &free, &|_| true];
-        for accept in fallbacks {
-            if options.is_empty() {
-                options = images.iter().copied().filter(accept).collect();
-            }
-        }
         let image = options[(random() % options.len() as u64) as usize].to_string();
-        self.take_turn(&image);
+        self.take_turn(&image, choices);
         Some((index, image))
+    }
+
+    /// Notes that Windows couldn't show an image.
+    pub fn refuse(&mut self, image: &str) {
+        *self.refused.entry(id(image)).or_default() += 1;
+    }
+
+    /// Whether there is no point in trying an image again in this round. Once may have been bad luck.
+    pub fn is_refused(&self, image: &str) -> bool {
+        self.refused.get(&id(image)).is_some_and(|times| *times > 1)
+    }
+
+    /// Whether an image has been shown lately, which means that it can be.
+    pub fn has_shown(&self, image: &str) -> bool {
+        self.history.iter().flatten().any(|(_, other)| other == image)
     }
 
     /// Goes back in time, to the last scene that `usable` can make something of. None if there is
     /// no such scene.
     pub fn earlier<T>(&mut self, usable: impl Fn(&Scene) -> Option<T>) -> Option<T> {
-        self.go_to_first((0..self.cursor).rev(), usable)
+        self.go_to_first((0..self.cursor.min(self.history.len())).rev(), usable)
     }
 
     /// Retraces the steps after going back.
@@ -104,11 +132,11 @@ impl Rotation {
         self.cursor = self.history.len() - 1;
     }
 
-    /// Records something the user picked themselves.
-    pub fn show(&mut self, scene: Scene) {
-        for (_, image) in &scene {
-            self.take_turn(image);
-        }
+    /// Records that the user picked an image themselves. It counts as if it had been shown as often
+    /// as any other, so that it doesn't come again soon.
+    pub fn show(&mut self, scene: Scene, picked: &str) {
+        let most = self.turns.values().max().copied();
+        self.turns.insert(id(picked), most.unwrap_or(1));
         if self.current() != scene {
             self.push(scene);
         }
@@ -122,8 +150,19 @@ impl Rotation {
         }
     }
 
-    fn take_turn(&mut self, image: &str) {
-        *self.turns.entry(id(image)).or_default() += 1;
+    /// Counts a turn. An image that is new in the middle of a round joins the others where they are.
+    /// Otherwise it would come again and again until it has caught up.
+    fn take_turn(&mut self, image: &str, choices: &[Choice]) {
+        let least =
+            |choice: &Choice| choice.images.iter().map(|other| self.turns_of(other)).filter(|turns| *turns > 0).min();
+        let turns = match self.turns_of(image) {
+            0 => {
+                let its_choices = choices.iter().filter(|choice| choice.images.contains(&image));
+                its_choices.filter_map(least).max().unwrap_or(1)
+            }
+            turns => turns + 1,
+        };
+        self.turns.insert(id(image), turns);
     }
 
     fn turns_of(&self, image: &str) -> u32 {
@@ -189,7 +228,9 @@ mod tests {
     fn change(rotation: &mut Rotation, suitable: &[&[String]], random: &mut dyn FnMut() -> u64) -> Vec<String> {
         let choices: Vec<_> = (1..).zip(suitable).map(|(monitor, images)| choice(monitor, images)).collect();
         let mut scene = vec![None; choices.len()];
-        while let Some((index, image)) = rotation.pick(&choices, &scene, random) {
+        loop {
+            rotation.renew_round(&choices, &scene);
+            let Some((index, image)) = rotation.pick(&choices, &scene, random) else { break };
             scene[index] = Some(image);
         }
         let scene: Vec<_> = scene.into_iter().flatten().collect();
@@ -296,7 +337,7 @@ mod tests {
         for pick in 0..5 {
             let (images, mut rng, mut rotation) = (images(5), random(9), Rotation::default());
             let first = advance(&mut rotation, &images, &mut rng);
-            rotation.show(vec![(1, images[pick].clone())]);
+            rotation.show(vec![(1, images[pick].clone())], &images[pick]);
             assert_eq!(current(&rotation), images[pick]);
             let left = if first == images[pick] { 4 } else { 3 };
             let next: Vec<_> = (0..left).map(|_| advance(&mut rotation, &images, &mut rng)).collect();
@@ -308,7 +349,7 @@ mod tests {
     fn picking_what_is_there_already_does_not_count_as_a_change() {
         let mut rotation = Rotation::default();
         for image in ["a", "b", "b"] {
-            rotation.show(vec![(1, image.into())]);
+            rotation.show(vec![(1, image.into())], image);
         }
         assert_eq!(rotation.earlier(any).as_deref(), Some("a"));
     }
@@ -450,5 +491,53 @@ mod tests {
             assert_eq!(rotation.current().len(), 2);
             assert_eq!(rotation.earlier(any), None, "that wasn't another change");
         }
+    }
+
+    #[test]
+    fn images_that_are_new_in_the_middle_of_a_round_do_not_crowd_out_the_others() {
+        let (wide, upright) = (images(1000).split_off(100), images(40));
+        let (mut rng, mut rotation) = (random(3), Rotation::default());
+        for _ in 0..200 {
+            change(&mut rotation, &[&wide, &upright[..10]], &mut rng);
+        }
+        let shown: Vec<_> = (0..80).map(|_| change(&mut rotation, &[&wide, &upright], &mut rng).remove(1)).collect();
+        assert_eq!(shown[..30].iter().collect::<HashSet<_>>().len(), 30, "first the new ones");
+        assert_eq!(shown[30..70].iter().collect::<HashSet<_>>().len(), 40, "then all of them: {:?}", &shown[30..]);
+    }
+
+    #[test]
+    fn a_picked_image_does_not_come_again_and_again_to_catch_up() {
+        let (wide, upright) = (images(1000).split_off(100), images(10));
+        let (mut rng, mut rotation) = (random(3), Rotation::default());
+        for _ in 0..100 {
+            change(&mut rotation, &[&wide, &upright[..9]], &mut rng);
+        }
+        let now = rotation.current()[0].clone();
+        rotation.show(vec![now, (2, upright[9].clone())], &upright[9]);
+        let shown: Vec<_> = (0..40).map(|_| change(&mut rotation, &[&wide, &upright], &mut rng).remove(1)).collect();
+        assert!(shown.iter().filter(|image| **image == upright[9]).count() <= 5, "{shown:?}");
+    }
+
+    #[test]
+    fn picking_for_one_monitor_is_no_turn_for_what_is_on_the_others() {
+        let (wide, upright) = (images(100).split_off(50), images(5));
+        let (mut rng, mut rotation) = (random(3), Rotation::default());
+        let stays = change(&mut rotation, &[&wide, &upright], &mut rng).remove(1);
+        for image in &wide[..20] {
+            rotation.show(vec![(1, image.clone()), (2, stays.clone())], image);
+        }
+        let shown: Vec<_> = (0..12).map(|_| change(&mut rotation, &[&wide, &upright], &mut rng).remove(1)).collect();
+        assert!(shown.contains(&stays), "{stays}: {shown:?}");
+    }
+
+    #[test]
+    fn a_damaged_cursor_does_no_harm() {
+        let saved = r#"{ "history": ["walls/a.jpg"], "cursor": 17 }"#;
+        let mut rotation: Rotation = serde_json::from_str(saved).unwrap();
+        assert_eq!(rotation.current(), []);
+        assert_eq!(rotation.earlier(any).as_deref(), Some("walls/a.jpg"));
+        let mut rotation: Rotation = serde_json::from_str(saved).unwrap();
+        advance(&mut rotation, &images(3), &mut random(1));
+        assert_eq!(rotation.current().len(), 1);
     }
 }

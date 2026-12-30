@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -511,12 +511,20 @@ pub fn remove(dir: &Path) -> Result<()> {
 
 /// Fails if the collection is being updated right now.
 pub fn check_idle(dir: &Path) -> Result<()> {
-    if dir.exists() { lock(dir).map(drop) } else { Ok(()) }
+    if !dir.exists() || files::try_lock(&dir.join(LOCK)).is_some() { Ok(()) } else { Err(busy()) }
 }
 
 fn lock(dir: &Path) -> Result<File> {
-    files::try_lock(&dir.join(LOCK))
-        .ok_or_else(|| Error::new("This collection is already being updated. Try again when that is done."))
+    // Someone may have it only for a moment, to find out whether it is free.
+    let attempts = (0..10).map(|attempt| {
+        thread::sleep(Duration::from_millis(attempt * 5));
+        files::try_lock(&dir.join(LOCK))
+    });
+    attempts.flatten().next().ok_or_else(busy)
+}
+
+fn busy() -> Error {
+    Error::new("This collection is already being updated. Try again when that is done.")
 }
 
 /// Whether git would give this file that id.

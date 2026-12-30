@@ -99,9 +99,7 @@ fn read(file: &mut (impl Read + Seek)) -> Option<(Size, u32)> {
 /// there may be one in which a camera has noted how it was held.
 fn read_jpeg(file: &mut (impl Read + Seek), held: &mut Option<u32>) -> Option<(u32, u32)> {
     loop {
-        if next(file)? != 0xFF {
-            return None;
-        }
+        while next(file)? != 0xFF {}
         let mut kind = next(file)?;
         while kind == 0xFF {
             kind = next(file)?;
@@ -196,6 +194,7 @@ mod tests {
         assert_eq!(size(&[b"RIFF....WEBPVP8 .......\x9D\x01\x2A\x80\x07\x38\x04"]), Some((1920, 1080)));
         let jfif = b"\xFF\xE0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0";
         assert_eq!(size(&[b"\xFF\xD8", jfif, b"\xFF\xFF", &FRAME[1..]]), Some((1920, 1080)));
+        assert_eq!(size(&[b"\xFF\xD8", jfif, b"\0stray", FRAME]), Some((1920, 1080)), "programs don't mind that");
     }
 
     #[test]

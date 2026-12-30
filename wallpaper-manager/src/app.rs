@@ -423,7 +423,7 @@ mod tests {
         let world = World::new();
         world.publish("octo/walls", 3);
         let preview = world.app().preview(&Source::parse("octo/walls").unwrap()).unwrap();
-        let (_, report) = world.app().add("octo/walls", Some(preview.listing), &|_| {}, &NO).unwrap();
+        let (_, report) = world.app().add("octo/walls", preview.listing, &|_| {}, &NO).unwrap();
         assert_eq!((report.downloaded, world.http.requests_containing("git/trees")), (3, 1));
     }
 

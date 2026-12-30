@@ -326,7 +326,7 @@ impl Dialog {
         let link = text_of(self.item(LINK));
         match self.wanted() {
             Some(source) => {
-                let listing = self.previews.borrow().get(&source.url()).map(|preview| preview.listing.clone());
+                let listing = self.previews.borrow().get(&source.url()).and_then(|preview| preview.listing.clone());
                 *self.answer.borrow_mut() = Some((link, listing));
                 self.done.set(true);
             }
@@ -494,7 +494,7 @@ impl Dialog {
         let number = self.turn.load(Ordering::Relaxed);
         let reader = |image: &RemoteImage| -> Reader {
             let (app, turn, image) = (self.app, self.turn.clone(), image.clone());
-            let (source, commit) = (preview.source.clone(), preview.listing.commit.clone());
+            let (source, commit) = (preview.source.clone(), preview.commit.clone());
             Box::new(move || app.load(&source, &commit, &image, &|| turn.load(Ordering::Relaxed) == number))
         };
         let visible = &preview.images[ui::list_visible(self.item(PREVIEWS), preview.images.len())];

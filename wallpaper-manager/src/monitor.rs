@@ -49,14 +49,17 @@ impl Monitor {
         upright(size).is_eq() || upright(self.size).is_eq() || upright(size) == upright(self.size)
     }
 
+    pub fn is_suited_by_any(&self, images: &[&Image]) -> bool {
+        images.iter().any(|image| image.size.is_some_and(|size| self.suits(size)))
+    }
+
     /// The images to choose from for this monitor: those that suit it, or all if there are none.
     /// If there are enough of them that are large enough, only those.
     pub fn choose_from<'a>(&self, images: &[&'a Image]) -> Vec<&'a str> {
         let may_suit = |image: &&Image| image.size.is_none_or(|size| self.suits(size));
         let suited: Vec<_> = images.iter().copied().filter(may_suit).collect();
         // Images of unknown size may suit it, but they are no reason to do without all others.
-        let found = suited.iter().any(|image| image.size.is_some());
-        let suited = if found { suited } else { images.to_vec() };
+        let suited = if self.is_suited_by_any(images) { suited } else { images.to_vec() };
         let covers = |size: Size| size.width >= self.size.width && size.height >= self.size.height;
         let large: Vec<_> = suited.iter().copied().filter(|image| image.size.is_some_and(covers)).collect();
         let choice = if large.len() >= ENOUGH { large } else { suited };

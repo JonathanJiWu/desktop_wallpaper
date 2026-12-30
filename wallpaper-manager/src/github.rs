@@ -86,21 +86,17 @@ impl<'a> GitHub<'a> {
     pub fn list_images(&self, source: &Source) -> Result<Listing> {
         let mut nodes = Vec::new();
         let commit = self.collect(source, source.branch.as_deref().unwrap_or("HEAD"), "", &mut nodes)?;
+        Ok(Listing { commit, images: images_of(source, nodes)? })
+    }
 
-        let prefix = if source.folder.is_empty() { String::new() } else { format!("{}/", source.folder) };
-        nodes.retain(|node| node.path.starts_with(&prefix));
-        if nodes.is_empty() && !prefix.is_empty() {
-            return Err(Error::new(format!("{}/{} has no folder \"{}\".", source.owner, source.repo, source.folder)));
-        }
-        let images: Vec<_> = nodes
-            .into_iter()
-            .filter(|node| node.kind == "blob" && node.mode != SYMLINK && is_wallpaper(&node.path[prefix.len()..]))
-            .map(|node| RemoteImage { path: node.path, sha: node.sha, size: node.size })
-            .collect();
-        if images.is_empty() {
-            return Err(Error::new(format!("No JPG, PNG, BMP or WebP images were found in {}.", source.name())));
-        }
-        Ok(Listing { commit, images })
+    /// The same with a single request. GitHub cuts off very long listings. If this was one, the
+    /// second value is false.
+    pub fn glance(&self, source: &Source) -> Result<(Listing, bool)> {
+        let Tree { sha, tree, truncated } = self.tree(source, source.branch.as_deref().unwrap_or("HEAD"), true)?;
+        let too_large = |_| Error::new(format!("{} is too large for a preview.", source.name()));
+        let images = images_of(source, tree);
+        let images = if truncated { images.map_err(too_large)? } else { images? };
+        Ok((Listing { commit: sha, images }, !truncated))
     }
 
     /// Gathers everything below `reference` and returns the commit it stands for. GitHub cuts off
@@ -198,6 +194,24 @@ impl<'a> GitHub<'a> {
         }
         check_rate_limit(self.http.get(address, &headers)?)
     }
+}
+
+/// The images that a collection consists of.
+fn images_of(source: &Source, mut nodes: Vec<Node>) -> Result<Vec<RemoteImage>> {
+    let prefix = if source.folder.is_empty() { String::new() } else { format!("{}/", source.folder) };
+    nodes.retain(|node| node.path.starts_with(&prefix));
+    if nodes.is_empty() && !prefix.is_empty() {
+        return Err(Error::new(format!("{}/{} has no folder \"{}\".", source.owner, source.repo, source.folder)));
+    }
+    let images: Vec<_> = nodes
+        .into_iter()
+        .filter(|node| node.kind == "blob" && node.mode != SYMLINK && is_wallpaper(&node.path[prefix.len()..]))
+        .map(|node| RemoteImage { path: node.path, sha: node.sha, size: node.size })
+        .collect();
+    if images.is_empty() {
+        return Err(Error::new(format!("No JPG, PNG, BMP or WebP images were found in {}.", source.name())));
+    }
+    Ok(images)
 }
 
 const SYMLINK: &str = "120000";
