@@ -505,13 +505,15 @@ try {
         Check 'Icon: its menu ends the program' ($opened -and (Wait-Until { -not (Tray) })) "menu: $opened"
     }
 
-    # 10. Resources: a minute of waiting, then a few changes
+    # 10. Resources: waiting for the next change
     wallpaper exit | Out-Null
     Start-Process "$programs\WallpaperManager.exe" '--tray'
     Wait-Until { (Status).running } | Out-Null
-    Start-Sleep 5
+    # The tray icon looks at the monitors when it starts and again 15 seconds later.
+    Start-Sleep 20
     $tray = Tray
     $cpu = $tray.TotalProcessorTime.TotalMilliseconds
+    Note ('CPU time for the start and two looks at the monitors: {0:n0} ms' -f $cpu)
     Start-Sleep 45
     $tray.Refresh()
     $used = $tray.TotalProcessorTime.TotalMilliseconds - $cpu

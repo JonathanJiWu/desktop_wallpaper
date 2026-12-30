@@ -172,17 +172,19 @@ only sent to GitHub. A token that can read a private repository also makes that 
 
 ## Resource use
 
-Measured by `tests/e2e.ps1` on Windows Server 2025, which has the same core and desktop as Windows 11 24H2:
+Measured by the scripts in `tests` on Windows Server 2025, which has the same core and desktop as Windows 11 24H2:
 
 | | |
 | --- | --- |
 | Program files | 1.5 MB |
-| Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 0 ms of processor time in 45 s |
-| One change of wallpaper | 9 to 31 ms of processor time, or about 47 ms on two monitors |
-| Window | 7 to 9 MB, given back when it is closed |
+| Tray icon, waiting for the next change | 2.0 to 2.2 MB of private memory, 0 ms of processor time in 45 s |
+| One change of wallpaper | 16 to 31 ms of processor time, or up to 47 ms on two monitors |
+| Window | About 9 MB, given back when it is closed |
+| Window with a preview of this repository | Up to 68 MB while the pictures are loading, then 17 MB |
 
-On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 10 to 13 MB and the
-window 18 to 26 MB. Half an hour of slideshow with one change of wallpaper took 31 ms of processor time there.
+On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 12 to 14 MB and the
+window 26 MB, or up to 88 MB while it loads a preview. Half an hour of slideshow with one change of wallpaper takes less
+than 0.2 s of processor time there.
 
 ## Build it yourself
 
