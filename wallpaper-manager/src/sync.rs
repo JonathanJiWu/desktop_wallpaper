@@ -175,6 +175,14 @@ enum Outcome {
     NoRoom,
 }
 
+/// What the workers share while they download.
+struct Shared {
+    /// Images kept in Git LFS reveal their size only when downloaded; this is what's left for them.
+    room: AtomicI64,
+    /// Held while a note is written. Not every file system lets several append to a file at once.
+    notes: Mutex<()>,
+}
+
 struct Progress {
     manifest: Manifest,
     report: Report,
@@ -219,15 +227,15 @@ impl Job<'_> {
             done: 0,
             bytes: 0,
         });
-        // Images kept in Git LFS reveal their size only when downloaded; this is what's left for them.
-        let room = AtomicI64::new(self.limit.map_or(i64::MAX, |limit| limit.saturating_sub(plan.size) as i64));
+        let room = self.limit.map_or(i64::MAX, |limit| limit.saturating_sub(plan.size) as i64);
+        let shared = Shared { room: room.into(), notes: Mutex::default() };
         let (next, stop, full) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
 
         thread::scope(|scope| {
             for worker in 0..WORKERS.min(count) {
                 let part = part_name(worker);
                 let (plan, commit) = (&plan.download, &listing.commit);
-                let (progress, room, next, stop, full) = (&progress, &room, &next, &stop, &full);
+                let (progress, shared, next, stop, full) = (&progress, &shared, &next, &stop, &full);
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) && !self.cancelled() {
                         let Some(order) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
@@ -235,7 +243,7 @@ impl Job<'_> {
                         let result = if full.load(Ordering::Relaxed) && order.image.size <= MAX_LFS_POINTER {
                             Ok(Outcome::NoRoom)
                         } else {
-                            self.download(commit, order, &part, room)
+                            self.download(commit, order, &part, shared)
                         };
 
                         let mut progress = progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -361,17 +369,17 @@ impl Job<'_> {
 
     /// Downloads an image. If the connection breaks, it is given a few more chances, because a
     /// long download shouldn't end with the first hiccup.
-    fn download(&self, commit: &str, order: &Order, part: &str, room: &AtomicI64) -> Result<Outcome> {
+    fn download(&self, commit: &str, order: &Order, part: &str, shared: &Shared) -> Result<Outcome> {
         for attempt in 1..3 {
-            match self.try_download(commit, order, part, room) {
+            match self.try_download(commit, order, part, shared) {
                 Err(Error::Offline(_)) if !self.cancelled() => thread::sleep(self.github.retry_delay * attempt),
                 result => return result,
             }
         }
-        self.try_download(commit, order, part, room)
+        self.try_download(commit, order, part, shared)
     }
 
-    fn try_download(&self, commit: &str, order: &Order, part: &str, room: &AtomicI64) -> Result<Outcome> {
+    fn try_download(&self, commit: &str, order: &Order, part: &str, shared: &Shared) -> Result<Outcome> {
         let image = &order.image;
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let mut download = self.github.open(self.source, commit, image).map_err(|error| match error {
@@ -379,19 +387,19 @@ impl Job<'_> {
             error => error,
         })?;
         let extra = download.size.saturating_sub(image.size) as i64;
-        if extra > 0 && room.fetch_sub(extra, Ordering::Relaxed) < extra {
-            room.fetch_add(extra, Ordering::Relaxed);
+        if extra > 0 && shared.room.fetch_sub(extra, Ordering::Relaxed) < extra {
+            shared.room.fetch_add(extra, Ordering::Relaxed);
             return Ok(Outcome::NoRoom);
         }
-        let result = self.save(&mut download, order, part);
+        let result = self.save(&mut download, order, part, &shared.notes);
         if !matches!(result, Ok(Outcome::Saved(_))) {
-            room.fetch_add(extra, Ordering::Relaxed);
+            shared.room.fetch_add(extra, Ordering::Relaxed);
         }
         result
     }
 
     /// Writes a download to its place, but only once it has proved to be complete.
-    fn save(&self, download: &mut Download, order: &Order, part: &str) -> Result<Outcome> {
+    fn save(&self, download: &mut Download, order: &Order, part: &str, notes: &Mutex<()>) -> Result<Outcome> {
         let Order { image, file, old } = order;
         let (part_path, target) = (self.dir.join(part), self.dir.join(file));
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
@@ -437,9 +445,12 @@ impl Job<'_> {
         let entry = Entry { file: file.clone(), ..entry };
         // First a note of whose file it will be, in case the process is killed.
         let note = serde_json::to_string(&(&image.sha, &entry)).unwrap_or_default() + "\n";
+        let take_note = || {
+            let _turn = notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            File::options().create(true).append(true).open(self.dir.join(NOTES))?.write_all(note.as_bytes())
+        };
         fs::create_dir_all(target.parent().unwrap_or(self.dir))
-            .and_then(|()| File::options().create(true).append(true).open(self.dir.join(NOTES)))
-            .and_then(|mut notes| notes.write_all(note.as_bytes()))
+            .and_then(|()| take_note())
             .and_then(|()| files::replace(&part_path, &target))
             .map_err(failed)?;
         Ok(Outcome::Saved(entry))
