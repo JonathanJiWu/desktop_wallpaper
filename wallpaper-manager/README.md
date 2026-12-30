@@ -11,9 +11,9 @@ to install, no administrator rights, no service.
 
 ## Install
 
-1. Download `WallpaperManager-windows-x64.zip` from [the latest
-   release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), or [build it
-   yourself](#build-it-yourself).
+1. Download `WallpaperManager-windows-x64.zip` from
+   [the latest release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), or
+   [build it yourself](#build-it-yourself).
 2. Unpack the whole zip file and double-click **install.cmd**.
 
 The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
@@ -110,10 +110,10 @@ wallpaper set ($wallpapers | Get-Random).file
   edited.
 - **Each collection may take up to 2 GB.** From larger repositories you get a random selection that stays the same
   from one refresh to the next. Change this with `wallpaper limit` or in the window.
-- **Each monitor has its own wallpaper.** Monitors that are higher than wide get pictures of that shape, and wide
-  monitors get wide ones, as long as your collections have at least one. Of those, a monitor gets only the ones that
-  are large enough for it, if there are at least ten. When you plug in or turn a monitor, it gets a wallpaper that
-  suits it after a few seconds. Span shows one picture across all monitors.
+- **Each monitor has its own wallpaper.** Upright monitors get upright pictures and wide ones get wide pictures, as
+  long as your collections have at least one. If at least ten of those are large enough for the monitor, it gets only
+  these. A monitor that you plug in or turn gets a wallpaper that suits it after a few seconds. Span shows one picture
+  across all monitors.
 - **No repeats.** Every wallpaper of the enabled collections is shown once, in random order, before any is shown
   again, and never on two monitors at a time. Only a monitor for which there are few suitable wallpapers shows those
   more often.

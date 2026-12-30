@@ -12,6 +12,7 @@ use wallpaper_manager::app::App;
 use wallpaper_manager::github::{Listing, RemoteImage, Repo};
 use wallpaper_manager::preview::Preview;
 use wallpaper_manager::source::Source;
+use wallpaper_manager::store::Collection;
 use wallpaper_manager::{Error, text};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -441,11 +442,17 @@ impl Dialog {
         let (summary, about) = match (source, &preview, problem) {
             (None, ..) => ("Select a repository to see its wallpapers".into(), String::new()),
             (Some(source), Some(preview), _) => {
-                let summary = preview.summary(self.app.settings().limit_mb);
-                let name = format!("{}/{}", source.owner, source.repo);
-                let repos = self.repos.borrow();
-                let repo = repos.iter().find(|repo| repo.name.eq_ignore_ascii_case(&name));
-                (format!("{}: {summary}", source.name()), repo.map(|repo| repo.about.clone()).unwrap_or_default())
+                let (settings, name) = (self.app.settings(), source.name());
+                let is_there = |collection: &Collection| collection.name().eq_ignore_ascii_case(&name);
+                let about = if settings.collections.iter().any(is_there) {
+                    "This is one of your collections already.".into()
+                } else {
+                    let name = format!("{}/{}", source.owner, source.repo);
+                    let repos = self.repos.borrow();
+                    let repo = repos.iter().find(|repo| repo.name.eq_ignore_ascii_case(&name));
+                    repo.map(|repo| repo.about.clone()).unwrap_or_default()
+                };
+                (format!("{name}: {}", preview.summary(settings.limit_mb)), about)
             }
             (Some(source), None, Some(problem)) => (format!("No preview of {}", source.name()), problem.to_string()),
             (Some(source), None, None) => (format!("Looking at {}...", source.name()), String::new()),
