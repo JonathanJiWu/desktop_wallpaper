@@ -3,7 +3,7 @@ name: Explore
 
 on:
   push:
-    paths: ['.github/workflows/explore.yml', '.github/explore.ps1']
+    paths: ['.github/workflows/explore.yml', '.github/explore*.ps1']
 
 permissions:
   contents: read
@@ -14,6 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-11-arm, windows-latest]
+        installer: [released, corrected]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -28,4 +29,4 @@ jobs:
           curl.exe -fsSLo new.zip https://github.com/${{ github.repository }}/releases/latest/download/WallpaperManager-windows-x64.zip
           New-Item package -ItemType Directory | Out-Null
           tar.exe -xf new.zip -C package
-          .github/explore.ps1 -Package package
+          .github/explore.ps1 -Package package -Installer ${{ matrix.installer }}

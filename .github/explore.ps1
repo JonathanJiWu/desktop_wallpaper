@@ -1,71 +1,30 @@
-# Temporary: who has the program's file open after its window was closed, and for how long?
-param([Parameter(Mandatory)] [string] $Package)
+# Temporary: how often does an update fail because the program's file is still in use?
+param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] $Installer)
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\..\wallpaper-manager\tests\desktop.ps1"
-Add-Type @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
+$Package = (Resolve-Path $Package).Path
+if ($Installer -eq 'corrected') { Copy-Item "$PSScriptRoot\explore-install.ps1" "$Package\install.ps1" -Force }
+$bytes = [IO.File]::ReadAllBytes("$Package\WallpaperManager.exe")
 
-public static class Users {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Info {
-        public int Id, StartLow, StartHigh;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string App;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service;
-        public int Type, Status, Session, Restartable;
-    }
-    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, StringBuilder key);
-    [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session);
-    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint files, string[] names, uint applications, IntPtr a, uint services, IntPtr b);
-    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] Info[] infos, ref uint reasons);
-
-    public static string Of(string file) {
-        uint session, needed, count = 20, reasons = 0;
-        if (RmStartSession(out session, 0, new StringBuilder(64)) != 0) return "no session";
-        try {
-            RmRegisterResources(session, 1, new string[] { file }, 0, IntPtr.Zero, 0, IntPtr.Zero);
-            Info[] infos = new Info[20];
-            int answer = RmGetList(session, out needed, ref count, infos, ref reasons);
-            if (answer != 0) return "answer " + answer;
-            List<string> names = new List<string>();
-            for (int i = 0; i < count; i++) names.Add(infos[i].App + " (" + infos[i].Id + " " + infos[i].Service + ")");
-            return string.Join(", ", names.ToArray());
-        } finally { RmEndSession(session); }
-    }
-}
-'@
-
-function Test-Free([string] $File) {
-    try { [IO.File]::Open($File, 'Open', 'ReadWrite', 'None').Close(); $true } catch { $false }
-}
-
-$bytes = [IO.File]::ReadAllBytes((Resolve-Path "$Package\WallpaperManager.exe").Path)
-foreach ($pause in 0, 0, 0, 1500, 5000) {
-    # Another byte at the end makes it a program that Windows has never seen.
-    $folder = (New-Item "$env:LOCALAPPDATA\Explore\$([Guid]::NewGuid())" -ItemType Directory -Force).FullName
-    $file = "$folder\WallpaperManager.exe"
-    [IO.File]::WriteAllBytes($file, $bytes + [Guid]::NewGuid().ToByteArray())
-    Start-Process $file
-    $window = Wait-Window WallpaperManagerWindow
-    Start-Sleep -Milliseconds $pause
-    $process = Get-Process WallpaperManager
-    [Ui]::Close($window)
+function Update {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $gone = $ended = $free = $null
-    $holders = New-Object System.Collections.Generic.List[string]
-    while ($watch.Elapsed.TotalSeconds -lt 20 -and ($null -eq $free -or $null -eq $ended)) {
-        $now = $watch.ElapsedMilliseconds
-        if ($null -eq $gone -and [Ui]::Window('WallpaperManagerWindow') -eq 0) { $gone = $now }
-        if ($null -eq $ended -and $process.HasExited) { $ended = $now }
-        if (Test-Free $file) { if ($null -eq $free) { $free = $now } }
-        else {
-            $line = "$([Users]::Of($file)); seen by its name: $([bool] (Get-Process WallpaperManager -ErrorAction Ignore)), path: '$((Get-Process WallpaperManager -ErrorAction Ignore).Path)'"
-            if (-not $holders.Count -or $holders[$holders.Count - 1] -notlike "*: $line") { $holders.Add("$now ms: $line") }
-        }
-    }
-    Note "Closed $pause ms after the start: window gone after $gone ms, process ended after $ended ms, file free after $free ms"
-    $holders | Select-Object -First 8 | ForEach-Object { Note "   $_" }
+    $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Quiet 2>&1 | ForEach-Object { "$_" }) -join ' '
+    $ok = $said -like '*is installed.*'
+    "$(if ($ok) { 'worked' } else { 'FAILED' }) in $($watch.ElapsedMilliseconds) ms$(if (-not $ok) { ": $($said.Substring(0, [Math]::Min(160, $said.Length)))" })"
 }
-exit (Publish-Results 'Explore')
+
+Note "First: $(Update)"
+# Again at once, with a program that Windows has never seen before
+foreach ($pause in 0.3, 0.6, 1, 1.5, 2, 3) {
+    [IO.File]::WriteAllBytes("$Package\WallpaperManager.exe", $bytes + [Guid]::NewGuid().ToByteArray())
+    Update | Out-Null
+    Start-Sleep -Milliseconds ($pause * 1000)
+    Note "New program, updated $pause s after its start: $(Update)"
+}
+# As in real life: it has been running for a while.
+foreach ($number in 1..6) {
+    Start-Sleep 18
+    Note "Running for 18 s ($number): $(Update)"
+}
+exit 0
