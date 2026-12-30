@@ -10,11 +10,15 @@
 
 .PARAMETER Public
     A small public repository, which is read without a token, the way most people do it.
+
+.PARAMETER Screenshot
+    Where to save a picture of the window with the wallpapers of the first repository.
 #>
 param(
     [Parameter(Mandatory)] [string] $Program,
     [Parameter(Mandatory)] [string] $Repository,
-    [string] $Public = 'https://github.com/tokyo-night/wallpapers'
+    [string] $Public = 'https://github.com/tokyo-night/wallpapers',
+    [string] $Screenshot
 )
 
 # Not Stop: Windows PowerShell would end the script when a command prints an error.
@@ -26,7 +30,10 @@ function Check([string] $What, $Ok) {
     $lines.Add($line)
 }
 
-function Test-Repository([string] $Link) {
+function Note([string] $Text) { Write-Host $Text }
+. "$PSScriptRoot\desktop.ps1"
+
+function Test-Repository([string] $Link, [string] $Picture) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $answer = (& $Program add $Link 2>&1 | ForEach-Object { "$_" }) -join ' '
     if ($answer -like '*hourly limit*') {
@@ -43,10 +50,19 @@ function Test-Repository([string] $Link) {
     Check "Refresh: $answer" ("$answer" -like '*up to date*')
     $answer = & $Program next
     Check "$answer" ($LASTEXITCODE -eq 0)
+    if ($Picture) {
+        Clear-Desktop
+        & $Program open
+        $window = Wait-Window WallpaperManagerWindow
+        Start-Sleep 8 # For the thumbnails.
+        Save-Screen (Join-Path $PWD $Picture)
+        [Ui]::Close($window)
+        & $Program exit | Out-Null
+    }
     & $Program remove $Link | Out-Null
 }
 
-Test-Repository $Repository
+Test-Repository $Repository $Screenshot
 $token = $env:WALLPAPER_GITHUB_TOKEN
 $env:WALLPAPER_GITHUB_TOKEN = ''
 Test-Repository $Public

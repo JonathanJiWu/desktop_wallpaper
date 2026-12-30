@@ -20,7 +20,8 @@
 param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] $Output, [switch] $HalfHour)
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+. "$PSScriptRoot\desktop.ps1"
 $Output = (New-Item $Output -ItemType Directory -Force).FullName
 $results = New-Object System.Collections.Generic.List[string]
 $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
@@ -35,13 +36,6 @@ function Check([string] $What, $Ok, [string] $Detail) {
 }
 
 function Note([string] $Text) { Write-Host $Text; $results.Add("      $Text") }
-
-# The names of the parameters are visible to the script block, so they must not hide its own.
-function Wait-Until([scriptblock] $WaitFor, [double] $Seconds = 10) {
-    $waitEnd = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $waitEnd) { if (& $WaitFor) { return $true }; Start-Sleep -Milliseconds 100 }
-    return [bool] (& $WaitFor)
-}
 
 # Runs a command that may fail and returns everything it says. Windows PowerShell would otherwise
 # end the script at the first line of an error message.
@@ -64,101 +58,9 @@ function New-Picture([string] $Path, [string] $Color, [int] $Width = 1600, [int]
     $graphics.Dispose(); $bitmap.Dispose()
 }
 
-function Get-Screen {
-    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
-    $graphics.Dispose()
-    $bitmap
-}
-
-function Save-Screen([string] $Name) { $screen = Get-Screen; $screen.Save("$Output\$Name.png"); $screen.Dispose() }
-
-# Operates the controls of a window by their numbers in src/bin/WallpaperManager.
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class Ui {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string windowClass, string title);
-    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window, int id);
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
-    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, string b);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, StringBuilder b);
-
-    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
-    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int size);
-
-    // The top-level window that can be seen at a place on the screen, and what it is.
-    public static IntPtr At(int x, int y) { return GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2); }
-    public static string Name(IntPtr window) {
-        StringBuilder name = new StringBuilder(200), title = new StringBuilder(200);
-        GetClassName(window, name, name.Capacity);
-        SendMessage(window, 0xD, (IntPtr) title.Capacity, title);
-        return name + " '" + title + "'";
-    }
-    public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
-    public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
-    public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
-
-    public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }
-    public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
-    public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
-    public static void Enter(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) 13, IntPtr.Zero); }
-    public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
-    public static string Text(IntPtr window, int id) {
-        StringBuilder text = new StringBuilder(1000);
-        SendMessage(GetDlgItem(window, id), 0xD, (IntPtr) text.Capacity, text);
-        return text.ToString();
-    }
-}
-'@
-# Gets everything out of the way that would hide the desktop.
-function Clear-Desktop {
-    [Ui]::Close([Ui]::Window('WallpaperManagerWindow'))
-    (New-Object -ComObject Shell.Application).MinimizeAll()
-    Start-Sleep 2
-    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    foreach ($try in 1..8) {
-        $cover = foreach ($spot in (0.5, 0.5), (0.98, 0.05), (0.7, 0.7)) {
-            $window = [Ui]::At([int] ($area.Width * $spot[0]), [int] ($area.Height * $spot[1]))
-            if (-not [Ui]::IsDesktop($window)) { $window }
-        }
-        if (-not $cover) { return }
-        foreach ($window in $cover) {
-            Note "The desktop is hidden by $([Ui]::Name($window))"
-            if ($try -le 4) { [Ui]::Minimize($window) } else { [Ui]::Close($window) }
-        }
-        Start-Sleep 1
-    }
-}
-
-# Whether the desktop has a color at a place given in fractions of the screen.
-function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [double] $Seconds = 10) {
-    $expected = [System.Drawing.Color]::FromName($Color)
-    Wait-Until -Seconds $Seconds {
-        $screen = Get-Screen
-        $actual = $screen.GetPixel([int] ($screen.Width * $X), [int] ($screen.Height * $Y))
-        $screen.Dispose()
-        $script:seen = "$($actual.R),$($actual.G),$($actual.B)"
-        ([Math]::Abs($actual.R - $expected.R) + [Math]::Abs($actual.G - $expected.G) + [Math]::Abs($actual.B - $expected.B)) -lt 30
-    }
-}
-
 $ids = @{
     Collections = 101; Add = 102; Refresh = 103; WallpapersHeading = 110; Wallpapers = 111; Toggle = 122; Next = 124; NextChange = 127
     Startup = 141; Status = 150; Link = 201; Results = 204; Ok = 1
-}
-
-function Wait-Window([string] $Class) {
-    Wait-Until { [Ui]::Window($Class) -ne 0 } | Out-Null
-    [Ui]::Window($Class)
 }
 
 Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
@@ -254,6 +156,8 @@ try {
     $size = (Get-ChildItem $programs | Measure-Object Length -Sum).Sum / 1MB
     Check '1. The program is small' ($size -lt 3) ('{0:n1} MB on disk' -f $size)
 
+    # New machines greet their user with a full-screen introduction.
+    Clear-Desktop
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Start-Process "$programs\WallpaperManager.exe"
     $window = Wait-Window WallpaperManagerWindow
@@ -269,7 +173,7 @@ try {
     [Ui]::Enter($dialog, $ids.Link)
     Check '2. Enter searches for words' (Wait-Until { Select-String 'q=only%20words' "$Output\requests.txt" -Quiet })
     [Ui]::Type($dialog, $ids.Link, 'https://github.com/octo/nested/tree/main')
-    Save-Screen 'add-dialog'
+    Save-Screen "$Output\add-dialog.png"
     [Ui]::Click($dialog, $ids.Ok)
     Check '2. A repository is added with the window' (Wait-Until { (wallpaper list --json | ConvertFrom-Json).Count -eq 2 })
     Check '3. All images are downloaded' (Wait-Until { (Status).wallpapers -eq 6 }) "$((Status).wallpapers) wallpapers"
@@ -282,11 +186,11 @@ try {
     $shown = Wait-Until { [Ui]::Rows($window, $ids.Collections) -eq 2 -and [Ui]::Rows($window, $ids.Wallpapers) -eq 3 }
     Check '4. The window shows them' $shown "$([Ui]::Text($window, $ids.WallpapersHeading))"
     Start-Sleep 2
-    Save-Screen 'window'
+    Save-Screen "$Output\window.png"
 
     # 5. Fill, and the other modes
     Clear-Desktop
-    Save-Screen 'cleared'
+    Save-Screen "$Output\cleared.png"
     $desktop = 'HKCU:\Control Panel\Desktop'
     foreach ($name in 'red.png', 'green.jpg', 'blue.bmp') {
         wallpaper set $name | Out-Null
@@ -459,7 +363,7 @@ try {
     $names = $elements | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') '$($_.Current.Name)'" }
     Note "Accessibility: $($names -join ', ')"
     Start-Sleep 1
-    Save-Screen 'window-again'
+    Save-Screen "$Output\window-again.png"
     $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
     $process.Refresh()
     Note ('Memory with the window open: {0:n1} MB private, {1:n1} MB working set' -f ($process.PrivateMemorySize64 / 1MB), ($process.WorkingSet64 / 1MB))
@@ -474,7 +378,8 @@ try {
     $before = Current
     wallpaper next | Out-Null
     Check 'The slideshow survives a restart of Explorer' ((Tray).Id -eq $tray.Id -and (Current) -ne $before)
-    Save-Screen 'desktop'
+    Clear-Desktop
+    Save-Screen "$Output\desktop.png"
 
     # 10. Resources: a minute of waiting, then a few changes
     wallpaper exit | Out-Null
@@ -533,7 +438,7 @@ try {
 }
 catch {
     Check 'The test itself' $false "$_ $($_.ScriptStackTrace)"
-    try { Save-Screen 'failure' } catch { Write-Host "No screenshot: $_" }
+    try { Save-Screen "$Output\failure.png" } catch { Write-Host "No screenshot: $_" }
 }
 finally {
     Stop-Process $server -ErrorAction Ignore

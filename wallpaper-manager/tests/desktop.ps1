@@ -1,0 +1,103 @@
+# What the tests need to look at the desktop and to operate the window. Uses a function called Note
+# of the script that includes it.
+
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+
+# The names of the parameters are visible to the script block, so they must not hide its own.
+function Wait-Until([scriptblock] $WaitFor, [double] $Seconds = 10) {
+    $waitEnd = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $waitEnd) { if (& $WaitFor) { return $true }; Start-Sleep -Milliseconds 100 }
+    return [bool] (& $WaitFor)
+}
+
+function Get-Screen {
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+    $graphics.Dispose()
+    $bitmap
+}
+
+function Save-Screen([string] $File) { $screen = Get-Screen; $screen.Save($File); $screen.Dispose() }
+
+# Operates the controls of a window by their numbers in src/bin/WallpaperManager.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class Ui {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string windowClass, string title);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, string b);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, StringBuilder b);
+
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int size);
+
+    // The top-level window that can be seen at a place on the screen, and what it is.
+    public static IntPtr At(int x, int y) { return GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2); }
+    public static string Name(IntPtr window) {
+        StringBuilder name = new StringBuilder(200), title = new StringBuilder(200);
+        GetClassName(window, name, name.Capacity);
+        SendMessage(window, 0xD, (IntPtr) title.Capacity, title);
+        return name + " '" + title + "'";
+    }
+    public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
+    public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
+    public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
+
+    public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }
+    public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
+    public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
+    public static void Enter(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) 13, IntPtr.Zero); }
+    public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
+    public static string Text(IntPtr window, int id) {
+        StringBuilder text = new StringBuilder(1000);
+        SendMessage(GetDlgItem(window, id), 0xD, (IntPtr) text.Capacity, text);
+        return text.ToString();
+    }
+}
+'@
+function Wait-Window([string] $Class) {
+    Wait-Until { [Ui]::Window($Class) -ne 0 } | Out-Null
+    [Ui]::Window($Class)
+}
+
+# Gets everything out of the way that would hide the desktop.
+function Clear-Desktop {
+    [Ui]::Close([Ui]::Window('WallpaperManagerWindow'))
+    (New-Object -ComObject Shell.Application).MinimizeAll()
+    Start-Sleep 2
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    foreach ($try in 1..8) {
+        $cover = foreach ($spot in (0.5, 0.5), (0.98, 0.05), (0.7, 0.7)) {
+            $window = [Ui]::At([int] ($area.Width * $spot[0]), [int] ($area.Height * $spot[1]))
+            if (-not [Ui]::IsDesktop($window)) { $window }
+        }
+        if (-not $cover) { return }
+        foreach ($window in $cover) {
+            Note "The desktop is hidden by $([Ui]::Name($window))"
+            if ($try -le 4) { [Ui]::Minimize($window) } else { [Ui]::Close($window) }
+        }
+        Start-Sleep 1
+    }
+}
+
+# Whether the desktop has a color at a place given in fractions of the screen.
+function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [double] $Seconds = 10) {
+    $expected = [System.Drawing.Color]::FromName($Color)
+    Wait-Until -Seconds $Seconds {
+        $screen = Get-Screen
+        $actual = $screen.GetPixel([int] ($screen.Width * $X), [int] ($screen.Height * $Y))
+        $screen.Dispose()
+        $script:seen = "$($actual.R),$($actual.G),$($actual.B)"
+        ([Math]::Abs($actual.R - $expected.R) + [Math]::Abs($actual.G - $expected.G) + [Math]::Abs($actual.B - $expected.B)) -lt 30
+    }
+}

@@ -88,7 +88,7 @@ jobs:
         shell: powershell
         env:
           WALLPAPER_GITHUB_TOKEN: ${{ github.token }}
-        run: wallpaper-manager/tests/live.ps1 -Program package/wallpaper.exe -Repository ${{ github.repository }}
+        run: wallpaper-manager/tests/live.ps1 -Program package/wallpaper.exe -Repository ${{ github.repository }} -Screenshot output/real.png
       - uses: actions/upload-artifact@v6
         if: always()
         with:

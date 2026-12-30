@@ -15,6 +15,7 @@ use wallpaper_manager::sync::Event;
 use wallpaper_manager::win::{CHANGED, WINDOW_CLASS};
 use wallpaper_manager::{Error, text};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::SystemServices::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -308,8 +309,13 @@ impl Main {
         self.reload();
         // SAFETY: plain calls with our own window.
         unsafe {
-            let (width, height) = (self.scaled(920), self.scaled(640));
-            let _ = SetWindowPos(self.window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+            // In the middle of the screen, and no larger than the space above the taskbar.
+            let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut screen);
+            let RECT { left, top, right, bottom } = screen.rcWork;
+            let (width, height) = (self.scaled(920).min(right - left), self.scaled(640).min(bottom - top));
+            let (x, y) = ((left + right - width) / 2, (top + bottom - height) / 2);
+            let _ = MoveWindow(self.window, x, y, width, height, false);
             let _ = ShowWindow(self.window, SW_SHOWDEFAULT);
             let _ = SetForegroundWindow(self.window);
             let _ = SetFocus(Some(if self.rows.borrow().is_empty() { self.item(ADD) } else { self.item(WALLPAPERS) }));
