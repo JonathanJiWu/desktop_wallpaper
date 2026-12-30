@@ -98,7 +98,7 @@ function Get-Background {
 # Opens the menu of the icon next to the clock with the mouse and presses a key in it.
 function Use-Menu([byte] $Key) {
     # GitHub's machine with Windows 11 keeps opening this in a terminal, which closes any menu.
-    Get-Process wsl, WindowsTerminal -ErrorAction Ignore | Stop-Process -Force
+    Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
     $place = [Ui]::IconPlace([Ui]::Window('WallpaperManagerTray'))
     [Ui]::Mouse($place[0], $place[1], $true)
     $opened = Wait-Until { [Ui]::Visible() | Where-Object { [Ui]::Name($_) -like '#32768 *' } } 5
@@ -473,7 +473,8 @@ try {
     Start-Sleep 3
     Save-Screen "$Output\preview.png"
     Check 'Window: Preview opens the image and holds up nothing' ($opened -and $responds) "responds: $responds, opened: $([Ui]::Name((& $middle)))"
-    Get-Process mspaint, OpenWith -ErrorAction Ignore | Stop-Process -Force
+    # A program with the picture stays open until the end. It must not be in the way of anything.
+    Get-Process OpenWith -ErrorAction Ignore | Stop-Process -Force
 
     $spoken = foreach ($name in 'Collections', 'Add', 'Refresh', 'Remove', 'Wallpapers', 'Show', 'Preview', 'Toggle', 'Next', 'Interval', 'Mode', 'Startup') {
         "$name '$(try { [Ui]::SpokenName($window, $ids[$name]) } catch { Note "$name`: $_" })'"
@@ -484,7 +485,7 @@ try {
     $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
     $process.Refresh()
     Note ('Memory with the window open: {0:n1} MB private, {1:n1} MB working set' -f ($process.PrivateMemorySize64 / 1MB), ($process.WorkingSet64 / 1MB))
-    $process.CloseMainWindow() | Out-Null
+    [Ui]::Close($window)
     Check 'Window: closing it ends its process and keeps the tray' ($process.WaitForExit(5000) -and (Status).running)
 
     # The shell restarts now and then. The icon must come back. Windows 11 hides new icons behind
