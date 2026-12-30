@@ -171,10 +171,28 @@ try {
     [Ui]::Type($dialog, $ids.Link, 'only words')
     [Ui]::Press($dialog, $ids.Link, $keys.Enter)
     Check '2. Enter searches for words' (Wait-Until { Select-String 'q=only%20words' "$Output\requests.txt" -Quiet })
+
+    # What a repository has, before it is added
+    $asked = { param($What) @(Select-String $What "$Output\requests.txt" -SimpleMatch).Count }
+    [Ui]::Press($dialog, $ids.Results, $keys.End)
+    $shown = Wait-Until { [Ui]::Text($dialog, $ids.Summary) -like 'octo/colors: 3 wallpapers, *' }
+    Check 'Preview: selecting a repository shows what it has' ($shown -and [Ui]::Text($dialog, $ids.Link) -eq 'octo/colors') "$([Ui]::Text($dialog, $ids.Summary)) ($([Ui]::Text($dialog, $ids.About)))"
+    [Ui]::Type($dialog, $ids.Link, 'octo/missing')
+    $explained = Wait-Until { [Ui]::Text($dialog, $ids.About) -like "octo/missing wasn't found*" }
+    Check 'Preview: a repository that does not exist is explained' ($explained -and [Ui]::Rows($dialog, $ids.Previews) -eq 0) "$([Ui]::Text($dialog, $ids.Summary)): $([Ui]::Text($dialog, $ids.About))"
     [Ui]::Type($dialog, $ids.Link, 'https://github.com/octo/nested/tree/main')
+    $colors = 'Orange', 'Purple', 'Magenta'
+    $shown = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -eq 3 -and @(Find-Colors $dialog $ids.Previews $colors).Count -eq 3 }
+    Check 'Preview: a link shows the wallpapers themselves' $shown "$([Ui]::Text($dialog, $ids.Summary)): $(Find-Colors $dialog $ids.Previews $colors)"
     Save-Screen "$Output\add-dialog.png"
+    $loaded = & $asked '/raw/octo/nested/'
+    $saved = (Test-Path "$data\Wallpapers\octo__nested") -or (wallpaper list --json | ConvertFrom-Json).Count -ne 1
+    Check 'Preview: each of them is loaded once, and nothing is saved' ($loaded -eq 3 -and -not $saved) "$loaded loaded, saved: $saved"
+    $spoken = foreach ($name in 'Link', 'Results', 'Previews') { "$name '$([Ui]::SpokenName($dialog, $ids[$name]))'" }
+    Check 'Preview: the lists have names for screen readers' (-not ($spoken -like "* ''")) ($spoken -join ', ')
     [Ui]::Click($dialog, $ids.Ok)
     Check '2. A repository is added with the window' (Wait-Until { (wallpaper list --json | ConvertFrom-Json).Count -eq 2 })
+    Check '2. GitHub is not asked again for what the preview knew' ((& $asked '/octo/nested/git/trees/main') -eq 1) "$(& $asked '/octo/nested/git/trees/main') times"
     Check '3. All images are downloaded' (Wait-Until { (Status).wallpapers -eq 6 }) "$((Status).wallpapers) wallpapers"
     $files = Get-ChildItem "$data\Wallpapers" -Recurse -File | Where-Object Name -notlike '.*' | ForEach-Object Name | Sort-Object
     Check '3. Only images are downloaded' (($files -join ' ') -eq 'blue.bmp green.jpg orange.png purple.jpg red.png small.png') ($files -join ' ')

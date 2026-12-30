@@ -12,7 +12,8 @@
     A small public repository, which is read without a token, the way most people do it.
 
 .PARAMETER Screenshot
-    Where to save a picture of the window with the wallpapers of the first repository.
+    Where to save a picture of the window with the wallpapers of the first repository. Next to it,
+    there will be one of the preview.
 #>
 param(
     [Parameter(Mandatory)] [string] $Program,
@@ -51,6 +52,16 @@ function Test-Repository([string] $Link, [string] $Picture) {
         $window = Wait-Window WallpaperManagerWindow
         Start-Sleep 8 # For the thumbnails.
         Save-Screen (Join-Path $PWD $Picture)
+        [Ui]::Click($window, $ids.Add)
+        $dialog = Wait-Window WallpaperManagerAdd
+        [Ui]::Type($dialog, $ids.Link, $Link)
+        $watch.Restart()
+        $listed = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -gt 0 } 20
+        # Gainsboro is close to the gray of the pictures that haven't been loaded.
+        $loaded = Wait-Until { -not (Find-Colors $dialog $ids.Previews Gainsboro) } 60
+        Check "Preview in $([int] $watch.Elapsed.TotalSeconds) s: $([Ui]::Text($dialog, $ids.Summary))" ($listed -and $loaded)
+        Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
+        [Ui]::Close($dialog)
         [Ui]::Close($window)
         & $Program exit | Out-Null
     }

@@ -61,7 +61,8 @@ function Save-Screen([string] $File) { $screen = Get-Screen; $screen.Save($File)
 # The numbers of the controls in src/bin/WallpaperManager.
 $ids = @{
     Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; Preview = 113
-    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150; Link = 201; Results = 204
+    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150
+    Link = 201; Results = 204; Summary = 206; About = 207; Previews = 208
     Ok = 1; Yes = 6
 }
 $keys = @{ Enter = 0x0D; Space = 0x20; End = 0x23; Home = 0x24; Up = 0x26; Down = 0x28 }
@@ -167,6 +168,13 @@ public static class Ui {
     public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
     public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
     public static void Press(IntPtr window, int id, int key) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) key, IntPtr.Zero); }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Place place);
+    // Left, top, width and height of a control on the screen.
+    public static int[] Area(IntPtr window, int id) {
+        Place place;
+        GetWindowRect(GetDlgItem(window, id), out place);
+        return new int[] { place.Left, place.Top, place.Right - place.Left, place.Bottom - place.Top };
+    }
     public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
     public static string Text(IntPtr window, int id) {
         StringBuilder text = new StringBuilder(1000);
@@ -175,6 +183,19 @@ public static class Ui {
     }
 }
 '@
+# Which of these colors take up some space in a control, each at least a hundredth of it.
+function Find-Colors([IntPtr] $Window, [int] $Control, [string[]] $Colors) {
+    $area = [Ui]::Area($Window, $Control)
+    $picture = Get-Screen (New-Object System.Drawing.Rectangle $area[0], $area[1], $area[2], $area[3])
+    $seen = for ($x = 2; $x -lt $picture.Width; $x += 6) { for ($y = 2; $y -lt $picture.Height; $y += 6) { $picture.GetPixel($x, $y) } }
+    $picture.Dispose()
+    $Colors | Where-Object {
+        $color = [System.Drawing.Color]::FromName($_)
+        $same = $seen | Where-Object { [Math]::Abs($_.R - $color.R) + [Math]::Abs($_.G - $color.G) + [Math]::Abs($_.B - $color.B) -lt 30 }
+        @($same).Count -gt $seen.Count / 100
+    }
+}
+
 function Wait-Window([string] $Class) {
     Wait-Until { [Ui]::Window($Class) -ne 0 } | Out-Null
     [Ui]::Window($Class)
