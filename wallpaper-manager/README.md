@@ -3,7 +3,7 @@
 Turns public GitHub repositories into a desktop slideshow for Windows 11. Add a repository, and its images are
 downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode, until you say otherwise.
 
-It is a small native program: 1.2 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
+It is a small native program: 1.3 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
 to install, no administrator rights, no service.
 
 ![The window with a collection of 102 wallpapers](../.github/wallpaper-manager.jpg)
@@ -162,7 +162,7 @@ Measured by `tests/e2e.ps1` on Windows Server 2025, which has the same core and 
 
 | | |
 | --- | --- |
-| Program files | 1.2 MB |
+| Program files | 1.3 MB |
 | Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 0 ms of processor time in 45 s |
 | One change of wallpaper | 9 to 31 ms of processor time |
 | Window | 7 to 9 MB, given back when it is closed |
