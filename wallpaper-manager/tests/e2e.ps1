@@ -20,7 +20,6 @@
 param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] $Output, [switch] $HalfHour)
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 . "$PSScriptRoot\desktop.ps1"
 $Output = (New-Item $Output -ItemType Directory -Force).FullName
 $results = New-Object System.Collections.Generic.List[string]
@@ -155,6 +154,7 @@ try {
     $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').WallpaperManager
     Check '1. It starts with Windows' ($run -eq "`"$programs\WallpaperManager.exe`" --tray") $run
     Check '1. The tray process is running' (Wait-Until { (Status).running })
+    Check '1. Its icon is next to the clock' (Wait-Until { [Ui]::HasIcon([Ui]::Window('WallpaperManagerTray')) })
     $size = (Get-ChildItem $programs | Measure-Object Length -Sum).Sum / 1MB
     Check '1. The program is small' ($size -lt 3) ('{0:n1} MB on disk' -f $size)
 
@@ -333,6 +333,7 @@ try {
         wallpaper exit | Out-Null
         wallpaper next | Out-Null
         wallpaper start | Out-Null
+        Start-Sleep 2 # Until it has taken its first look.
         $state = Get-Content "$data\state.json" -Raw
         $state -replace '"changed": \d+', '"changed": 1000' | Set-Content "$data\state.json" -Encoding Ascii
         $window = [Ui]::Window('WallpaperManagerTray')
@@ -344,12 +345,12 @@ try {
         if (-not $responds) { Tray | Stop-Process -Force }
     }
 
-    # On the runners, the working folder is on another drive.
+    # On most of GitHub's computers, this is another drive.
     wallpaper folder "$Output\moved" | Out-Null
     $status = Status
     wallpaper next | Out-Null
     $moved = $LASTEXITCODE -eq 0 -and $status.folder -eq "$Output\moved" -and $status.wallpapers -eq 6 -and -not (Test-Path "$data\Wallpapers\octo__colors")
-    Check 'The wallpapers can be moved to another drive' $moved "$($status.wallpapers) in $($status.folder)"
+    Check 'The wallpapers can be moved' $moved "$($status.wallpapers) wallpapers, from $(Split-Path $data -Qualifier) to $(Split-Path $status.folder -Qualifier)"
     wallpaper folder "$data\Wallpapers" | Out-Null
     Check 'And back again' ((Status).wallpapers -eq 6 -and -not (Get-ChildItem "$Output\moved" -Force))
 
@@ -428,23 +429,23 @@ try {
     [Ui]::Click([Ui]::Dialog('Wallpaper Manager'), $ids.Yes)
     $gone = Wait-Until { (Status).collections -eq 2 -and -not (Test-Path "$data\Wallpapers\octo__webp") }
     Check 'Window: Remove asks, then deletes the wallpapers' ($asked -and $kept -and $gone) "asked: $asked, kept until then: $kept, gone: $gone"
-    # Which program shows the preview depends on the computer, so only take note of it.
+    # Which program shows the image depends on the computer. If there is none, Windows asks.
     [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
     Start-Sleep -Milliseconds 300
-    $known = @(Get-Process | Where-Object MainWindowTitle | ForEach-Object Id)
-    $opened = { Get-Process | Where-Object { $_.MainWindowTitle -and $_.Id -notin $known } }
+    $known = [Ui]::Visible()
+    $new = { [Ui]::Visible() | Where-Object { $_ -notin $known } }
     [Ui]::Click($window, $ids.Preview)
-    Wait-Until $opened | Out-Null
+    $opened = Wait-Until -Seconds 20 $new
+    $responds = [Ui]::Responds($window)
     Start-Sleep 3
     Save-Screen "$Output\preview.png"
-    Note "Preview opens: $((& $opened | ForEach-Object { "$($_.Name) '$($_.MainWindowTitle)'" }) -join ', ')"
-    & $opened | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+    Check 'Window: Preview opens the image and holds up nothing' ($opened -and $responds) "responds: $responds, opened: $((& $new | ForEach-Object { [Ui]::Name($_) }) -join ', ')"
+    & $new | ForEach-Object { [Ui]::Close($_) }
 
-    # What a screen reader has to work with. Without the first line, every control is a "Pane".
-    try { [System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly('UIAutomationClientsideProviders, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35') } catch { Note "$_" }
-    $elements = [System.Windows.Automation.AutomationElement]::FromHandle($window).FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
-    $names = $elements | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') '$($_.Current.Name)'" }
-    Note "Accessibility: $($names -join ', ')"
+    $spoken = foreach ($name in 'Collections', 'Add', 'Refresh', 'Remove', 'Wallpapers', 'Show', 'Preview', 'Toggle', 'Next', 'Interval', 'Mode', 'Startup') {
+        "$name '$(try { [Ui]::SpokenName($window, $ids[$name]) } catch { Note "$name`: $_" })'"
+    }
+    Check 'Window: every control has a name for screen readers' (-not ($spoken -like "* ''")) ($spoken -join ', ')
     Start-Sleep 1
     Save-Screen "$Output\window-again.png"
     $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
@@ -460,7 +461,9 @@ try {
     Start-Sleep 5
     $before = Current
     wallpaper next | Out-Null
-    Check 'The slideshow survives a restart of Explorer' ((Tray).Id -eq $tray.Id -and (Current) -ne $before)
+    $icon = [Ui]::Window('WallpaperManagerTray')
+    $back = Wait-Until { [Ui]::HasIcon($icon) }
+    Check 'The icon and the slideshow survive a restart of Explorer' ((Tray).Id -eq $tray.Id -and (Current) -ne $before -and [Ui]::Responds($icon) -and $back) "icon: $back"
     Clear-Desktop
     Save-Screen "$Output\desktop.png"
 
@@ -501,9 +504,11 @@ try {
         & powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location '$from'; .\install.ps1 -Quiet"
         $kept = $LASTEXITCODE -eq 0 -and (Wait-Until { (Status).running }) -and (Status).starts_with_windows -and (Status).collections -eq 2
         Check 'Installing again while it is running keeps everything' $kept "from $from"
+        if ($from -ne $programs) {
+            Remove-Item $from -Recurse -Force -ErrorAction Ignore
+            Check 'The unpacked download can be deleted while it is running' (-not (Test-Path $from))
+        }
     }
-    Remove-Item "$Output\unpacked" -Recurse -Force -ErrorAction Ignore
-    Check 'The unpacked download can be deleted while it is running' (-not (Test-Path "$Output\unpacked"))
 
     # 11. Uninstalling, first while a command waits for a server that never answers
     $silent = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 8097)

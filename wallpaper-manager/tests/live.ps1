@@ -74,7 +74,8 @@ $env:WALLPAPER_GITHUB_TOKEN = $token
 foreach ($words in '', 'gruvbox', $Public, $fork) {
     $found = & $Program search $words --json | ConvertFrom-Json
     $names = ($found | Select-Object -First 8).name -join ', '
-    Check "Search '$words': $names" ($LASTEXITCODE -eq 0 -and $names)
+    $expected = if ($words -like 'https:*') { $words -replace '^https://github.com/' } else { '*' }
+    Check "Search '$words': $names" ($LASTEXITCODE -eq 0 -and $names -and $names -like $expected)
 }
 $answer = & $Program search 'octocat/there-is-no-such-repository' 2>&1 | ForEach-Object { "$_" }
 Check "Search for a repository that doesn't exist: $answer" ($LASTEXITCODE -eq 0 -and "$answer" -like 'Nothing was found*')

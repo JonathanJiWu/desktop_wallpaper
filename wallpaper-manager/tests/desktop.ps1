@@ -24,6 +24,7 @@ function Save-Screen([string] $File) { $screen = Get-Screen; $screen.Save($File)
 # Operates the controls of a window by their numbers in src/bin/WallpaperManager.
 Add-Type @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -40,14 +41,24 @@ public static class Ui {
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
 
     // The top-level window that can be seen at a place on the screen, and what it is.
     public static IntPtr At(int x, int y) { return GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2); }
     public static string Name(IntPtr window) {
         StringBuilder name = new StringBuilder(200), title = new StringBuilder(200);
         GetClassName(window, name, name.Capacity);
-        SendMessage(window, 0xD, (IntPtr) title.Capacity, title);
+        GetWindowText(window, title, title.Capacity);
         return name + " '" + title + "'";
+    }
+
+    delegate bool Visit(IntPtr window, IntPtr extra);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr extra);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    public static IntPtr[] Visible() {
+        List<IntPtr> windows = new List<IntPtr>();
+        EnumWindows((window, extra) => { if (IsWindowVisible(window)) windows.Add(window); return true; }, IntPtr.Zero);
+        return windows.ToArray();
     }
     public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
     public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
@@ -59,6 +70,33 @@ public static class Ui {
     }
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr a, IntPtr b, uint flags, uint milliseconds, out IntPtr result);
     public static bool Responds(IntPtr window) { IntPtr result; return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 0, 5000, out result) != IntPtr.Zero; }
+
+    // Whether the taskbar has an icon of this window, be it visible or behind the arrow.
+    [StructLayout(LayoutKind.Sequential)] struct Icon { public int Size; public IntPtr Window; public int Number; public Guid Item; }
+    [StructLayout(LayoutKind.Sequential)] struct Place { public int Left, Top, Right, Bottom; }
+    [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref Icon icon, out Place place);
+    public static bool HasIcon(IntPtr window) {
+        Icon icon = new Icon { Size = Marshal.SizeOf(typeof(Icon)), Window = window, Number = 1 };
+        Place place;
+        return Shell_NotifyIconGetRect(ref icon, out place) >= 0;
+    }
+
+    // What a screen reader calls a control.
+    [ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    interface IAccessible {
+        [return: MarshalAs(UnmanagedType.IDispatch)] object get_accParent();
+        int get_accChildCount();
+        [return: MarshalAs(UnmanagedType.IDispatch)] object get_accChild([MarshalAs(UnmanagedType.Struct)] object child);
+        [return: MarshalAs(UnmanagedType.BStr)] string get_accName([MarshalAs(UnmanagedType.Struct)] object child);
+    }
+    [DllImport("oleacc.dll", PreserveSig = false)]
+    static extern void AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid type, [MarshalAs(UnmanagedType.Interface)] out IAccessible control);
+    public static string SpokenName(IntPtr window, int id) {
+        Guid type = typeof(IAccessible).GUID;
+        IAccessible control;
+        AccessibleObjectFromWindow(GetDlgItem(window, id), 0xFFFFFFFC, ref type, out control);
+        return control.get_accName(0);
+    }
 
     public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
 
