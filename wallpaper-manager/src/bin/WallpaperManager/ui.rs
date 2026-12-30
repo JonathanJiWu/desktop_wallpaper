@@ -293,11 +293,17 @@ impl Drop for Fonts {
 /// Opens a file, a folder or a link in the program that Windows uses for it. The window doesn't
 /// wait for that: it can take long, for example if Windows has to ask for a program first.
 pub fn open(what: &str) {
-    let what = HSTRING::from(what);
+    let what = what.to_string();
     thread::spawn(move || {
         let _com = Com::new();
+        // Null stands for whatever a double-click does. Paint, for one, may "edit" but not "open".
+        let verb = PCWSTR::null();
         // SAFETY: COM is initialised, and the strings outlive the call.
-        unsafe { ShellExecuteW(None, w!("open"), &what, None, None, SW_SHOWNORMAL) };
+        let result = unsafe { ShellExecuteW(None, verb, &HSTRING::from(&what), None, None, SW_SHOWNORMAL) };
+        // Values up to 32 are errors, for historical reasons.
+        if result.0 as usize <= 32 {
+            show_error(None, &format!("Windows couldn't open {what}."));
+        }
     });
 }
 
