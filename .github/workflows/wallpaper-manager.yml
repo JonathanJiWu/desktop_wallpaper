@@ -5,7 +5,7 @@ on:
   push:
     # Not for tags: a release is what has already passed on its branch.
     branches: ['**']
-    paths: ['wallpaper-manager/**', '.github/workflows/wallpaper-manager.yml']
+    paths: ['wallpaper-manager/**', 'README.md', '.github/workflows/wallpaper-manager.yml']
   workflow_dispatch:
 
 permissions:
@@ -160,6 +160,27 @@ jobs:
           path: |
             output/*.png
             output/monitors.txt
+
+  # What people do who have read the README. That installs the latest release rather than this
+  # version, so a problem here doesn't hold back the next one.
+  readme:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /README.md
+            /wallpaper-manager/README.md
+            /wallpaper-manager/tests/
+          sparse-checkout-cone-mode: false
+      - name: Install the latest release with the line in the README
+        shell: powershell
+        run: wallpaper-manager/tests/readme.ps1 README.md, wallpaper-manager/README.md
 
   # A version that isn't released yet is released as soon as it has passed everything on main, with
   # the very package that was tested.
