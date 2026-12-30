@@ -76,25 +76,20 @@ impl System for WinSystem {
     }
 
     fn starts_with_windows(&self) -> bool {
+        // An entry may be left over from a copy of the program that was somewhere else.
+        let command: Vec<u8> = startup_command().encode_utf16().chain([0]).flat_map(u16::to_ne_bytes).collect();
         let switched_off = read_registry(APPROVED_KEY, RRF_RT_REG_BINARY).is_some_and(|data| data[0] & 1 == 1);
-        read_registry(RUN_KEY, RRF_RT_REG_SZ).is_some() && !switched_off
+        read_registry(RUN_KEY, RRF_RT_REG_SZ) == Some(command) && !switched_off
     }
 
     fn set_starts_with_windows(&self, on: bool) -> Result<()> {
         // SAFETY: the data pointer and its size in bytes belong together.
         let result = unsafe {
             if on {
-                let command = HSTRING::from(format!("\"{}\" --tray", program().display()));
-                let size = (command.len() as u32 + 1) * 2;
+                let command = HSTRING::from(startup_command());
+                let (data, size) = (command.as_ptr().cast::<c_void>(), (command.len() as u32 + 1) * 2);
                 let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, RUN_VALUE);
-                RegSetKeyValueW(
-                    HKEY_CURRENT_USER,
-                    RUN_KEY,
-                    RUN_VALUE,
-                    REG_SZ.0,
-                    Some(command.as_ptr().cast::<c_void>()),
-                    size,
-                )
+                RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, REG_SZ.0, Some(data), size)
             } else {
                 RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE)
             }
@@ -212,6 +207,11 @@ fn find_window(class: PCWSTR) -> Option<HWND> {
 /// The program with the tray icon and the window, installed next to this one.
 fn program() -> std::path::PathBuf {
     env::current_exe().unwrap_or_default().with_file_name("WallpaperManager.exe")
+}
+
+/// What Windows should do when the user signs in.
+fn startup_command() -> String {
+    format!("\"{}\" --tray", program().display())
 }
 
 /// Starts the program through the shell, so that it doesn't inherit our output. If it did,
