@@ -194,6 +194,9 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
                 app.set_limit(parse_limit(&given).ok_or_else(usage)?)?;
             }
             writeln!(out, "Most to download per collection: {}", limit_text(app.settings().limit_mb))?;
+            if !given.is_empty() {
+                writeln!(out, "This applies from the next refresh on: wallpaper refresh")?;
+            }
         }
         "open" => app.system.open_window()?,
         "exit" => {
@@ -696,7 +699,7 @@ mod tests {
         for (text, limit) in
             [("500", Some(500)), ("500MB", Some(500)), ("2 gb", Some(2048)), ("1.5GB", Some(1536)), ("none", None)]
         {
-            ok(&world, &format!("limit {text}"));
+            assert!(ok(&world, &format!("limit {text}")).contains("next refresh"), "says when it takes effect");
             assert_eq!(world.app().settings().limit_mb, limit, "{text}");
         }
         assert_ne!(run(&world, "limit lots").code, 0);

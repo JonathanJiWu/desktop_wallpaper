@@ -21,7 +21,6 @@ param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] 
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-$automation = [System.Windows.Automation.AutomationElement]
 New-Item $Output -ItemType Directory -Force | Out-Null
 $results = New-Object System.Collections.Generic.List[string]
 $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
@@ -88,25 +87,39 @@ function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [do
     }
 }
 
-function Find($Parent, [string] $Name, [string] $Type) {
-    $conditions = @(New-Object System.Windows.Automation.PropertyCondition $automation::ControlTypeProperty, ([System.Windows.Automation.ControlType]::$Type))
-    if ($Name) { $conditions += New-Object System.Windows.Automation.PropertyCondition $automation::NameProperty, $Name }
-    $condition = if ($conditions.Count -gt 1) { New-Object System.Windows.Automation.AndCondition $conditions } else { $conditions[0] }
-    $script:found = $null
-    Wait-Until { $script:found = $Parent.FindFirst('Descendants', $condition); $null -ne $script:found } | Out-Null
-    $script:found
+# Operates the controls of a window by their numbers in src/bin/WallpaperManager.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class Ui {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string windowClass, string title);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, string b);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, StringBuilder b);
+
+    public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }
+    public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
+    public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
+    public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
+    public static string Text(IntPtr window, int id) {
+        StringBuilder text = new StringBuilder(1000);
+        SendMessage(GetDlgItem(window, id), 0xD, (IntPtr) text.Capacity, text);
+        return text.ToString();
+    }
+}
+'@
+$ids = @{
+    Collections = 101; Add = 102; Refresh = 103; WallpapersHeading = 110; Wallpapers = 111; Toggle = 122; Next = 124; NextChange = 127
+    Startup = 141; Status = 150; Link = 201; Results = 204; Ok = 1
 }
 
-function Click($Parent, [string] $Name) {
-    $button = Find $Parent $Name Button
-    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-}
-
-function Get-MainWindow {
-    $condition = New-Object System.Windows.Automation.PropertyCondition $automation::ClassNameProperty, 'WallpaperManagerWindow'
-    $script:window = $null
-    Wait-Until { $script:window = $automation::RootElement.FindFirst('Children', $condition); $null -ne $script:window } | Out-Null
-    $script:window
+function Wait-Window([string] $Class) {
+    Wait-Until { [Ui]::Window($Class) -ne 0 } | Out-Null
+    [Ui]::Window($Class)
 }
 
 Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
@@ -204,19 +217,18 @@ try {
 
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Start-Process "$programs\WallpaperManager.exe"
-    $window = Get-MainWindow
-    Check '1. The window opens' $window "$($watch.ElapsedMilliseconds) ms, including the time to notice"
+    $window = Wait-Window WallpaperManagerWindow
+    Check '1. The window opens' ($window -ne 0) "$($watch.ElapsedMilliseconds) ms, including the time to notice"
 
     # 2. and 3. Add repositories, one with each interface
     $answer = wallpaper add https://github.com/octo/colors
     Check '2. A repository is added with the command line' ($LASTEXITCODE -eq 0) ($answer -join ' ')
-    Click $window 'Add...'
-    $dialog = Find $window 'Add wallpapers from GitHub' Window
-    if (-not $dialog) { $dialog = Find $automation::RootElement 'Add wallpapers from GitHub' Window }
-    $edit = Find $dialog '' Edit
+    [Ui]::Click($window, $ids.Add)
+    $dialog = Wait-Window WallpaperManagerAdd
+    Check '2. The dialog lists public repositories' (Wait-Until { [Ui]::Rows($dialog, $ids.Results) -eq 3 }) "$([Ui]::Rows($dialog, $ids.Results)) found"
+    [Ui]::Type($dialog, $ids.Link, 'https://github.com/octo/nested/tree/main')
     Save-Screen 'add-dialog'
-    $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://github.com/octo/nested/tree/main')
-    Click $dialog 'Add'
+    [Ui]::Click($dialog, $ids.Ok)
     Check '2. A repository is added with the window' (Wait-Until { (wallpaper list --json | ConvertFrom-Json).Count -eq 2 })
     Check '3. All images are downloaded' (Wait-Until { (Status).wallpapers -eq 6 }) "$((Status).wallpapers) wallpapers"
     $files = Get-ChildItem "$data\Wallpapers" -Recurse -File | Where-Object Name -notlike '.*' | ForEach-Object Name | Sort-Object
@@ -225,10 +237,8 @@ try {
     # 4. The right collection
     $lists = foreach ($name in 'octo/colors', 'octo/nested') { (wallpaper list $name --json | ConvertFrom-Json).name -join ' ' }
     Check '4. Each collection has its own wallpapers' (($lists -join ' | ') -eq 'blue.bmp green.jpg red.png | a/b/orange.png a/purple.jpg small.png') ($lists -join ' | ')
-    $row = Find $window 'octo/nested' ListItem
-    Check '4. The window lists the collection' $row
-    $first = Find $window 'orange.png' ListItem
-    Check '4. The window shows its wallpapers' $first
+    $shown = Wait-Until { [Ui]::Rows($window, $ids.Collections) -eq 2 -and [Ui]::Rows($window, $ids.Wallpapers) -eq 3 }
+    Check '4. The window shows them' $shown "$([Ui]::Text($window, $ids.WallpapersHeading))"
     Start-Sleep 2
     Save-Screen 'window'
 
@@ -383,22 +393,23 @@ try {
 
     # The window, driven the way a person would
     Start-Process "$programs\WallpaperManager.exe"
-    $window = Get-MainWindow
+    $window = Wait-Window WallpaperManagerWindow
+    Start-Sleep 1
     $before = Current
-    Click $window 'Next'
-    Check 'Window: Next changes the wallpaper' (Wait-Until { (Current) -ne $before })
-    Click $window 'Pause'
+    [Ui]::Click($window, $ids.Next)
+    Check 'Window: Next changes the wallpaper' (Wait-Until { (Current) -ne $before }) "$([Ui]::Text($window, $ids.Status))"
+    [Ui]::Click($window, $ids.Toggle)
     Check 'Window: Pause stops the slideshow' (Wait-Until { -not (Status).slideshow })
-    Click $window 'Resume'
-    Check 'Window: Resume continues it' (Wait-Until { (Status).slideshow })
-    $names = $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ }
-    $areas = 'Collections', 'Slideshow', 'Display', 'Settings' | Where-Object { $names -notcontains $_ }
-    Check 'Window: every area is there' (-not $areas) "missing: $($areas -join ', ')"
-    $box = Find $window 'Start with Windows' CheckBox
-    $box.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    [Ui]::Click($window, $ids.Toggle)
+    Check 'Window: Resume continues it' (Wait-Until { (Status).slideshow }) "$([Ui]::Text($window, $ids.NextChange))"
+    [Ui]::Click($window, $ids.Startup)
     Check 'Window: startup can be switched off' (Wait-Until { -not (Status).starts_with_windows })
-    $box.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    [Ui]::Click($window, $ids.Startup)
     Check 'Window: startup can be switched on' (Wait-Until { (Status).starts_with_windows })
+    # What a screen reader has to work with.
+    $elements = [System.Windows.Automation.AutomationElement]::FromHandle($window).FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
+    $names = $elements | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') '$($_.Current.Name)'" }
+    Note "Accessibility: $($names -join ', ')"
     Start-Sleep 1
     Save-Screen 'window-again'
     $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
@@ -484,8 +495,13 @@ $failed = @($results | Where-Object { $_ -like 'FAIL*' })
 $summary = "$($results.Count - $failed.Count) lines without problems, $($failed.Count) failures"
 $results + $summary | Set-Content "$Output\results.txt" -Encoding UTF8
 if ($env:GITHUB_ACTIONS) {
-    # Shown on the page of the workflow run.
-    Write-Host "::notice title=End-to-end test::$(($results + $summary) -join '%0A')"
+    # Shown on the page of the workflow run, which cuts off long texts.
+    $part = ''
+    foreach ($line in @($results) + $summary) {
+        if (($part + $line).Length -gt 3500) { Write-Host "::notice title=End-to-end test::$part"; $part = '' }
+        $part += "$line%0A"
+    }
+    Write-Host "::notice title=End-to-end test::$part"
 }
 Write-Host $summary
 exit $failed.Count

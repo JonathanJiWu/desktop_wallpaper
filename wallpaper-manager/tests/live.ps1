@@ -32,11 +32,10 @@ Say "$(if (@($found).Count -ge 10) { 'PASS' } else { 'FAIL' })  Search finds $(@
 
 if ($env:EXPLORE) {
     $headers = @{ Authorization = "Bearer $env:WALLPAPER_GITHUB_TOKEN" }
-    foreach ($q in 'wallpapers', 'topic:wallpapers', 'wallpapers in:name', 'wallpaper collection', 'nature wallpapers', 'gruvbox wallpapers') {
-        Say "--- $q"
-        $r = Invoke-RestMethod "https://api.github.com/search/repositories?q=$([uri]::EscapeDataString($q))&sort=stars&order=desc&per_page=100" -Headers $headers
+    foreach ($q in 'wallpapers in:name size:>20000', 'topic:wallpapers size:>20000', 'wallpapers size:>20000', 'walls in:name size:>50000', 'nature wallpapers size:>20000', 'gruvbox wallpapers size:>20000', 'wallpapers in:name size:5000..60000') {
+        $r = Invoke-RestMethod "https://api.github.com/search/repositories?q=$([uri]::EscapeDataString($q))&sort=stars&order=desc&per_page=60" -Headers $headers
         $line = foreach ($i in $r.items) { "$($i.full_name)|$($i.language)|$([int] ($i.size / 1024))|$($i.stargazers_count)" }
-        Say ($line -join '; ')
+        Write-Host "::notice title=Search $q::$($r.total_count) - $($line -join '; ')"
         Start-Sleep 2
     }
 }
