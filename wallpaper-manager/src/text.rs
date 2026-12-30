@@ -27,7 +27,11 @@ pub fn size(bytes: u64) -> String {
         MB..GB => format!("{} MB", (bytes + MB / 2) / MB),
         _ => {
             let tenths = (bytes * 10 + GB / 2) / GB;
-            if tenths % 10 == 0 { format!("{} GB", tenths / 10) } else { format!("{}.{} GB", tenths / 10, tenths % 10) }
+            if tenths.is_multiple_of(10) {
+                format!("{} GB", tenths / 10)
+            } else {
+                format!("{}.{} GB", tenths / 10, tenths % 10)
+            }
         }
     }
 }

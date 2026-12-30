@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  unit-tests:
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -28,6 +28,21 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Unit tests
         run: cargo test --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
+      - name: Show what went wrong
+        if: failure()
+        run: Write-Host "::error title=Unit tests::$((Get-Content build.log -Tail 60) -join '%0A')"
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: wallpaper-manager
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/
+          sparse-checkout-cone-mode: false
       - name: Build
         run: cargo build --release --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
       - name: Show what went wrong
@@ -52,7 +67,7 @@ jobs:
         # with Windows 11 24H2 and runs the programs without emulating their processor.
         os: [windows-11-arm, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -64,7 +79,10 @@ jobs:
           path: package
       - name: Install, use and uninstall
         shell: powershell
-        run: wallpaper-manager/tests/e2e.ps1 -Package package -Output output
+        # [half hour] in the commit message: wait for a real change after 30 minutes.
+        run: |
+          $halfHour = ${{ contains(github.event.head_commit.message, '[half hour]') && '$true' || '$false' }}
+          wallpaper-manager/tests/e2e.ps1 -Package package -Output output -HalfHour:$halfHour
       - name: Download the wallpapers of this repository from GitHub
         if: always()
         shell: powershell

@@ -10,7 +10,8 @@
 #>
 param([Parameter(Mandatory)] [string] $Program, [Parameter(Mandatory)] [string] $Repository)
 
-$ErrorActionPreference = 'Stop'
+# Not Stop: Windows PowerShell would end the script when a command prints an error.
+$ErrorActionPreference = 'Continue'
 $lines = New-Object System.Collections.Generic.List[string]
 function Say([string] $Line) { Write-Host $Line; $lines.Add($Line) }
 
@@ -25,14 +26,18 @@ $answer = & $Program refresh $Repository 2>&1
 Say "$(if ("$answer" -like '*up to date*') { 'PASS' } else { 'FAIL' })  Refresh: $answer"
 $answer = & $Program next 2>&1
 Say "$(if ($LASTEXITCODE -eq 0) { 'PASS' } else { 'FAIL' })  Next: $answer"
-$found = & $Program search --json | ConvertFrom-Json
+$found = & $Program search --json | ConvertFrom-Json # One object, an array, in Windows PowerShell
 Say "$(if (@($found).Count -ge 10) { 'PASS' } else { 'FAIL' })  Search finds $(@($found).Count) repositories: $(($found | Select-Object -First 5).name -join ', ')"
 & $Program remove $Repository | Out-Null
 
 if ($env:EXPLORE) {
-    foreach ($words in '', 'nature', 'minimal', 'gruvbox') {
-        Say "--- search '$words'"
-        & $Program search $words --json | ConvertFrom-Json | Select-Object -First 25 | ForEach-Object { Say "$($_.stars) | $($_.megabytes) MB | $($_.name) | $($_.about)" }
+    $headers = @{ Authorization = "Bearer $env:WALLPAPER_GITHUB_TOKEN" }
+    foreach ($q in 'wallpapers', 'topic:wallpapers', 'wallpapers in:name', 'wallpaper collection', 'nature wallpapers', 'gruvbox wallpapers') {
+        Say "--- $q"
+        $r = Invoke-RestMethod "https://api.github.com/search/repositories?q=$([uri]::EscapeDataString($q))&sort=stars&order=desc&per_page=100" -Headers $headers
+        $line = foreach ($i in $r.items) { "$($i.full_name)|$($i.language)|$([int] ($i.size / 1024))|$($i.stargazers_count)" }
+        Say ($line -join '; ')
+        Start-Sleep 2
     }
 }
 if ($env:GITHUB_ACTIONS) { Write-Host "::notice title=Real GitHub::$($lines -join '%0A')" }

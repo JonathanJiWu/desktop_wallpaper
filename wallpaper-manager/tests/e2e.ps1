@@ -13,8 +13,11 @@
 
 .PARAMETER Output
     Folder for the results and screenshots.
+
+.PARAMETER HalfHour
+    Also waits for a real change after 30 minutes.
 #>
-param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] $Output)
+param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] $Output, [switch] $HalfHour)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
@@ -34,10 +37,18 @@ function Check([string] $What, $Ok, [string] $Detail) {
 
 function Note([string] $Text) { Write-Host $Text; $results.Add("      $Text") }
 
-function Wait-Until([scriptblock] $Condition, [double] $Seconds = 10) {
-    $end = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $end) { if (& $Condition) { return $true }; Start-Sleep -Milliseconds 100 }
-    return [bool] (& $Condition)
+# The names of the parameters are visible to the script block, so they must not hide its own.
+function Wait-Until([scriptblock] $WaitFor, [double] $Seconds = 10) {
+    $waitEnd = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $waitEnd) { if (& $WaitFor) { return $true }; Start-Sleep -Milliseconds 100 }
+    return [bool] (& $WaitFor)
+}
+
+# Runs a command that may fail and returns everything it says. Windows PowerShell would otherwise
+# end the script at the first line of an error message.
+function Try-Wallpaper {
+    $ErrorActionPreference = 'Continue'
+    (& wallpaper @args 2>&1 | ForEach-Object { "$_" }) -join ' '
 }
 
 function Status { wallpaper status --json | ConvertFrom-Json }
@@ -206,7 +217,7 @@ try {
     Save-Screen 'add-dialog'
     $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://github.com/octo/nested/tree/main')
     Click $dialog 'Add'
-    Check '2. A repository is added with the window' (Wait-Until { @(wallpaper list --json | ConvertFrom-Json).Count -eq 2 })
+    Check '2. A repository is added with the window' (Wait-Until { (wallpaper list --json | ConvertFrom-Json).Count -eq 2 })
     Check '3. All images are downloaded' (Wait-Until { (Status).wallpapers -eq 6 }) "$((Status).wallpapers) wallpapers"
     $files = Get-ChildItem "$data\Wallpapers" -Recurse -File | Where-Object Name -notlike '.*' | ForEach-Object Name | Sort-Object
     Check '3. Only images are downloaded' (($files -join ' ') -eq 'blue.bmp green.jpg orange.png purple.jpg red.png small.png') ($files -join ' ')
@@ -248,8 +259,8 @@ try {
             wallpaper set small.png | Out-Null
         }
     }
-    $webpAnswer = wallpaper add octo/webp 2>&1
-    wallpaper set cyan.webp 2>&1 | Out-Null
+    $webpAnswer = Try-Wallpaper add octo/webp
+    $webpAnswer += Try-Wallpaper set cyan.webp
     $works = Test-Desktop Cyan 0.5 0.5 5
     Note "WebP wallpapers work on this version of Windows: $works (saw $seen; $webpAnswer)"
     wallpaper remove octo/webp | Out-Null
@@ -275,6 +286,14 @@ try {
     wallpaper set red.png | Out-Null
     Start-Sleep 1
     Note "Windows Spotlight: background type was '$type', then 3 for Spotlight, and is $((Get-ItemProperty $wallpapers).BackgroundType) after setting a wallpaper"
+
+    $damaged = "$data\Wallpapers\octo__colors\damaged.jpg"
+    [IO.File]::WriteAllBytes($damaged, [IO.File]::ReadAllBytes("$repositories\octo\colors\green.jpg")[0..300])
+    $answer = Try-Wallpaper set damaged.jpg
+    $code = $LASTEXITCODE
+    Test-Desktop Red 0.5 0.5 2 | Out-Null
+    Note "A damaged image: exit code $code, `"$answer`", the desktop shows $seen"
+    Remove-Item $damaged
 
     # 6. Every 30 minutes. Pretend that the last change was almost 30 minutes ago.
     Check '6. The interval is 30 minutes at first' ((Status).interval_minutes -eq 30)
@@ -336,8 +355,8 @@ try {
 
     # Without a connection
     $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:9'
-    $problem = wallpaper refresh octo/colors 2>&1
-    Check 'Offline: a refresh fails with an explanation' ($LASTEXITCODE -eq 1 -and "$problem" -like '*internet connection*') "$problem"
+    $problem = Try-Wallpaper refresh octo/colors
+    Check 'Offline: a refresh fails with an explanation' ($LASTEXITCODE -eq 1 -and $problem -like '*internet connection*') $problem
     wallpaper next | Out-Null
     Check 'Offline: the slideshow goes on' ($LASTEXITCODE -eq 0)
     $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8099'
@@ -426,6 +445,25 @@ try {
     Check '10. A change of wallpaper takes little CPU time' ($used -lt 500) ('{0:n0} ms each' -f $used)
     $private = $tray.PrivateMemorySize64 / 1MB
     Check '10. Memory stays small after changing wallpapers' ($private -lt 20) ('{0:n1} MB private, {1:n1} MB working set' -f $private, ($tray.WorkingSet64 / 1MB))
+
+    if ($HalfHour) {
+        wallpaper interval 30m | Out-Null
+        wallpaper next | Out-Null
+        $before = Status
+        $tray.Refresh()
+        $cpu = $tray.TotalProcessorTime.TotalMilliseconds
+        # Look at the file rather than ask the program, to leave the tray completely alone.
+        $changed = { [long] ((Get-Content "$data\state.json" -Raw | ConvertFrom-Json).changed) }
+        Start-Sleep (29 * 60)
+        $early = (& $changed) -ne $before.last_change
+        Wait-Until -Seconds 120 { (& $changed) -ne $before.last_change } | Out-Null
+        $after = & $changed
+        $waited = $after - $before.last_change
+        Check '6. In real time, too, the wallpaper changes after 30 minutes' (-not $early -and $waited -ge 1800 -and $waited -lt 1830) "$waited s, $($before.current) to $((Status).current)"
+        $tray.Refresh()
+        $used = $tray.TotalProcessorTime.TotalMilliseconds - $cpu
+        Check '10. Half an hour with one change takes next to no CPU time' ($used -lt 1000) ('{0:n0} ms, {1:n1} MB private, {2:n1} MB working set' -f $used, ($tray.PrivateMemorySize64 / 1MB), ($tray.WorkingSet64 / 1MB))
+    }
 
     # Remove everything again
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet

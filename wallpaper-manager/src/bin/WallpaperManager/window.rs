@@ -235,7 +235,7 @@ fn create_controls(window: HWND) {
         (LINE, STATIC, none, SS_ETCHEDHORZ.0),
         (SLIDESHOW_HEADING, STATIC, w!("Slideshow"), label),
         (TOGGLE, BUTTON, w!("&Pause"), tab),
-        (PREVIOUS, BUTTON, w!("Previo&us"), tab),
+        (PREVIOUS, BUTTON, w!("Prev&ious"), tab),
         (NEXT, BUTTON, w!("&Next"), tab),
         (INTERVAL_LABEL, STATIC, w!("Change &every"), label),
         (INTERVAL, COMBO, none, combo),
@@ -258,7 +258,7 @@ fn create_controls(window: HWND) {
 impl Handler for Main {
     fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match message {
-            WM_SIZE => self.layout(),
+            WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => self.layout(),
             WM_COMMAND => self.command((wparam.0 & 0xFFFF) as i32, (wparam.0 >> 16) as u32),
             WM_NOTIFY => return Some(self.notify(lparam)),
             CHANGED => self.reload(),
@@ -431,7 +431,7 @@ impl Main {
         }
         self.fill_wallpapers();
 
-        set_text(self.item(TOGGLE), if settings.slideshow { "&Pause" } else { "&Resume" });
+        set_text(self.item(TOGGLE), if settings.slideshow { "&Pause" } else { "Res&ume" });
         let next = match (state.problem, self.app.due()) {
             (Some(problem), _) => problem,
             (None, Some(due)) => format!("Next change: {}", self.app.system.time_text(due)),
@@ -562,8 +562,8 @@ impl Main {
         let open = self.open.borrow().clone();
         match (id, code) {
             (ADD, BN_CLICKED) => {
-                let link = add_dialog::ask(self.window, app, &self.last_link.borrow().clone());
-                if let Some(link) = link {
+                let last_link = self.last_link.borrow().clone();
+                if let Some(link) = add_dialog::ask(self.window, app, &last_link) {
                     *self.last_link.borrow_mut() = link.clone();
                     self.begin(Job::Add(link));
                 }

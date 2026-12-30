@@ -84,10 +84,11 @@ Commands return 0 if they worked, 1 if something went wrong and 2 if the command
 
 ```powershell
 # The wallpapers of the first collection that are larger than 5 MB
-wallpaper list 1 --json | ConvertFrom-Json | Where-Object bytes -gt 5MB
+$wallpapers = wallpaper list 1 --json | ConvertFrom-Json
+$wallpapers | Where-Object bytes -gt 5MB
 
-# A dark wallpaper in the evening
-wallpaper set moonlight.jpg
+# Put one of them on the desktop
+wallpaper set ($wallpapers | Get-Random).file
 ```
 
 ## Good to know
