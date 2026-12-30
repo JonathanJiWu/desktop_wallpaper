@@ -32,6 +32,7 @@ jobs:
           $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) { [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false); Start-Sleep 4 }
           Say "$page welcome pages"
+          (New-Object -ComObject WScript.Shell).SendKeys('{ESC}')
 
           # A collection with two pictures from the stand-in for GitHub
           $pictures = "$out\github\octo\colors"
@@ -42,11 +43,11 @@ jobs:
               $bitmap.Save("$pictures\$color.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp); $graphics.Dispose(); $bitmap.Dispose()
           }
           $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8099'
-          $server = Start-Process python -ArgumentList "wallpaper-manager\tests\mock_github.py `"$out\github`" 8099" -PassThru -WindowStyle Hidden
+          $server = Start-Process python -ArgumentList "`"$PWD\wallpaper-manager\tests\mock_github.py`" `"$out\github`" 8099" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$out\requests.txt"
           Start-Sleep 2
           & powershell -NoProfile -ExecutionPolicy Bypass -File package\install.ps1 -Quiet
           $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
-          Say (& "$programs\wallpaper.exe" add octo/colors)
+          Say "added: $(& "$programs\wallpaper.exe" add octo/colors 2>&1 | ForEach-Object { "$_" })"
 
           function Get-Threads($process) {
               $process.Refresh()
