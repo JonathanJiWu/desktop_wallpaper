@@ -3,60 +3,15 @@ name: Two monitors
 on:
   push:
     branches: ['claude/**']
-    paths: ['.github/workflows/explore.yml', 'wallpaper-manager/**']
+    paths: ['.github/workflows/explore.yml', 'wallpaper-manager/tests/**']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: explore-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: wallpaper-manager
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          sparse-checkout: /wallpaper-manager/
-          sparse-checkout-cone-mode: false
-      - run: cargo build --release --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
-      - run: |
-          New-Item package -ItemType Directory
-          Copy-Item target/release/WallpaperManager.exe, target/release/wallpaper.exe, install.ps1, install.cmd, README.md package
-      - uses: actions/upload-artifact@v6
-        with:
-          name: package
-          path: wallpaper-manager/package
-  second-monitor:
-    runs-on: windows-2022
-    timeout-minutes: 10
-    steps:
-      - name: Build Microsoft's sample of a virtual monitor
-        shell: pwsh
-        run: |
-          git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/microsoft/Windows-driver-samples samples
-          Set-Location samples
-          Write-Host "::notice title=Samples::$(git rev-parse HEAD) $(git log -1 --format=%cd)"
-          git sparse-checkout set video/IndirectDisplay
-          $source = 'video/IndirectDisplay/IddSampleDriver/Driver.cpp'
-          (Get-Content $source -Raw) -replace '(IDD_SAMPLE_MONITOR_COUNT\s*=\s*)3', '${1}1' | Set-Content $source
-          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          foreach ($platform in 'x64', 'ARM64') {
-              & "$studio\MSBuild\Current\Bin\amd64\MSBuild.exe" video/IndirectDisplay/IddSampleDriver.sln /p:Configuration=Release /p:Platform=$platform /m /v:minimal
-              if ($LASTEXITCODE) { exit $LASTEXITCODE }
-              New-Item ../driver/$platform -ItemType Directory | Out-Null
-              Get-ChildItem video/IndirectDisplay -Recurse -File -Include *.dll, *.exe, *.cat, *.cer, *.inf | Where-Object FullName -match "\\$platform\\" |
-                  Copy-Item -Destination ../driver/$platform -Force
-          }
-          Get-ChildItem ../driver -Recurse -File | Format-Table FullName, Length
-      - uses: actions/upload-artifact@v6
-        with:
-          name: second-monitor
-          path: driver
   two-monitors:
-    needs: [build, second-monitor]
     strategy:
       fail-fast: false
       matrix:
@@ -72,10 +27,14 @@ jobs:
         with:
           name: package
           path: package
+          run-id: 52788222420
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v7
         with:
           name: second-monitor
           path: driver
+          run-id: 52788222420
+          github-token: ${{ github.token }}
       - name: Plug in, turn and unplug a second monitor
         shell: powershell
         run: wallpaper-manager/tests/monitors.ps1 -Package package -Driver driver -Output output

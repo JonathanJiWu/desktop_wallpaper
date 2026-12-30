@@ -149,7 +149,7 @@ try {
 
     $kind = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'x64' }
     $Driver = (Resolve-Path "$Driver\$kind").Path
-    foreach ($store in 'Root', 'TrustedPublisher') { Import-Certificate "$Driver\IddSampleDriver.cer" "Cert:\LocalMachine\$store" | Out-Null }
+    foreach ($store in 'Root', 'TrustedPublisher') { Import-Certificate "$Driver\IddSampleDriver.cer" -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null }
     pnputil /add-driver "$Driver\IddSampleDriver.inf" /install | Out-Null
 
     # Plugged in, and turned
@@ -243,7 +243,7 @@ catch {
 }
 finally {
     wallpaper exit | Out-Null
-    Stop-Process $server, $plug -ErrorAction Ignore
+    $server, $plug | Where-Object { $_ } | Stop-Process -Force -ErrorAction Ignore
 }
 
 exit (Publish-Results 'Two monitors' "$Output\monitors.txt")
