@@ -163,6 +163,9 @@ try {
     $window = Wait-Window WallpaperManagerWindow
     Check '1. The window opens' ($window -ne 0) "$($watch.ElapsedMilliseconds) ms, including the time to notice"
 
+    Start-Sleep 1
+    Save-Screen "$Output\empty.png"
+
     # 2. and 3. Add repositories, one with each interface
     $answer = wallpaper add https://github.com/octo/colors
     Check '2. A repository is added with the command line' ($LASTEXITCODE -eq 0) ($answer -join ' ')
@@ -387,6 +390,10 @@ try {
     Check 'Window: Pause stops the slideshow' (Wait-Until { -not (Status).slideshow })
     [Ui]::Click($window, $ids.Toggle)
     Check 'Window: Resume continues it' (Wait-Until { (Status).slideshow }) "$([Ui]::Text($window, $ids.NextChange))"
+    wallpaper exit | Out-Null
+    Check 'Window: it tells when the tray icon is closed' (Wait-Until { [Ui]::Text($window, $ids.NextChange) -like '*closed*' })
+    [Ui]::Click($window, $ids.Toggle)
+    Check 'Window: Resume brings it back' (Wait-Until { (Status).running -and [Ui]::Text($window, $ids.NextChange) -like 'Next change*' })
     [Ui]::Click($window, $ids.Startup)
     Check 'Window: startup can be switched off' (Wait-Until { -not (Status).starts_with_windows })
     [Ui]::Click($window, $ids.Startup)

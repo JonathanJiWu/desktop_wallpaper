@@ -62,7 +62,10 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
     ui::set_handler(window, &tray);
     tray.update_icon(NIM_ADD);
     tray.alone(|| tray.keep_time());
+    // The window shows whether there is a tray icon.
+    app.system.announce();
     ui::run_messages(None);
+    app.system.announce();
     Ok(())
 }
 
