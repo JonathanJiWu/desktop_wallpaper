@@ -1,0 +1,145 @@
+# Temporary: can GitHub's machines have a second monitor, and how does Windows treat wallpapers then?
+name: Explore the test machines
+on:
+  push:
+    paths: ['.github/workflows/explore.yml']
+permissions:
+  contents: read
+jobs:
+  # Microsoft's own sample of a virtual display, built with Microsoft's tools.
+  driver:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item out -ItemType Directory -Force | Out-Null
+          git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/microsoft/Windows-driver-samples samples
+          Set-Location samples
+          git sparse-checkout set video/IndirectDisplay
+          Get-ChildItem -Recurse -File video/IndirectDisplay | ForEach-Object { "$($_.Length) $($_.FullName)" } | Tee-Object ../out/files.txt
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' | ForEach-Object Name | Tee-Object ../out/kits.txt
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include\*\um\iddcx' -ErrorAction Ignore | ForEach-Object FullName | Tee-Object -Append ../out/kits.txt
+          $source = Get-ChildItem -Recurse video/IndirectDisplay -Filter Driver.cpp | Select-Object -First 1
+          Select-String 'MONITOR_COUNT' $source.FullName | ForEach-Object Line | Tee-Object ../out/count.txt
+          (Get-Content $source.FullName -Raw) -replace '(MONITOR_COUNT\s+)3', '${1}1' | Set-Content $source.FullName
+          Get-ChildItem -Recurse video/IndirectDisplay -Filter *.inf | ForEach-Object { Get-Content $_.FullName } | Set-Content ../out/inf.txt
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $solution = (Get-ChildItem -Recurse video/IndirectDisplay -Filter *.sln | Select-Object -First 1).FullName
+          foreach ($platform in 'x64', 'ARM64') {
+              & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" $solution /p:Configuration=Release /p:Platform=$platform /m /v:minimal 2>&1 | Tee-Object ../out/build-$platform.txt | Select-Object -Last 15
+              New-Item ../out/$platform -ItemType Directory -Force | Out-Null
+              Get-ChildItem -Recurse video/IndirectDisplay -Include *.dll, *.exe, *.cat, *.cer, *.inf -File | Where-Object FullName -match "\\$platform\\" | ForEach-Object { "$($_.Length) $($_.FullName)" ; Copy-Item $_.FullName ../out/$platform -Force }
+          }
+          exit 0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: driver
+          path: out
+
+  # What the desktop does with one monitor: photos with camera information, turning the monitor.
+  one-monitor:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/tests/
+          sparse-checkout-cone-mode: false
+      - name: Look
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = (New-Item out -ItemType Directory -Force).FullName
+          function Note([string] $text) { Write-Host $text; Add-Content "$out\log.txt" $text }
+          . wallpaper-manager\tests\desktop.ps1
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) { [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false); Start-Sleep 4 }
+          (New-Object -ComObject WScript.Shell).SendKeys('{ESC}')
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          interface IDesktopWallpaper {
+              void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor, [MarshalAs(UnmanagedType.LPWStr)] string file);
+              [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor);
+              [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint index);
+              uint GetMonitorDevicePathCount();
+              [PreserveSig] int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitor, out Place place);
+          }
+          [StructLayout(LayoutKind.Sequential)] public struct Place { public int Left, Top, Right, Bottom; }
+          [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+              public short SpecVersion, DriverVersion, Size, DriverExtra; public int Fields;
+              public int X, Y, Orientation, FixedOutput;
+              public short Color, Duplex, YResolution, TTOption, Collate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form;
+              public short LogPixels; public int BitsPerPel, Width, Height, Flags, Frequency, A, B, C, D, E, F, G, H;
+          }
+          public static class Desk {
+              static IDesktopWallpaper Get() { return (IDesktopWallpaper) Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD"))); }
+              public static string Monitors() {
+                  IDesktopWallpaper desktop = Get(); string text = "";
+                  for (uint i = 0; i < desktop.GetMonitorDevicePathCount(); i++) {
+                      string id = desktop.GetMonitorDevicePathAt(i); Place p; int answer = desktop.GetMonitorRECT(id, out p);
+                      text += "\n  " + id + " " + answer.ToString("X") + " " + p.Left + "," + p.Top + "-" + p.Right + "," + p.Bottom + " shows " + desktop.GetWallpaper(id);
+                  }
+                  return text;
+              }
+              public static string First() { return Get().GetMonitorDevicePathAt(0); }
+              public static void Set(string monitor, string file) { Get().SetWallpaper(monitor, file); }
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int number, ref Mode mode);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettings(ref Mode mode, int flags);
+              public static string Modes() {
+                  string text = ""; Mode mode = new Mode(); mode.Size = (short) Marshal.SizeOf(typeof(Mode));
+                  for (int i = 0; EnumDisplaySettings(null, i, ref mode); i++) text += mode.Width + "x" + mode.Height + " ";
+                  return text;
+              }
+              public static int Turn(int width, int height, int orientation) {
+                  Mode mode = new Mode(); mode.Size = (short) Marshal.SizeOf(typeof(Mode)); EnumDisplaySettings(null, -1, ref mode);
+                  mode.Width = width; mode.Height = height; mode.Orientation = orientation; mode.Fields = 0x80000 | 0x100000 | 0x80;
+                  return ChangeDisplaySettings(ref mode, 0);
+              }
+          }
+          '@
+          Note "Monitors:$([Desk]::Monitors())"
+          Note "Modes: $([Desk]::Modes())"
+
+          # Left half red, right half blue. "Orientation 6" means: turn it clockwise by a quarter before showing it.
+          $picture = New-Object System.Drawing.Bitmap 1600, 900
+          $graphics = [System.Drawing.Graphics]::FromImage($picture)
+          $graphics.FillRectangle([System.Drawing.Brushes]::Red, 0, 0, 800, 900); $graphics.FillRectangle([System.Drawing.Brushes]::Blue, 800, 0, 800, 900)
+          $picture.Save("$out\plain.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          $item = [System.Runtime.Serialization.FormatterServices]::GetUninitializedObject([System.Drawing.Imaging.PropertyItem])
+          $item.Id = 0x112; $item.Type = 3; $item.Len = 2; $item.Value = [byte[]] (6, 0)
+          $picture.SetPropertyItem($item)
+          $picture.Save("$out\turned.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          foreach ($name in 'plain', 'turned') {
+              [Desk]::Set($null, "$out\$name.jpg")
+              Start-Sleep 4
+              Clear-Desktop
+              $screen = Get-Screen
+              $look = foreach ($spot in (0.3, 0.6), (0.7, 0.6), (0.5, 0.2), (0.5, 0.8)) { $c = $screen.GetPixel([int] ($screen.Width * $spot[0]), [int] ($screen.Height * $spot[1])); "$($spot -join ',')=$($c.R),$($c.G),$($c.B)" }
+              $screen.Save("$out\$name-desktop.png"); $screen.Dispose()
+              Note "$name`: $($look -join '  ')"
+          }
+          [Desk]::Set([Desk]::First(), "$out\plain.jpg")
+          Note "After setting it for the first monitor only:$([Desk]::Monitors())"
+          foreach ($try in (768, 1024, 1), (768, 1024, 0), (1080, 1920, 1), (1080, 1920, 0)) {
+              $answer = [Desk]::Turn($try[0], $try[1], $try[2])
+              Start-Sleep 4
+              Note "Turning to $($try -join ' '): answer $answer, monitors:$([Desk]::Monitors())"
+              if ($answer -eq 0) { Save-Screen "$out\turned-screen.png"; break }
+          }
+          exit 0
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: one-monitor-${{ matrix.os }}
+          path: out
