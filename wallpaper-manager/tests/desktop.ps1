@@ -60,6 +60,8 @@ public static class Ui {
         EnumWindows((window, extra) => { if (IsWindowVisible(window)) windows.Add(window); return true; }, IntPtr.Zero);
         return windows.ToArray();
     }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    public static string InFront { get { return Name(GetForegroundWindow()); } }
     public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
     public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
     // What Windows sends when a person wakes the computer: two messages in quick succession.

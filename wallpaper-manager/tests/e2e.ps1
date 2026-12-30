@@ -97,13 +97,20 @@ function Get-Background {
 
 # Opens the menu of the icon next to the clock with the mouse and presses a key in it.
 function Use-Menu([byte] $Key) {
-    # GitHub's machine with Windows 11 keeps opening this in a terminal, which closes any menu.
-    Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
-    $place = [Ui]::IconPlace([Ui]::Window('WallpaperManagerTray'))
-    [Ui]::Mouse($place[0], $place[1], $true)
-    $opened = Wait-Until { [Ui]::Visible() | Where-Object { [Ui]::Name($_) -like '#32768 *' } } 5
-    Start-Sleep 1
-    Save-Screen "$Output\menu.png"
+    foreach ($try in 1..3) {
+        $place = [Ui]::IconPlace([Ui]::Window('WallpaperManagerTray'))
+        [Ui]::Mouse($place[0], $place[1], $true)
+        $opened = Wait-Until { [Ui]::Visible() | Where-Object { [Ui]::Name($_) -like '#32768 *' } } 5
+        Start-Sleep -Milliseconds 500
+        Save-Screen "$Output\menu-$([char] $Key)$try.png"
+        $front = [Ui]::InFront
+        if ($front -like 'WallpaperManagerTray *') { break }
+        # GitHub's machine with Windows 11 opens a terminal with wsl now and then. A window that
+        # comes to the front closes any menu.
+        Note "The menu was interrupted by $front"
+        Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
+        Start-Sleep 1
+    }
     Press-Keys $Key
     $opened
 }
@@ -517,8 +524,9 @@ try {
         Check 'Icon: its menu has the next wallpaper' ($opened -and (Wait-Until { (Current) -ne $before })) "menu: $opened"
         $opened = Use-Menu 0x50 # Pause
         Check 'Icon: its menu pauses the slideshow' ($opened -and (Wait-Until { -not (Status).slideshow })) "menu: $opened"
+        $paused = -not (Status).slideshow
         $opened = Use-Menu 0x52 # Resume
-        Check 'Icon: its menu resumes the slideshow' ($opened -and (Wait-Until { (Status).slideshow })) "menu: $opened"
+        Check 'Icon: its menu resumes the slideshow' ($paused -and $opened -and (Wait-Until { (Status).slideshow })) "menu: $opened"
         $opened = Use-Menu 0x58 # Exit
         Check 'Icon: its menu ends the program' ($opened -and (Wait-Until { -not (Tray) })) "menu: $opened"
     }
