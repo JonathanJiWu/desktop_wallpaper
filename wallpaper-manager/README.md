@@ -6,6 +6,8 @@ downloaded into a collection. The wallpaper then changes every 30 minutes, in Fi
 It is a small native program: 1.2 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
 to install, no administrator rights, no service.
 
+![The window with a collection of 102 wallpapers](../.github/wallpaper-manager.jpg)
+
 ## Install
 
 1. Get the package `WallpaperManager-windows-x64`: on GitHub, open **Actions > Wallpaper Manager**, choose the latest
@@ -146,10 +148,11 @@ repository available as a collection.
 - Only github.com is supported.
 - WebP images need a version of Windows that accepts them as wallpaper. Windows 11 25H2 does. Some older ones refuse,
   and the slideshow skips them.
-- If **Settings > Personalization > Background** is set to Windows Spotlight or to a slideshow, choose Picture.
-  Otherwise Windows may keep changing the wallpaper, too.
-- If you use several virtual desktops, Windows 11 25H2 changes the wallpaper on all of them. Older versions may only
-  change the desktop you are looking at.
+- Windows Spotlight and Windows' own slideshow end when Wallpaper Manager shows its first wallpaper. That is so in
+  Windows 11 25H2. If an older version keeps changing the wallpaper itself, choose **Picture** in **Settings >
+  Personalization > Background**.
+- If you use several virtual desktops, only the one you are looking at gets the new wallpaper. The others keep theirs
+  until a change is due while you are there.
 - Windows' Smart App Control, where it is on, doesn't let unsigned programs run at all.
 - The window is light even if Windows is set to dark.
 
@@ -162,10 +165,10 @@ Measured by `tests/e2e.ps1` on Windows Server 2025, which has the same core and 
 | Program files | 1.2 MB |
 | Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 0 ms of processor time in 45 s |
 | One change of wallpaper | 9 to 31 ms of processor time |
-| Window | 7 MB, given back when it is closed |
+| Window | 7 to 9 MB, given back when it is closed |
 
-On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 11 to 13 MB and the
-window 18 MB.
+On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 10 to 13 MB and the
+window 18 to 25 MB. Half an hour of slideshow with one change of wallpaper took 31 ms of processor time there.
 
 ## Build it yourself
 
