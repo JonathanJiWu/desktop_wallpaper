@@ -152,15 +152,16 @@ function Clear-Desktop {
     }
 }
 
-# Whether the desktop has a color at a place given in fractions of the screen.
-function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [double] $Seconds = 10) {
+# Whether the desktop has a color at a place given in fractions of the screen, or -Not.
+function Test-Desktop([string] $Color, [double] $X = 0.5, [double] $Y = 0.5, [double] $Seconds = 10, [switch] $Not) {
     $expected = [System.Drawing.Color]::FromName($Color)
     $looksRight = {
         $screen = Get-Screen
         $actual = $screen.GetPixel([int] ($screen.Width * $X), [int] ($screen.Height * $Y))
         $screen.Dispose()
         $script:seen = "$($actual.R),$($actual.G),$($actual.B)"
-        ([Math]::Abs($actual.R - $expected.R) + [Math]::Abs($actual.G - $expected.G) + [Math]::Abs($actual.B - $expected.B)) -lt 30
+        $difference = [Math]::Abs($actual.R - $expected.R) + [Math]::Abs($actual.G - $expected.G) + [Math]::Abs($actual.B - $expected.B)
+        ($difference -lt 30) -ne $Not
     }
     if (Wait-Until $looksRight $Seconds) { return $true }
     # Another window may have turned up in the meantime.

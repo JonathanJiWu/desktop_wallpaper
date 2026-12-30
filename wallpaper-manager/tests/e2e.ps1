@@ -97,6 +97,8 @@ function Get-Background {
 
 # Opens the menu of the icon next to the clock with the mouse and presses a key in it.
 function Use-Menu([byte] $Key) {
+    # GitHub's machine with Windows 11 keeps opening this in a terminal, which closes any menu.
+    Get-Process wsl, WindowsTerminal -ErrorAction Ignore | Stop-Process -Force
     $place = [Ui]::IconPlace([Ui]::Window('WallpaperManagerTray'))
     [Ui]::Mouse($place[0], $place[1], $true)
     $opened = Wait-Until { [Ui]::Visible() | Where-Object { [Ui]::Name($_) -like '#32768 *' } } 5
@@ -250,8 +252,9 @@ try {
         $applied = Wait-Until { $r = Get-ItemProperty $desktop; "$($r.WallpaperStyle) $($r.TileWallpaper)" -eq $styles[$mode] }
         Check "5. Display mode $mode" ($applied -and [Desktop]::Position -eq $positions[$mode]) "position $([Desktop]::Position), WallpaperStyle and TileWallpaper $($styles[$mode]): $applied"
         if ($mode -eq 'Center') {
-            $middle = Test-Desktop Magenta 0.5 0.5
-            Check '5. Center leaves a small image small' ($middle -and -not (Test-Desktop Magenta 0.98 0.05 1)) "corner $seen"
+            # Windows fades from one wallpaper to the next.
+            $small = (Test-Desktop Magenta 0.98 0.05 -Not) -and (Test-Desktop Magenta 0.5 0.5)
+            Check '5. Center leaves a small image small' $small "corner $((Get-Screen).GetPixel(1000, 40))"
             wallpaper next | Out-Null
             Check '5. The next wallpaper keeps the display mode' ([Desktop]::Position -eq 0)
             wallpaper set small.png | Out-Null
@@ -463,16 +466,14 @@ try {
     # Which program shows the image depends on the computer. If there is none, Windows asks.
     [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
     Start-Sleep -Milliseconds 300
-    $known = [Ui]::Visible()
-    $new = { [Ui]::Visible() | Where-Object { $_ -notin $known -and [Ui]::Name($_) -notmatch '^(tooltips_class32|SysShadow) ' } }
     [Ui]::Click($window, $ids.Preview)
-    $opened = Wait-Until -Seconds 20 $new
+    $middle = { $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [Ui]::At($area.Width / 2, $area.Height / 2) }
+    $opened = Wait-Until -Seconds 20 { [Ui]::Name((& $middle)) -notlike 'WallpaperManager*' }
     $responds = [Ui]::Responds($window)
     Start-Sleep 3
     Save-Screen "$Output\preview.png"
-    Check 'Window: Preview opens the image and holds up nothing' ($opened -and $responds) "responds: $responds, opened: $((& $new | ForEach-Object { [Ui]::Name($_) }) -join ', ')"
-    & $new | ForEach-Object { [Ui]::Close($_) }
-    Get-Process OpenWith -ErrorAction Ignore | Stop-Process -Force
+    Check 'Window: Preview opens the image and holds up nothing' ($opened -and $responds) "responds: $responds, opened: $([Ui]::Name((& $middle)))"
+    Get-Process mspaint, OpenWith -ErrorAction Ignore | Stop-Process -Force
 
     $spoken = foreach ($name in 'Collections', 'Add', 'Refresh', 'Remove', 'Wallpapers', 'Show', 'Preview', 'Toggle', 'Next', 'Interval', 'Mode', 'Startup') {
         "$name '$(try { [Ui]::SpokenName($window, $ids[$name]) } catch { Note "$name`: $_" })'"
@@ -514,11 +515,11 @@ try {
         $opened = Use-Menu 0x4E # Next
         Check 'Icon: its menu has the next wallpaper' ($opened -and (Wait-Until { (Current) -ne $before })) "menu: $opened"
         $opened = Use-Menu 0x50 # Pause
-        Check 'Icon: its menu pauses the slideshow' ($opened -and (Wait-Until { -not (Status).slideshow }))
+        Check 'Icon: its menu pauses the slideshow' ($opened -and (Wait-Until { -not (Status).slideshow })) "menu: $opened"
         $opened = Use-Menu 0x52 # Resume
-        Check 'Icon: its menu resumes the slideshow' ($opened -and (Wait-Until { (Status).slideshow }))
+        Check 'Icon: its menu resumes the slideshow' ($opened -and (Wait-Until { (Status).slideshow })) "menu: $opened"
         $opened = Use-Menu 0x58 # Exit
-        Check 'Icon: its menu ends the program' ($opened -and (Wait-Until { -not (Tray) }))
+        Check 'Icon: its menu ends the program' ($opened -and (Wait-Until { -not (Tray) })) "menu: $opened"
     }
 
     # 10. Resources: a minute of waiting, then a few changes
