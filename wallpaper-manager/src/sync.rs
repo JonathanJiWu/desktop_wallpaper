@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::github::{Download, GitHub, Listing, RemoteImage, is_wallpaper, looks_like_image};
+use crate::github::{Download, GitHub, Listing, MAX_LFS_POINTER, RemoteImage, is_wallpaper, looks_like_image};
 use crate::hash::{git_id, hash};
 use crate::names::unique_local_path;
 use crate::source::Source;
@@ -23,6 +23,8 @@ const WORKERS: usize = 4;
 /// Bookkeeping files. Names starting with a dot are never taken for wallpapers.
 const MANIFEST: &str = ".collection.json";
 const LOCK: &str = ".lock";
+/// What has been downloaded since the manifest was written, one image per line.
+const NOTES: &str = ".collection.log";
 
 pub struct Job<'a> {
     pub github: &'a GitHub<'a>,
@@ -81,6 +83,42 @@ struct Manifest {
     not_images: BTreeSet<String>,
 }
 
+impl Manifest {
+    fn load(dir: &Path) -> Result<Self> {
+        let mut manifest: Self = files::read_json_or_default(&dir.join(MANIFEST))?;
+        // There are notes only if a process was killed before it could write the manifest.
+        let notes = files::read(&dir.join(NOTES))?.unwrap_or_default();
+        let notes: HashMap<_, _> = notes
+            .split(|byte| *byte == b'\n')
+            .filter_map(|note| serde_json::from_slice::<(String, Entry)>(note).ok())
+            .filter(|(id, entry)| entry.is_untouched(dir, id))
+            .map(|note| (note.1.file.to_lowercase(), note))
+            .collect();
+        manifest.images.retain(|_, entry| !notes.contains_key(&entry.file.to_lowercase()));
+        manifest.images.extend(notes.into_values());
+        Ok(manifest)
+    }
+
+    fn save(&self, dir: &Path) -> Result<()> {
+        files::write_json(&dir.join(MANIFEST), self)?;
+        // If they stay, they only say the same once more.
+        let _ = files::delete(&dir.join(NOTES));
+        Ok(())
+    }
+
+    /// Deletes an image that is no longer wanted. If some program is using it, it stays on record
+    /// for the next refresh.
+    fn discard(&mut self, dir: &Path, id: &str) -> bool {
+        // Checked at the last moment, because the user can edit it at any time.
+        let ours = self.images.get(id).filter(|entry| entry.is_untouched(dir, id));
+        let deleted = ours.is_some_and(|entry| delete(dir, &entry.file).is_ok());
+        if deleted {
+            self.images.remove(id);
+        }
+        deleted
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     file: String,
@@ -126,8 +164,7 @@ struct Plan {
 struct Order {
     image: RemoteImage,
     file: String,
-    /// The version it replaces, by id. That one stays on record until then: if the download
-    /// fails, nobody would know any more whose file it is.
+    /// The version it replaces, by id.
     old: Option<(String, Entry)>,
 }
 
@@ -141,8 +178,17 @@ enum Outcome {
 struct Progress {
     manifest: Manifest,
     report: Report,
+    done: usize,
     bytes: u64,
-    saved: Instant,
+}
+
+impl Progress {
+    /// For an image that won't be there after all: its old version goes, too.
+    fn discard_old(&mut self, dir: &Path, order: &Order) {
+        if order.old.as_ref().is_some_and(|(id, _)| self.manifest.discard(dir, id)) {
+            self.report.removed += 1;
+        }
+    }
 }
 
 impl Job<'_> {
@@ -153,30 +199,25 @@ impl Job<'_> {
         fs::create_dir_all(self.dir).map_err(|error| files::cannot_save(self.dir, error))?;
         let _lock = lock(self.dir)?;
         delete_partial_downloads(self.dir);
-        let manifest_path = self.dir.join(MANIFEST);
-        let before: Manifest = files::read_json_or_default(&manifest_path)?;
+        let before = Manifest::load(self.dir)?;
+        if self.dir.join(NOTES).exists() {
+            before.save(self.dir)?;
+        }
 
         let mut plan = self.plan(listing.images, &before);
-        let mut removed = 0;
-        for (id, entry) in plan.stale {
-            if delete(self.dir, &entry.file).is_ok() {
-                removed += 1;
-            } else {
-                // Some program is using it, so leave it to the next refresh.
-                plan.keep.images.insert(id, entry);
-            }
-        }
-        for order in &plan.download {
-            plan.keep.images.extend(order.old.clone());
-        }
+        // These stay on record until they are deleted or replaced. If that fails, nobody would know
+        // any more whose files they are.
+        let old = plan.download.iter().filter_map(|order| order.old.clone());
+        plan.keep.images.extend(plan.stale.iter().cloned().chain(old));
+        let removed = plan.stale.iter().filter(|(id, _)| plan.keep.discard(self.dir, id)).count();
         let count = plan.download.len();
         (self.on_event)(Event::Found { total: plan.total, to_download: count, bytes: plan.to_download });
 
         let progress = Mutex::new(Progress {
             manifest: plan.keep,
             report: Report { total: plan.total, removed, left_out: plan.left_out, ..Report::default() },
+            done: 0,
             bytes: 0,
-            saved: Instant::now(),
         });
         // Images kept in Git LFS reveal their size only when downloaded; this is what's left for them.
         let room = AtomicI64::new(self.limit.map_or(i64::MAX, |limit| limit.saturating_sub(plan.size) as i64));
@@ -184,13 +225,18 @@ impl Job<'_> {
 
         thread::scope(|scope| {
             for worker in 0..WORKERS.min(count) {
-                let part = self.dir.join(part_name(worker));
+                let part = part_name(worker);
                 let (plan, commit) = (&plan.download, &listing.commit);
                 let (progress, room, next, stop, full) = (&progress, &room, &next, &stop, &full);
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) && !self.cancelled() {
                         let Some(order) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                        let result = self.download(commit, order, &part, room);
+                        // Only images in Git LFS can be larger than listed. The others have their room.
+                        let result = if full.load(Ordering::Relaxed) && order.image.size <= MAX_LFS_POINTER {
+                            Ok(Outcome::NoRoom)
+                        } else {
+                            self.download(commit, order, &part, room)
+                        };
 
                         let mut progress = progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         match result {
@@ -201,20 +247,17 @@ impl Job<'_> {
                                     progress.manifest.images.remove(id);
                                 }
                                 progress.manifest.images.insert(order.image.sha.clone(), entry);
-                                if progress.saved.elapsed() > Duration::from_secs(10) {
-                                    let _ = files::write_json(&self.dir.join(MANIFEST), &progress.manifest);
-                                    progress.saved = Instant::now();
-                                }
                             }
                             Ok(Outcome::NotAnImage) => {
                                 progress.manifest.not_images.insert(order.image.sha.clone());
                                 progress.report.skipped += 1;
                                 progress.report.total -= 1;
+                                progress.discard_old(self.dir, order);
                             }
                             Ok(Outcome::NoRoom) => {
                                 full.store(true, Ordering::Relaxed);
-                                stop.store(true, Ordering::Relaxed);
-                                break;
+                                progress.report.left_out += 1;
+                                progress.discard_old(self.dir, order);
                             }
                             Err(Error::Cancelled) => break,
                             Err(error) => {
@@ -226,20 +269,18 @@ impl Job<'_> {
                                 progress.report.error.get_or_insert(error);
                             }
                         }
-                        let done = progress.report.downloaded + progress.report.failed + progress.report.skipped;
-                        (self.on_event)(Event::Progress { done, to_download: count, bytes: progress.bytes });
+                        progress.done += 1;
+                        let Progress { done, bytes, .. } = *progress;
+                        (self.on_event)(Event::Progress { done, to_download: count, bytes });
                     }
-                    let _ = fs::remove_file(&part);
+                    let _ = fs::remove_file(self.dir.join(part));
                 });
             }
         });
 
         let Progress { manifest, mut report, .. } =
             progress.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-        files::write_json(&manifest_path, &manifest)?;
-        if full.into_inner() {
-            report.left_out += count - report.downloaded - report.failed - report.skipped;
-        }
+        manifest.save(self.dir)?;
         report.cancelled = self.cancelled();
         Ok(report)
     }
@@ -320,7 +361,7 @@ impl Job<'_> {
 
     /// Downloads an image. If the connection breaks, it is given a few more chances, because a
     /// long download shouldn't end with the first hiccup.
-    fn download(&self, commit: &str, order: &Order, part: &Path, room: &AtomicI64) -> Result<Outcome> {
+    fn download(&self, commit: &str, order: &Order, part: &str, room: &AtomicI64) -> Result<Outcome> {
         for attempt in 1..3 {
             match self.try_download(commit, order, part, room) {
                 Err(Error::Offline(_)) if !self.cancelled() => thread::sleep(self.github.retry_delay * attempt),
@@ -330,7 +371,7 @@ impl Job<'_> {
         self.try_download(commit, order, part, room)
     }
 
-    fn try_download(&self, commit: &str, order: &Order, part: &Path, room: &AtomicI64) -> Result<Outcome> {
+    fn try_download(&self, commit: &str, order: &Order, part: &str, room: &AtomicI64) -> Result<Outcome> {
         let image = &order.image;
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let mut download = self.github.open(self.source, commit, image).map_err(|error| match error {
@@ -338,7 +379,8 @@ impl Job<'_> {
             error => error,
         })?;
         let extra = download.size.saturating_sub(image.size) as i64;
-        if room.fetch_sub(extra, Ordering::Relaxed) < extra {
+        if extra > 0 && room.fetch_sub(extra, Ordering::Relaxed) < extra {
+            room.fetch_add(extra, Ordering::Relaxed);
             return Ok(Outcome::NoRoom);
         }
         let result = self.save(&mut download, order, part);
@@ -349,14 +391,15 @@ impl Job<'_> {
     }
 
     /// Writes a download to its place, but only once it has proved to be complete.
-    fn save(&self, download: &mut Download, order: &Order, part: &Path) -> Result<Outcome> {
+    fn save(&self, download: &mut Download, order: &Order, part: &str) -> Result<Outcome> {
         let Order { image, file, old } = order;
+        let (part_path, target) = (self.dir.join(part), self.dir.join(file));
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let lost = |error: std::io::Error| Error::Offline(error.to_string());
         let mut start = Vec::new();
         download.body.by_ref().take(16).read_to_end(&mut start).map_err(lost)?;
         let failed = |error| files::cannot_save(self.dir, error);
-        let mut output = File::create(part).map_err(failed)?;
+        let mut output = File::create(&part_path).map_err(failed)?;
         output.write_all(&start).map_err(failed)?;
         let mut size = start.len() as u64;
         let mut buffer = vec![0; 64 * 1024];
@@ -377,7 +420,7 @@ impl Job<'_> {
         let is_image = looks_like_image(&start);
         // The id of a file in Git LFS is that of its pointer.
         let in_lfs = download.size != image.size;
-        if size != download.size || !(is_image || in_lfs || has_content(part, &image.sha)) {
+        if size != download.size || !(is_image || in_lfs || has_content(&part_path, &image.sha)) {
             // A company's proxy may have answered in GitHub's place, for example.
             return Err(about("the download was incomplete or altered on the way."));
         }
@@ -389,13 +432,17 @@ impl Job<'_> {
         if !is_ours && Entry::of(self.dir, file).is_some() {
             return Err(about("this file was changed during the download, so it stays as it is."));
         }
-        let target = self.dir.join(file);
+        // Size and time stay the same when the file gets its name.
+        let entry = Entry::of(self.dir, part).ok_or_else(|| about("the file vanished while it was being saved."))?;
+        let entry = Entry { file: file.clone(), ..entry };
+        // First a note of whose file it will be, in case the process is killed.
+        let note = serde_json::to_string(&(&image.sha, &entry)).unwrap_or_default() + "\n";
         fs::create_dir_all(target.parent().unwrap_or(self.dir))
-            .and_then(|()| files::replace(part, &target))
+            .and_then(|()| File::options().create(true).append(true).open(self.dir.join(NOTES)))
+            .and_then(|mut notes| notes.write_all(note.as_bytes()))
+            .and_then(|()| files::replace(&part_path, &target))
             .map_err(failed)?;
-        Entry::of(self.dir, file)
-            .map(Outcome::Saved)
-            .ok_or_else(|| about("the file vanished right after it was saved."))
+        Ok(Outcome::Saved(entry))
     }
 }
 
@@ -427,12 +474,16 @@ pub fn remove(dir: &Path) -> Result<()> {
         return Ok(());
     }
     let lock = lock(dir)?;
-    let manifest: Manifest = files::read_json_or_default(&dir.join(MANIFEST))?;
+    let manifest = Manifest::load(dir)?;
     for (_, entry) in manifest.images.iter().filter(|(id, entry)| entry.is_untouched(dir, id)) {
         delete(dir, &entry.file)?;
     }
     delete_partial_downloads(dir);
-    delete(dir, MANIFEST)?;
+    let manifest = dir.join(MANIFEST);
+    // The temporary file is left if a process was killed while it wrote the manifest.
+    for file in [dir.join(NOTES), manifest.with_extension("tmp"), manifest] {
+        files::delete(&file)?;
+    }
     drop(lock);
     let _ = delete(dir, LOCK);
     delete_empty_folders(dir);
@@ -489,7 +540,9 @@ fn delete(dir: &Path, file: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use super::*;
     use crate::testing::{FakeHttp, TempDir, github, image, node, sha};
@@ -512,8 +565,33 @@ mod tests {
                 .repo("octo/walls", &files.iter().map(|(path, body)| (*path, body.as_slice())).collect::<Vec<_>>());
         }
 
+        /// The same with some of the images in Git LFS, where the repository only has pointers.
+        fn publish_with_lfs(&self, files: &[(&str, Vec<u8>)], in_lfs: impl Fn(&[u8]) -> bool) {
+            let pointer = |body: &[u8]| {
+                format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n", sha(body), body.len())
+            };
+            let listed = files.iter().map(|(path, body)| match in_lfs(body) {
+                true => (*path, pointer(body).into_bytes()),
+                false => (*path, body.clone()),
+            });
+            self.publish(&listed.collect::<Vec<_>>());
+            for (path, body) in files.iter().filter(|(_, body)| in_lfs(body)) {
+                self.http.reply(&format!("media/octo/walls/c0ffee/{path}"), 200, &[], body.clone());
+            }
+        }
+
         fn sync(&self) -> Result<Report> {
             self.sync_with(&|_| {}, &AtomicBool::new(false))
+        }
+
+        /// As if the process ended after some downloads: nobody gets to finish anything.
+        fn sync_and_die(&self, downloads: usize) {
+            let die = |event| assert!(!matches!(event, Event::Progress { done, .. } if done >= downloads), "killed");
+            let _ = catch_unwind(AssertUnwindSafe(|| self.sync_with(&die, &AtomicBool::new(false))));
+        }
+
+        fn size(&self) -> u64 {
+            scan(self.dir.path()).iter().map(|image| image.size).sum()
         }
 
         fn sync_with(&self, on_event: &(dyn Fn(Event) + Sync), cancel: &AtomicBool) -> Result<Report> {
@@ -626,21 +704,37 @@ mod tests {
     fn the_size_limit_counts_the_real_size_of_lfs_images() {
         let mut fixture = Fixture::new();
         fixture.limit = Some(20_000);
-        let pointers: Vec<(String, String)> = (0..5)
-            .map(|n| {
-                (format!("{n}.png"), format!("version https://git-lfs.github.com/spec/v1\noid sha256:{n}\nsize 9000\n"))
-            })
-            .collect();
-        fixture.http.repo(
-            "octo/walls",
-            &pointers.iter().map(|(path, text)| (path.as_str(), text.as_bytes())).collect::<Vec<_>>(),
-        );
-        for n in 0..5 {
-            fixture.http.reply(&format!("media/octo/walls/c0ffee/{n}.png"), 200, &[], image(n, 9000));
+        let mut images = many(5);
+        for (n, (_, body)) in images.iter_mut().enumerate() {
+            *body = image(n, 9000);
         }
+        fixture.publish_with_lfs(&images, |_| true);
         assert_eq!(fixture.sync().unwrap(), Report { total: 5, downloaded: 2, left_out: 3, ..Report::default() });
         assert_eq!(fixture.images().len(), 2);
         assert_eq!(fixture.sync().unwrap(), Report { total: 5, left_out: 3, ..Report::default() });
+
+        // New versions take the place of the old ones, or the old ones go.
+        for (n, round) in [0, 1, 2, 3, 4, 0, 1, 2].into_iter().zip(1..) {
+            images[n].1 = image(round * 10 + n, 9000 + round);
+            fixture.publish_with_lfs(&images, |_| true);
+            fixture.sync().unwrap();
+            assert!(fixture.size() <= 20_000, "{} bytes in round {round}", fixture.size());
+        }
+    }
+
+    #[test]
+    fn an_lfs_image_without_room_does_not_stop_the_others() {
+        // As in a repository that began to use Git LFS at some point.
+        let mut fixture = Fixture::new();
+        fixture.limit = Some(80_000);
+        let mut images = many(60);
+        for (_, body) in images.iter_mut().step_by(6) {
+            body.resize(9000, b' ');
+        }
+        fixture.publish_with_lfs(&images, |body| body.len() == 9000);
+        let report = fixture.sync().unwrap();
+        assert_eq!(report.downloaded + report.left_out, 60);
+        assert!((70_000..=80_000).contains(&fixture.size()), "{} bytes, {report:?}", fixture.size());
     }
 
     #[test]
@@ -798,6 +892,127 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_is_killed_leaves_nothing_behind() {
+        for in_lfs in [false, true] {
+            let fixture = Fixture::new();
+            fixture.publish_with_lfs(&many(40), |_| in_lfs);
+            fixture.sync_and_die(10);
+            let saved = fixture.images().len();
+            assert!((10..40).contains(&saved), "{saved} of 40");
+            assert_eq!(fixture.sync().unwrap(), Report { total: 40, downloaded: 40 - saved, ..Report::default() });
+            assert_eq!(fixture.images().len(), 40);
+
+            // Even if there is no other refresh.
+            let fixture = Fixture::new();
+            fixture.publish_with_lfs(&many(40), |_| in_lfs);
+            fixture.sync_and_die(10);
+            std::fs::write(fixture.dir.path().join(MANIFEST).with_extension("tmp"), "half of the").unwrap();
+            remove(fixture.dir.path()).unwrap();
+            assert!(!fixture.dir.path().exists());
+        }
+    }
+
+    #[test]
+    fn an_image_that_becomes_something_else_goes_at_once() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(2));
+        fixture.sync().unwrap();
+        fixture.publish(&[("000.png", b"<svg>".repeat(400)), ("001.png", image(1, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 1, removed: 1, skipped: 1, ..Report::default() });
+        assert_eq!(fixture.images(), ["001.png"]);
+    }
+
+    /// Histories of a repository and a user who both change things, with refreshes that end in
+    /// every possible way.
+    #[test]
+    fn whatever_happens_nothing_is_lost_or_left_behind() {
+        let histories = std::env::var("HISTORIES").map_or(60, |count| count.parse().unwrap());
+        for seed in 0..histories {
+            let mut drawn = 0;
+            let mut random = |below: usize| {
+                drawn += 1;
+                hash(seed, &format!("{drawn}")) as usize % below
+            };
+            let paths = ["a.png", "b.png", "c/a.png", "c/d.png", "e.png", "f/g/h.png"];
+            let (mut repository, mut mine) = (BTreeMap::new(), HashMap::new());
+            let lfs = random(4); // None, some, most or all of the images are in Git LFS.
+            let publish = |fixture: &Fixture, repository: &BTreeMap<_, _>| {
+                let files: Vec<_> = repository.iter().map(|(path, body)| (*path, Vec::clone(body))).collect();
+                fixture.publish_with_lfs(&files, |body| body.len() % 3 < lfs);
+            };
+            let mut fixture = Fixture::new();
+            fixture.limit = [None, Some(9_000)][random(2)];
+
+            for round in 1..=10 {
+                for change in 0..3 {
+                    let (path, other) = (paths[random(paths.len())], paths[random(paths.len())]);
+                    let moved = repository.get(other).cloned();
+                    match (random(5), moved) {
+                        (0, _) => _ = repository.remove(path),
+                        (1, Some(body)) => _ = repository.insert(path, body),
+                        _ => _ = repository.insert(path, image(round * 10 + change, 2000 + round * 10 + change)),
+                    }
+                }
+                if repository.is_empty() {
+                    repository.insert("last.png", image(round, 2000)); // Without any it would be an error.
+                }
+                publish(&fixture, &repository);
+                if let Some(path) = repository.keys().nth(random(20)) {
+                    fixture.http.refuse_once(&format!("raw/octo/walls/c0ffee/{path}"));
+                }
+
+                let (path, body) = (paths[random(paths.len())], format!("mine since round {round}").into_bytes());
+                let edited = AtomicBool::new(false);
+                let edit = || {
+                    let file = files::join(fixture.dir.path(), path);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, &body).unwrap();
+                    edited.store(true, Ordering::Relaxed);
+                };
+                let (edits_before, edits_during) = (random(4) == 0, random(4) == 0);
+                if edits_before {
+                    edit();
+                }
+                let (way, after) = (random(4), 1 + random(3));
+                let cancel = AtomicBool::new(false);
+                let on_event = |event| match event {
+                    Event::Found { .. } if edits_during => edit(),
+                    Event::Progress { done, .. } if done >= after && way == 0 => panic!("killed"),
+                    Event::Progress { done, .. } if done >= after && way == 1 => cancel.store(true, Ordering::Relaxed),
+                    _ => {}
+                };
+                let _ = catch_unwind(AssertUnwindSafe(|| fixture.sync_with(&on_event, &cancel)));
+                if edited.into_inner() {
+                    mine.insert(path.to_string(), body);
+                }
+                for (path, body) in &mine {
+                    let now = std::fs::read(fixture.dir.path().join(path)).ok();
+                    assert_eq!(now.as_ref(), Some(body), "{path} after round {round} of history {seed}");
+                }
+            }
+
+            publish(&fixture, &repository);
+            let report = fixture.sync().unwrap();
+            assert_eq!((report.failed, report.error), (0, None), "history {seed}");
+            let ours: Vec<_> = fixture.images().into_iter().filter(|path| !mine.contains_key(path)).collect();
+            let contents: BTreeSet<_> = ours.iter().map(|path| fixture.read(path)).collect();
+            let published: BTreeSet<_> = repository.into_values().collect();
+            assert_eq!(contents.len(), ours.len(), "duplicates in history {seed}: {ours:?}");
+            assert!(contents.is_subset(&published), "leftovers in history {seed}: {ours:?}");
+            let size: usize = contents.iter().map(Vec::len).sum();
+            assert!(size as u64 <= fixture.limit.unwrap_or(u64::MAX), "{size} bytes in history {seed}");
+            if fixture.limit.is_none() {
+                let missing = published.difference(&contents).count();
+                assert!(missing <= mine.len(), "{missing} are missing in history {seed}");
+            }
+
+            remove(fixture.dir.path()).unwrap();
+            let left = if fixture.dir.path().exists() { fixture.dir.files() } else { HashSet::new() };
+            assert_eq!(left, mine.into_keys().collect(), "history {seed}");
+        }
+    }
+
+    #[test]
     fn what_the_user_does_during_a_refresh_is_respected() {
         let fixture = Fixture::new();
         fixture.publish(&[("a.png", image(1, 2000))]);
@@ -820,24 +1035,50 @@ mod tests {
         assert_eq!((fixture.read("a.png"), fixture.read("b.png")), (b"mine".to_vec(), b"mine, too".to_vec()));
     }
 
+    /// Opens a file like a program that lets others read what it shows, but not delete it.
+    #[cfg(windows)]
+    fn show(dir: &Path, file: &str) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        File::options().read(true).share_mode(1).open(dir.join(file)).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_edit_while_other_files_are_waited_for_is_respected() {
+        for file in ["000.png", "001.png", "002.png"] {
+            let fixture = Fixture::new();
+            fixture.publish(&many(4));
+            fixture.sync().unwrap();
+            fixture.publish(&[("003.png", image(3, 2000))]);
+            let others = ["000.png", "001.png", "002.png"].into_iter().filter(|other| *other != file);
+            let shown: Vec<_> = others.map(|other| show(fixture.dir.path(), other)).collect();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(200));
+                    std::fs::write(fixture.dir.path().join(file), "mine").unwrap();
+                });
+                fixture.sync().unwrap();
+            });
+            drop(shown);
+            assert_eq!(fixture.read(file), b"mine");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_file_that_is_in_use_is_deleted_later() {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let fixture = Fixture::new();
         fixture.publish(&many(2));
         fixture.sync().unwrap();
-        // Like a program that lets others read what it shows, but not delete it.
-        let show = |file| File::options().read(true).share_mode(1).open(fixture.dir.path().join(file)).unwrap();
 
         fixture.publish(&many(1));
-        let shown = show("001.png");
+        let shown = show(fixture.dir.path(), "001.png");
         assert_eq!(fixture.sync().unwrap(), Report { total: 1, ..Report::default() });
         drop(shown);
         assert_eq!(fixture.sync().unwrap(), Report { total: 1, removed: 1, ..Report::default() });
 
-        let shown = show("000.png");
+        let shown = show(fixture.dir.path(), "000.png");
         let problem = remove(fixture.dir.path()).unwrap_err().to_string();
         assert!(problem.contains("000.png"), "{problem}");
         drop(shown);

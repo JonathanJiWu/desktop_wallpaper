@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use wallpaper_manager::app::App;
 use wallpaper_manager::source::Source;
 use wallpaper_manager::store::{Collection, Mode};
-use wallpaper_manager::sync::Event;
+use wallpaper_manager::sync::{Event, Report};
 use wallpaper_manager::win::{CHANGED, WINDOW_CLASS};
 use wallpaper_manager::{Error, text};
 use windows::Win32::Foundation::*;
@@ -128,6 +128,8 @@ enum Update {
     Done {
         result: std::result::Result<String, Error>,
         important: bool,
+        /// Whether images have been downloaded, possibly in place of others.
+        news: bool,
     },
 }
 
@@ -205,7 +207,9 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
             }
         };
         let important = !matches!(job, Job::Refresh(_));
-        let report = |report| {
+        let news = Cell::new(false);
+        let report = |report: Report| {
+            news.set(report.downloaded > 0);
             let text = format!("{name}: {}", text::report(&report, app.settings().limit_mb));
             if report.error.is_some() { Err(Error::new(text)) } else { Ok(text) }
         };
@@ -219,7 +223,7 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
                 Job::Move(folder) => app.set_folder(folder).map(|()| format!("Wallpapers are now kept in {name}")),
             }
         };
-        tell(Update::Done { result, important });
+        tell(Update::Done { result, important, news: news.get() });
     }
 }
 
@@ -829,13 +833,18 @@ impl Main {
                     }
                 }
                 Update::Progress(text) => progress = Some(text),
-                Update::Done { result, important } => {
+                Update::Done { result, important, news } => {
                     self.pending.set(self.pending.get() - 1);
                     if self.pending.get() == 0 {
                         self.cancel.store(false, Ordering::Relaxed);
                     }
                     self.set_busy();
                     self.reload();
+                    if news {
+                        self.thumbnails.forget();
+                        let last = self.images.borrow().len() as isize;
+                        send(self.item(WALLPAPERS), LVM_REDRAWITEMS, 0, last);
+                    }
                     let text = match result {
                         Ok(text) => text,
                         Err(error) => {

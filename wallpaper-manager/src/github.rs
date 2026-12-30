@@ -272,7 +272,7 @@ fn on_the_way(path: &str, folder: &str) -> bool {
 }
 
 /// Pointer files are a few short lines; real images are never this small.
-const MAX_LFS_POINTER: u64 = 1024;
+pub(crate) const MAX_LFS_POINTER: u64 = 1024;
 
 /// The size of the real file, if this is a Git LFS pointer.
 fn lfs_size(content: &[u8]) -> Option<u64> {

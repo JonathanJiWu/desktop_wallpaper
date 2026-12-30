@@ -77,6 +77,14 @@ impl Thumbnails {
         images
     }
 
+    /// Lets everything be loaded again, because files may have been replaced by newer versions.
+    pub fn forget(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.places.clear();
+        cache.broken.clear();
+        cache.names.fill(None);
+    }
+
     /// Where a thumbnail is in the image list. None while it isn't there yet.
     pub fn place(&self, name: &str) -> Option<i32> {
         let cache = self.cache.borrow();
@@ -217,6 +225,21 @@ mod tests {
 
     /// The right to delete a file.
     const DELETE: u32 = 0x1_0000;
+
+    #[test]
+    fn thumbnails_can_be_forgotten() {
+        let thumbnails = Thumbnails::new(|_| {});
+        thumbnails.resize(2, 1);
+        thumbnails.show(Vec::new());
+        let thumbnail = |name: &str, pixels| Thumbnail { name: name.into(), size: (2, 1), pixels };
+        assert!(thumbnails.store(thumbnail("good.png", Some(vec![0; 8]))));
+        thumbnails.store(thumbnail("broken.png", None));
+        assert_eq!((thumbnails.place("good.png"), thumbnails.place("broken.png")), (Some(1), Some(0)));
+
+        thumbnails.forget();
+        assert_eq!((thumbnails.place("good.png"), thumbnails.place("broken.png")), (None, None));
+        assert!(thumbnails.store(thumbnail("good.png", Some(vec![0; 8]))));
+    }
 
     #[test]
     fn a_file_can_be_deleted_while_its_thumbnail_is_made() {
