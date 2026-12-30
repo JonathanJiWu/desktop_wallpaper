@@ -13,6 +13,12 @@ pub fn interval(minutes: u32) -> String {
     count(number as usize, unit)
 }
 
+/// "every minute", "every 30 minutes".
+pub fn every(minutes: u32) -> String {
+    let text = interval(minutes);
+    format!("every {}", text.strip_prefix("1 ").unwrap_or(&text))
+}
+
 pub fn size(bytes: u64) -> String {
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -90,6 +96,10 @@ mod tests {
         ] {
             assert_eq!(interval(minutes), text);
         }
+        assert_eq!(
+            (every(1), every(60), every(30)),
+            ("every minute".into(), "every hour".into(), "every 30 minutes".into())
+        );
     }
 
     #[test]

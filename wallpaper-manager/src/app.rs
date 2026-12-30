@@ -315,7 +315,12 @@ impl App<'_> {
                 let Some(image) = pick(&mut state.rotation, &images) else { break };
                 match self.apply(settings, state, &image) {
                     Ok(()) => return Ok(image),
-                    Err(error) => state.problem = Some(error.to_string()),
+                    Err(error) => {
+                        state.problem = Some(error.to_string());
+                        // Makes the next attempt due in a few minutes.
+                        let interval = u64::from(settings.interval_minutes) * 60;
+                        state.changed = self.system.now() - interval.saturating_sub(RETRY_AFTER);
+                    }
                 }
             }
             Err(Error::new(state.problem.clone().unwrap_or("There is no earlier wallpaper.".into())))
@@ -325,7 +330,7 @@ impl App<'_> {
     }
 
     fn apply(&self, settings: &Settings, state: &mut State, image: &str) -> Result<()> {
-        self.system.set_wallpaper(&files::join(&self.folder(settings), image), settings.mode)?;
+        self.system.set_wallpaper(&self.file(settings, image), settings.mode)?;
         state.changed = self.system.now();
         state.problem = None;
         Ok(())
@@ -342,6 +347,11 @@ impl App<'_> {
             .collect()
     }
 
+    /// The file of an image of the slideshow.
+    pub fn file(&self, settings: &Settings, image: &str) -> PathBuf {
+        files::join(&self.folder(settings), image)
+    }
+
     /// How to refer to an image of the slideshow: `path (collection)`.
     pub fn describe(&self, settings: &Settings, image: &str) -> String {
         let within = |collection: &&Collection| image.strip_prefix(&collection.dir)?.strip_prefix('/');
@@ -353,7 +363,7 @@ impl App<'_> {
 
     /// The file of the current wallpaper, if it still exists.
     pub fn current_file(&self, settings: &Settings, state: &State) -> Option<PathBuf> {
-        state.rotation.current().map(|image| files::join(&self.folder(settings), image)).filter(|file| file.is_file())
+        state.rotation.current().map(|image| self.file(settings, image)).filter(|file| file.is_file())
     }
 
     /// Finds public wallpaper repositories on GitHub.
@@ -362,8 +372,11 @@ impl App<'_> {
     }
 }
 
-/// A week.
+/// A week, in minutes.
 const MAX_INTERVAL: u32 = 7 * 24 * 60;
+
+/// Seconds to wait after no wallpaper could be shown, unless the interval is shorter.
+const RETRY_AFTER: u64 = 5 * 60;
 
 fn random() -> u64 {
     RandomState::new().hash_one(0)
@@ -570,6 +583,10 @@ mod tests {
         *world.system.broken.lock().unwrap() = vec!["octo".into()];
         assert!(world.app().advance().is_err());
         assert_eq!(world.app().state().problem.as_deref(), Some("Windows can't show this image."));
+        assert_eq!(world.app().due(), Some(1_000_000 + 5 * 60), "tries again soon, but not over and over");
+        world.app().set_interval(1).unwrap();
+        assert!(world.app().advance().is_err());
+        assert_eq!(world.app().due(), Some(1_000_000 + 60));
         world.system.broken.lock().unwrap().clear();
         world.app().advance().unwrap();
         assert_eq!(world.app().state().problem, None);

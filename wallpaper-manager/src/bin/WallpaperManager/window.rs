@@ -1,0 +1,784 @@
+//! The main window: the collections, their wallpapers, and the settings.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wallpaper_manager::app::App;
+use wallpaper_manager::source::Source;
+use wallpaper_manager::store::{Collection, Mode};
+use wallpaper_manager::sync::Event;
+use wallpaper_manager::win::{CHANGED, WINDOW_CLASS};
+use wallpaper_manager::{Error, text};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::SystemServices::*;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, VK_DELETE, VK_F5};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, Result, w};
+
+use crate::add_dialog;
+use crate::thumbnails::{Thumbnail, Thumbnails};
+use crate::ui::{self, Claim, Fonts, Handler, send, set_text};
+
+/// Another thread has sent an update.
+const UPDATE: u32 = WM_APP + 2;
+/// Thumbnails are missing.
+const LOAD_THUMBNAILS: u32 = WM_APP + 3;
+
+const COLLECTIONS_HEADING: i32 = 100;
+const COLLECTIONS: i32 = 101;
+const ADD: i32 = 102;
+const REFRESH: i32 = 103;
+const REMOVE: i32 = 104;
+const WALLPAPERS_HEADING: i32 = 110;
+const WALLPAPERS: i32 = 111;
+const SHOW: i32 = 112;
+const PREVIEW: i32 = 113;
+const OPEN_FOLDER: i32 = 114;
+const LINE: i32 = 120;
+const SLIDESHOW_HEADING: i32 = 121;
+const TOGGLE: i32 = 122;
+const PREVIOUS: i32 = 123;
+const NEXT: i32 = 124;
+const INTERVAL_LABEL: i32 = 125;
+const INTERVAL: i32 = 126;
+const NEXT_CHANGE: i32 = 127;
+const DISPLAY_HEADING: i32 = 130;
+const MODE: i32 = 131;
+const SETTINGS_HEADING: i32 = 140;
+const STARTUP: i32 = 141;
+const LIMIT_LABEL: i32 = 142;
+const LIMIT: i32 = 143;
+const CHANGE_FOLDER: i32 = 144;
+const FOLDER: i32 = 145;
+const STATUS: i32 = 150;
+const STOP: i32 = 151;
+
+const HEADINGS: [i32; 5] =
+    [COLLECTIONS_HEADING, WALLPAPERS_HEADING, SLIDESHOW_HEADING, DISPLAY_HEADING, SETTINGS_HEADING];
+
+/// What a selected row of a list has.
+const SELECTION: u32 = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
+
+/// What the drop-down lists offer. Other values set with the command line are added when needed.
+const INTERVALS: [u32; 10] = [1, 5, 10, 15, 30, 60, 120, 360, 720, 1440];
+const LIMITS: [u32; 6] = [250, 500, 1024, 2048, 5120, 10240];
+
+struct Main {
+    app: &'static App<'static>,
+    window: HWND,
+    claim: RefCell<Option<Claim>>,
+    fonts: RefCell<Fonts>,
+    dpi: Cell<u32>,
+    /// The collections as listed.
+    rows: RefCell<Vec<Row>>,
+    /// The collection whose wallpapers are shown.
+    open: RefCell<Option<Collection>>,
+    /// Its wallpapers, named the way the slideshow does.
+    images: RefCell<Vec<String>>,
+    thumbnails: Thumbnails,
+    thumbnails_wanted: Cell<bool>,
+    jobs: RefCell<Option<Sender<Job>>>,
+    /// Jobs that haven't finished.
+    pending: Cell<usize>,
+    cancel: Arc<AtomicBool>,
+    updates: Receiver<Update>,
+    last_look: Cell<Option<Instant>>,
+    /// Set while the lists are filled, when their notifications don't come from the user.
+    filling: Cell<bool>,
+    last_link: RefCell<String>,
+}
+
+#[derive(PartialEq)]
+struct Row {
+    collection: Collection,
+    count: usize,
+}
+
+/// What takes too long for the window to wait. One is done after the other.
+enum Job {
+    Add(String),
+    Refresh(Collection),
+    Move(PathBuf),
+}
+
+enum Update {
+    Thumbnail(Thumbnail),
+    Progress(String),
+    /// The end of a job. Errors are important if the user would otherwise wonder what happened.
+    Done {
+        result: std::result::Result<String, Error>,
+        important: bool,
+    },
+}
+
+pub fn run(app: &'static App<'static>) -> Result<()> {
+    let Some(claim) = Claim::new(w!(r"Local\WallpaperManagerWindow")) else {
+        // SAFETY: plain calls; the other window may be closing, which is fine.
+        unsafe {
+            if let Ok(window) = FindWindowW(WINDOW_CLASS, PCWSTR::null()) {
+                if IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(window);
+            }
+        }
+        return Ok(());
+    };
+    let window = ui::create_window::<Main>(WINDOW_CLASS, ui::TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, None)?;
+    create_controls(window);
+
+    let (tell, updates) = channel();
+    let address = window.0 as isize;
+    let tell = move |update| {
+        let _ = tell.send(update);
+        // SAFETY: a message without pointers. If the window is gone, nobody needs to know.
+        let _ = unsafe { PostMessageW(Some(HWND(address as *mut _)), UPDATE, WPARAM(0), LPARAM(0)) };
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (jobs, queue) = channel();
+    let worker = thread::spawn({
+        let (tell, cancel) = (tell.clone(), cancel.clone());
+        move || work(app, queue, &cancel, tell)
+    });
+
+    // SAFETY: the window exists.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let main = Main {
+        app,
+        window,
+        claim: RefCell::new(Some(claim)),
+        fonts: RefCell::new(Fonts::new(dpi)),
+        dpi: Cell::new(dpi),
+        rows: RefCell::default(),
+        open: RefCell::default(),
+        images: RefCell::default(),
+        thumbnails: Thumbnails::new(move |thumbnail| tell(Update::Thumbnail(thumbnail))),
+        thumbnails_wanted: Cell::new(false),
+        jobs: RefCell::new(Some(jobs)),
+        pending: Cell::new(0),
+        cancel,
+        updates,
+        last_look: Cell::new(None),
+        filling: Cell::new(false),
+        last_link: RefCell::default(),
+    };
+    ui::set_handler(window, &main);
+    main.start();
+    ui::run_messages(Some(window));
+
+    // A download goes on without the window. `Main` is gone by now except for its queue.
+    let _ = worker.join();
+    Ok(())
+}
+
+fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Update) + Sync) {
+    for job in queue {
+        let name = match &job {
+            Job::Add(link) => Source::parse(link).map_or(link.clone(), |source| source.name()),
+            Job::Refresh(collection) => collection.name(),
+            Job::Move(folder) => folder.display().to_string(),
+        };
+        let on_event = |event| {
+            if let Event::Progress { done, to_download, bytes } = event {
+                let size = text::size(bytes);
+                tell(Update::Progress(format!("Downloading {name}: {done} of {to_download} ({size})")));
+            }
+        };
+        let important = !matches!(job, Job::Refresh(_));
+        let report = |report| {
+            let text = format!("{name}: {}", text::report(&report, app.settings().limit_mb));
+            if report.error.is_some() { Err(Error::new(text)) } else { Ok(text) }
+        };
+        let result = if cancel.load(Ordering::Relaxed) {
+            Err(Error::Cancelled)
+        } else {
+            tell(Update::Progress(format!("Looking at {name}...")));
+            match &job {
+                Job::Add(link) => app.add(link, &on_event, cancel).and_then(|(_, result)| report(result)),
+                Job::Refresh(collection) => app.refresh(collection, &on_event, cancel).and_then(report),
+                Job::Move(folder) => app.set_folder(folder).map(|()| format!("Wallpapers are now kept in {name}")),
+            }
+        };
+        tell(Update::Done { result, important });
+    }
+}
+
+fn create_controls(window: HWND) {
+    const STATIC: PCWSTR = w!("Static");
+    const BUTTON: PCWSTR = w!("Button");
+    const COMBO: PCWSTR = w!("ComboBox");
+    const LIST: PCWSTR = w!("SysListView32");
+    let none = PCWSTR::null();
+    let label = SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0;
+    let tab = WS_TABSTOP.0;
+    let combo = tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0;
+    let list = tab | WS_BORDER.0 | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+    // A label right before a list or box also names it for screen readers.
+    for (id, class, text, style) in [
+        (COLLECTIONS_HEADING, STATIC, w!("Collections"), label),
+        (COLLECTIONS, LIST, none, list | LVS_REPORT | LVS_NOCOLUMNHEADER),
+        (ADD, BUTTON, w!("&Add..."), tab),
+        (REFRESH, BUTTON, w!("&Refresh"), tab),
+        (REMOVE, BUTTON, w!("Re&move"), tab),
+        (WALLPAPERS_HEADING, STATIC, w!("Wallpapers"), label),
+        (WALLPAPERS, LIST, none, list | LVS_ICON | LVS_AUTOARRANGE | LVS_OWNERDATA),
+        (SHOW, BUTTON, w!("&Set as wallpaper"), tab),
+        (PREVIEW, BUTTON, w!("Pre&view"), tab),
+        (OPEN_FOLDER, BUTTON, w!("&Open folder"), tab),
+        (LINE, STATIC, none, SS_ETCHEDHORZ.0),
+        (SLIDESHOW_HEADING, STATIC, w!("Slideshow"), label),
+        (TOGGLE, BUTTON, w!("&Pause"), tab),
+        (PREVIOUS, BUTTON, w!("Previo&us"), tab),
+        (NEXT, BUTTON, w!("&Next"), tab),
+        (INTERVAL_LABEL, STATIC, w!("Change &every"), label),
+        (INTERVAL, COMBO, none, combo),
+        (NEXT_CHANGE, STATIC, none, label),
+        (DISPLAY_HEADING, STATIC, w!("&Display"), label),
+        (MODE, COMBO, none, combo),
+        (SETTINGS_HEADING, STATIC, w!("Settings"), label),
+        (STARTUP, BUTTON, w!("Start with &Windows"), tab | BS_AUTOCHECKBOX as u32),
+        (LIMIT_LABEL, STATIC, w!("&Limit per collection"), label),
+        (LIMIT, COMBO, none, combo),
+        (CHANGE_FOLDER, BUTTON, w!("Change &folder..."), tab),
+        (FOLDER, STATIC, none, SS_CENTERIMAGE.0 | SS_PATHELLIPSIS.0 | SS_NOPREFIX.0),
+        (STATUS, STATIC, none, label | SS_NOPREFIX.0),
+        (STOP, BUTTON, w!("S&top"), tab),
+    ] {
+        ui::add_control(window, id, class, text, style);
+    }
+}
+
+impl Handler for Main {
+    fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match message {
+            WM_SIZE => self.layout(),
+            WM_COMMAND => self.command((wparam.0 & 0xFFFF) as i32, (wparam.0 >> 16) as u32),
+            WM_NOTIFY => return Some(self.notify(lparam)),
+            CHANGED => self.reload(),
+            UPDATE => self.take_updates(),
+            LOAD_THUMBNAILS => self.load_thumbnails(),
+            WM_GETMINMAXINFO => {
+                // SAFETY: that is what this message comes with.
+                let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                info.ptMinTrackSize = POINT { x: self.scaled(800), y: self.scaled(500) };
+            }
+            WM_DPICHANGED => {
+                self.dpi.set(wparam.0 as u32 & 0xFFFF);
+                self.dress();
+                // SAFETY: the message suggests a new place for the window.
+                unsafe {
+                    let RECT { left, top, right, bottom } = *(lparam.0 as *const RECT);
+                    let _ = MoveWindow(self.window, left, top, right - left, bottom - top, true);
+                }
+            }
+            WM_DESTROY => {
+                // Lets the window be opened again even if a download is still going on.
+                drop(self.claim.take());
+                drop(self.jobs.take());
+                // SAFETY: ends the message loop.
+                unsafe { PostQuitMessage(0) };
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+}
+
+impl Main {
+    /// Prepares the window and shows it.
+    fn start(&self) {
+        for (list, extra) in [(COLLECTIONS, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT), (WALLPAPERS, LVS_EX_INFOTIP)] {
+            let (list, style) = (self.item(list), extra | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+            send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, style as isize);
+            // SAFETY: gives the list the look it has in Explorer.
+            let _ = unsafe { SetWindowTheme(list, w!("Explorer"), PCWSTR::null()) };
+        }
+        let collections = self.item(COLLECTIONS);
+        ui::list_add_column(collections, 0, LVCFMT_LEFT, w!("Collection"));
+        ui::list_add_column(collections, 1, LVCFMT_RIGHT, w!("Wallpapers"));
+        self.dress();
+        self.set_busy();
+        self.reload();
+        // SAFETY: plain calls with our own window.
+        unsafe {
+            let (width, height) = (self.scaled(920), self.scaled(640));
+            let _ = SetWindowPos(self.window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+            let _ = ShowWindow(self.window, SW_SHOWDEFAULT);
+            let _ = SetForegroundWindow(self.window);
+            let _ = SetFocus(Some(if self.rows.borrow().is_empty() { self.item(ADD) } else { self.item(WALLPAPERS) }));
+        }
+        if !self.app.system.background_running() {
+            self.attempt(self.app.system.start_background());
+        }
+    }
+
+    fn item(&self, id: i32) -> HWND {
+        // SAFETY: every id was given to a control.
+        unsafe { GetDlgItem(Some(self.window), id) }.unwrap_or_default()
+    }
+
+    fn scaled(&self, length: i32) -> i32 {
+        length * self.dpi.get() as i32 / 96
+    }
+
+    /// Fonts and thumbnails of the right size for the screen the window is on.
+    fn dress(&self) {
+        let fonts = Fonts::new(self.dpi.get());
+        fonts.apply(self.window, &HEADINGS);
+        drop(self.fonts.replace(fonts));
+        for combo in [INTERVAL, MODE, LIMIT] {
+            // As high as the buttons next to them.
+            send(self.item(combo), CB_SETITEMHEIGHT, usize::MAX, self.scaled(20) as isize);
+        }
+        let (width, height) = (self.scaled(160), self.scaled(90));
+        let list = self.item(WALLPAPERS);
+        let images = self.thumbnails.resize(width, height);
+        let old = send(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images.0);
+        // SAFETY: nobody uses the old list any more.
+        let _ = unsafe { ImageList_Destroy(Some(HIMAGELIST(old))) };
+        let (x, y) = (width + self.scaled(16), height + self.scaled(38));
+        send(list, LVM_SETICONSPACING, 0, (y << 16 | x) as isize);
+    }
+
+    fn layout(&self) {
+        let mut area = RECT::default();
+        // SAFETY: plain query.
+        let _ = unsafe { GetClientRect(self.window, &mut area) };
+        // From here on in units of 1/96 inch, whatever the screen.
+        let units = |pixels: i32| pixels * 96 / self.dpi.get() as i32;
+        let (width, height) = (units(area.right), units(area.bottom));
+        let place = |id: i32, x: i32, y: i32, w: i32, h: i32| {
+            let (x, y, w, h) = (self.scaled(x), self.scaled(y), self.scaled(w), self.scaled(h));
+            // SAFETY: moves one of our controls.
+            let _ = unsafe { MoveWindow(self.item(id), x, y, w, h, true) };
+        };
+        const EDGE: i32 = 12;
+        const GAP: i32 = 8;
+        const HEADING: i32 = 20;
+        const ROW: i32 = 26;
+        let row = |ids: &[(i32, i32)], mut x: i32, y: i32| {
+            for (id, width) in ids {
+                place(*id, x, y, *width, ROW);
+                x += width + GAP;
+            }
+        };
+
+        let status = height - EDGE - ROW;
+        let settings = status - 4 - 3 * (ROW + GAP) - HEADING;
+        let buttons = settings - GAP - EDGE - ROW;
+        let list_top = EDGE + HEADING + 4;
+        let list_height = buttons - GAP - list_top;
+
+        let left = 270;
+        place(COLLECTIONS_HEADING, EDGE, EDGE, left, HEADING);
+        place(COLLECTIONS, EDGE, list_top, left, list_height);
+        row(&[(ADD, 84), (REFRESH, 85), (REMOVE, 85)], EDGE, buttons);
+        let list = self.item(COLLECTIONS);
+        let _ = unsafe { GetClientRect(list, &mut area) };
+        let count = self.scaled(92);
+        send(list, LVM_SETCOLUMNWIDTH, 0, (area.right - count) as isize);
+        send(list, LVM_SETCOLUMNWIDTH, 1, count as isize);
+
+        let x = EDGE + left + EDGE;
+        place(WALLPAPERS_HEADING, x, EDGE, width - x - EDGE, HEADING);
+        place(WALLPAPERS, x, list_top, width - x - EDGE, list_height);
+        row(&[(SHOW, 130), (PREVIEW, 90), (OPEN_FOLDER, 100)], x, buttons);
+
+        place(LINE, EDGE, settings - GAP, width - 2 * EDGE, 1);
+        let line = |number: i32| settings + HEADING + 4 + number * (ROW + GAP);
+        place(SLIDESHOW_HEADING, EDGE, settings, 200, HEADING);
+        row(&[(TOGGLE, 84), (PREVIOUS, 85), (NEXT, 85)], EDGE, line(0));
+        row(&[(INTERVAL_LABEL, 84), (INTERVAL, 178)], EDGE, line(1));
+        place(NEXT_CHANGE, EDGE, line(2) - 4, left, HEADING);
+
+        place(DISPLAY_HEADING, x, settings, 130, HEADING);
+        place(MODE, x, line(0), 130, ROW);
+
+        let x = x + 130 + 3 * GAP;
+        place(SETTINGS_HEADING, x, settings, 200, HEADING);
+        row(&[(STARTUP, 150), (LIMIT_LABEL, 118), (LIMIT, 100)], x, line(0));
+        row(&[(CHANGE_FOLDER, 118), (FOLDER, width - x - EDGE - 118 - GAP)], x, line(1));
+
+        place(STATUS, EDGE, status, width - 2 * EDGE - 84 - GAP, ROW);
+        place(STOP, width - EDGE - 84, status, 84, ROW);
+    }
+
+    /// Shows how things stand on disk.
+    fn reload(&self) {
+        let (settings, state) = self.app.store.load();
+        let to_row = |collection: &Collection| Row {
+            collection: collection.clone(),
+            count: self.app.images(&settings, collection).len(),
+        };
+        let rows: Vec<_> = settings.collections.iter().map(to_row).collect();
+        if rows != *self.rows.borrow() {
+            self.fill_collections(rows);
+        }
+        self.fill_wallpapers();
+
+        set_text(self.item(TOGGLE), if settings.slideshow { "&Pause" } else { "&Resume" });
+        let next = match (state.problem, self.app.due()) {
+            (Some(problem), _) => problem,
+            (None, Some(due)) => format!("Next change: {}", self.app.system.time_text(due)),
+            (None, None) if settings.slideshow => "Waiting for wallpapers".into(),
+            (None, None) => "Paused".into(),
+        };
+        set_text(self.item(NEXT_CHANGE), &next);
+        self.fill_combo(INTERVAL, &INTERVALS, settings.interval_minutes, text::interval);
+        self.fill_combo(MODE, &[0, 1, 2, 3, 4, 5], settings.mode as u32, |mode| Mode::ALL[mode as usize].name().into());
+        let limits: Vec<_> = LIMITS.into_iter().chain([u32::MAX]).collect();
+        let limit_name = |limit| if limit == u32::MAX { "No limit".into() } else { text::size(u64::from(limit) << 20) };
+        self.fill_combo(LIMIT, &limits, settings.limit_mb.unwrap_or(u32::MAX), limit_name);
+        let checked = if self.app.system.starts_with_windows() { BST_CHECKED } else { BST_UNCHECKED };
+        send(self.item(STARTUP), BM_SETCHECK, checked.0 as usize, 0);
+        set_text(self.item(FOLDER), &self.app.folder(&settings).display().to_string());
+        if self.pending.get() == 0 {
+            let current = state.rotation.current().map(|image| self.app.describe(&settings, image));
+            set_text(self.item(STATUS), &current.map(|name| format!("Now showing {name}")).unwrap_or_default());
+        }
+    }
+
+    fn fill_collections(&self, rows: Vec<Row>) {
+        self.filling.set(true);
+        let list = self.item(COLLECTIONS);
+        send(list, LVM_DELETEALLITEMS, 0, 0);
+        for (index, Row { collection, count }) in rows.iter().enumerate() {
+            let mut number = text::grouped(*count as u64);
+            if *count < collection.total {
+                number = format!("{number} of {}", text::grouped(collection.total as u64));
+            }
+            ui::list_add_row(list, &[&collection.name(), &number]);
+            // The check box is one of the item's "state images": 1 is unchecked, 2 is checked.
+            let check = (1 + u32::from(collection.enabled)) << 12;
+            ui::list_set_state(list, index, check, LVIS_STATEIMAGEMASK.0);
+        }
+        // Keep the collection open that was, or show the first one.
+        let was_open = self.open.borrow().as_ref().map(|open| open.dir.clone());
+        let selected = rows.iter().position(|row| Some(&row.collection.dir) == was_open.as_ref()).unwrap_or(0);
+        let open = rows.get(selected).map(|row| row.collection.clone());
+        *self.open.borrow_mut() = open;
+        *self.rows.borrow_mut() = rows;
+        ui::list_set_state(list, selected, SELECTION, SELECTION);
+        self.filling.set(false);
+    }
+
+    fn fill_wallpapers(&self) {
+        let settings = self.app.settings();
+        let open = self.open.borrow().clone();
+        let name = |image: wallpaper_manager::sync::LocalImage, collection: &Collection| {
+            format!("{}/{}", collection.dir, image.path)
+        };
+        let images: Vec<_> = open
+            .iter()
+            .flat_map(|open| self.app.images(&settings, open).into_iter().map(|image| name(image, open)))
+            .collect();
+        let heading = match &open {
+            Some(open) => format!("Wallpapers in {}: {}", open.name(), text::grouped(images.len() as u64)),
+            None => "Wallpapers".into(),
+        };
+        set_text(self.item(WALLPAPERS_HEADING), &heading);
+        for id in [REFRESH, REMOVE, OPEN_FOLDER] {
+            self.enable(id, open.is_some());
+        }
+        if images != *self.images.borrow() {
+            let list = self.item(WALLPAPERS);
+            let same_collection = matches!((images.first(), self.images.borrow().first()), (Some(new), Some(old)) if new.split('/').next() == old.split('/').next());
+            let count = images.len();
+            *self.images.borrow_mut() = images;
+            if !same_collection {
+                ui::list_set_state(list, usize::MAX, 0, SELECTION);
+            }
+            let scroll = if same_collection { LVSICF_NOSCROLL as isize } else { 0 };
+            send(list, LVM_SETITEMCOUNT, count, scroll);
+            // Windows is done now. Wine has to be told to arrange the items and to look again.
+            send(list, LVM_ARRANGE, LVA_DEFAULT as usize, 0);
+            send(list, LVM_SETITEMCOUNT, count, scroll);
+        }
+        self.enable_wallpaper_buttons();
+    }
+
+    fn enable_wallpaper_buttons(&self) {
+        let selected = self.selected_image().is_some();
+        self.enable(SHOW, selected);
+        self.enable(PREVIEW, selected);
+    }
+
+    fn enable(&self, id: i32, on: bool) {
+        // SAFETY: one of our controls.
+        let _ = unsafe { EnableWindow(self.item(id), on) };
+    }
+
+    /// Fills a drop-down list with choices and selects the current one.
+    fn fill_combo(&self, id: i32, choices: &[u32], current: u32, name: impl Fn(u32) -> String) {
+        let combo = self.item(id);
+        if self.chosen(id) == Some(current) || send(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 {
+            return;
+        }
+        let mut choices = choices.to_vec();
+        if !choices.contains(&current) {
+            choices.push(current);
+            choices.sort();
+        }
+        send(combo, CB_RESETCONTENT, 0, 0);
+        for (index, choice) in choices.iter().enumerate() {
+            send(combo, CB_ADDSTRING, 0, ui::wide(&name(*choice)).as_ptr() as isize);
+            send(combo, CB_SETITEMDATA, index, *choice as isize);
+        }
+        send(combo, CB_SETCURSEL, choices.iter().position(|choice| *choice == current).unwrap_or(0), 0);
+    }
+
+    fn chosen(&self, combo: i32) -> Option<u32> {
+        let combo = self.item(combo);
+        let index = usize::try_from(send(combo, CB_GETCURSEL, 0, 0)).ok()?;
+        Some(send(combo, CB_GETITEMDATA, index, 0) as u32)
+    }
+
+    fn selected_image(&self) -> Option<String> {
+        let index = ui::list_selected(self.item(WALLPAPERS))?;
+        self.images.borrow().get(index).cloned()
+    }
+
+    fn command(&self, id: i32, code: u32) {
+        let app = self.app;
+        let open = self.open.borrow().clone();
+        match (id, code) {
+            (ADD, BN_CLICKED) => {
+                let link = add_dialog::ask(self.window, app, &self.last_link.borrow().clone());
+                if let Some(link) = link {
+                    *self.last_link.borrow_mut() = link.clone();
+                    self.begin(Job::Add(link));
+                }
+            }
+            (REFRESH, BN_CLICKED) => {
+                if let Some(open) = open {
+                    self.begin(Job::Refresh(open));
+                }
+            }
+            (REMOVE, BN_CLICKED) => {
+                let Some(open) = open else { return };
+                let count = text::count(self.images.borrow().len(), "downloaded wallpaper");
+                if ui::confirm(self.window, &format!("Remove {} and delete its {count}?", open.name())) {
+                    self.attempt(app.remove(&open));
+                }
+            }
+            // The Enter key counts as the OK button of a dialog.
+            (SHOW | 1, BN_CLICKED) => {
+                // SAFETY: plain query.
+                let on_list = unsafe { GetFocus() } == self.item(WALLPAPERS);
+                if let Some(image) = self.selected_image().filter(|_| id == SHOW || on_list) {
+                    self.attempt(app.show(&image));
+                }
+            }
+            (PREVIEW, BN_CLICKED) => {
+                if let Some(image) = self.selected_image() {
+                    ui::open(self.window, &app.file(&app.settings(), &image).display().to_string());
+                }
+            }
+            (OPEN_FOLDER, BN_CLICKED) => {
+                if let Some(open) = open {
+                    ui::open(self.window, &app.folder(&app.settings()).join(open.dir).display().to_string());
+                }
+            }
+            (TOGGLE, BN_CLICKED) => self.attempt(if app.settings().slideshow { app.stop() } else { app.start() }),
+            (PREVIOUS, BN_CLICKED) => self.attempt(app.previous().map(drop)),
+            (NEXT, BN_CLICKED) => self.attempt(app.next().map(drop)),
+            (INTERVAL, CBN_SELCHANGE) => {
+                if let Some(minutes) = self.chosen(INTERVAL) {
+                    self.attempt(app.set_interval(minutes));
+                }
+            }
+            (MODE, CBN_SELCHANGE) => {
+                if let Some(mode) = self.chosen(MODE) {
+                    self.attempt(app.set_mode(Mode::ALL[mode as usize]));
+                }
+            }
+            (LIMIT, CBN_SELCHANGE) => {
+                if let Some(limit) = self.chosen(LIMIT) {
+                    self.attempt(app.set_limit((limit != u32::MAX).then_some(limit)));
+                }
+            }
+            (STARTUP, BN_CLICKED) => {
+                let on = send(self.item(STARTUP), BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize;
+                self.attempt(app.system.set_starts_with_windows(on));
+            }
+            (CHANGE_FOLDER, BN_CLICKED) => {
+                if let Some(folder) = ui::pick_folder(self.window, w!("Where should wallpapers be kept?")) {
+                    self.begin(Job::Move(folder));
+                }
+            }
+            (STOP, BN_CLICKED) => self.cancel.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    fn attempt(&self, result: wallpaper_manager::Result<()>) {
+        if let Err(error) = result {
+            ui::show_error(Some(self.window), &error.to_string());
+            self.reload();
+        }
+    }
+
+    fn notify(&self, lparam: LPARAM) -> LRESULT {
+        // SAFETY: this and the casts below follow the documentation of each notification.
+        let header = unsafe { &*(lparam.0 as *const NMHDR) };
+        match (header.idFrom as i32, header.code) {
+            (COLLECTIONS, LVN_ITEMCHANGED) if !self.filling.get() => {
+                let change = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                self.collection_changed(change);
+            }
+            (COLLECTIONS | WALLPAPERS, LVN_KEYDOWN) => {
+                let key = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) }.wVKey;
+                if key == VK_F5.0 {
+                    self.command(REFRESH, BN_CLICKED);
+                } else if key == VK_DELETE.0 && header.idFrom as i32 == COLLECTIONS {
+                    self.command(REMOVE, BN_CLICKED);
+                }
+            }
+            (COLLECTIONS, LVN_GETEMPTYMARKUP) => {
+                return unsafe { ui::list_empty_text(lparam, "Click Add to get wallpapers from GitHub.") };
+            }
+            (WALLPAPERS, LVN_GETEMPTYMARKUP) => {
+                return unsafe { ui::list_empty_text(lparam, "Nothing has been downloaded yet.") };
+            }
+            (WALLPAPERS, LVN_GETDISPINFOW) => {
+                self.describe_item(unsafe { &mut (*(lparam.0 as *mut NMLVDISPINFOW)).item })
+            }
+            (WALLPAPERS, LVN_GETINFOTIPW) => {
+                let tip = unsafe { &*(lparam.0 as *const NMLVGETINFOTIPW) };
+                if let Some(image) = self.images.borrow().get(tip.iItem as usize) {
+                    let path = image.split_once('/').map_or(image.as_str(), |(_, path)| path);
+                    unsafe { ui::copy_text(path, tip.pszText, tip.cchTextMax) };
+                }
+            }
+            (WALLPAPERS, LVN_ITEMCHANGED | LVN_ODSTATECHANGED) => self.enable_wallpaper_buttons(),
+            (WALLPAPERS, LVN_ITEMACTIVATE) => self.command(SHOW, BN_CLICKED),
+            _ => {}
+        }
+        LRESULT(0)
+    }
+
+    fn collection_changed(&self, change: &NMLISTVIEW) {
+        let changed = change.uNewState ^ change.uOldState;
+        let row = self.rows.borrow().get(change.iItem as usize).map(|row| row.collection.clone());
+        let Some(collection) = row else { return };
+        if changed & LVIS_STATEIMAGEMASK.0 != 0 {
+            let on = change.uNewState & LVIS_STATEIMAGEMASK.0 == 2 << 12;
+            self.rows.borrow_mut()[change.iItem as usize].collection.enabled = on;
+            self.attempt(self.app.set_enabled(&collection, on));
+        }
+        if changed & change.uNewState & LVIS_SELECTED.0 != 0 {
+            *self.open.borrow_mut() = Some(collection);
+            self.fill_wallpapers();
+        }
+    }
+
+    /// Tells the list what to show for one wallpaper.
+    fn describe_item(&self, item: &mut LVITEMW) {
+        let images = self.images.borrow();
+        let Some(image) = images.get(item.iItem as usize) else { return };
+        if item.mask.contains(LVIF_TEXT) {
+            // SAFETY: the list provides a buffer of this size.
+            unsafe { ui::copy_text(image.rsplit('/').next().unwrap_or_default(), item.pszText, item.cchTextMax) };
+        }
+        if item.mask.contains(LVIF_IMAGE) {
+            let place = self.thumbnails.place(image);
+            item.iImage = place.unwrap_or(0);
+            if place.is_none() && !self.thumbnails_wanted.replace(true) {
+                // Once the list has been painted, load everything that is missing in one go.
+                // SAFETY: a message without pointers to our own window.
+                let _ = unsafe { PostMessageW(Some(self.window), LOAD_THUMBNAILS, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+
+    fn load_thumbnails(&self) {
+        self.thumbnails_wanted.set(false);
+        let list = self.item(WALLPAPERS);
+        let mut area = RECT::default();
+        // SAFETY: plain query.
+        let _ = unsafe { GetClientRect(list, &mut area) };
+        let images = self.images.borrow().clone();
+        let place_of = |index: usize| {
+            let mut place = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+            send(list, LVM_GETITEMRECT, index, &raw mut place as isize);
+            place
+        };
+        // The wallpapers are arranged in rows from top to bottom, so their order can be searched.
+        let indexes: Vec<_> = (0..images.len()).collect();
+        let first = indexes.partition_point(|index| place_of(*index).bottom <= 0);
+        let end = indexes.partition_point(|index| place_of(*index).top < area.bottom);
+        let settings = self.app.settings();
+        let visible = images[first.min(end)..end].iter().map(|image| (image.clone(), self.app.file(&settings, image)));
+        self.thumbnails.show(visible.collect());
+    }
+
+    fn begin(&self, job: Job) {
+        if let Some(jobs) = &*self.jobs.borrow() {
+            self.pending.set(self.pending.get() + 1);
+            let _ = jobs.send(job);
+        }
+        self.set_busy();
+    }
+
+    fn set_busy(&self) {
+        let show = if self.pending.get() > 0 { SW_SHOWNA } else { SW_HIDE };
+        // SAFETY: one of our controls.
+        let _ = unsafe { ShowWindow(self.item(STOP), show) };
+    }
+
+    fn take_updates(&self) {
+        let mut problem = None;
+        let mut progress = None;
+        while let Ok(update) = self.updates.try_recv() {
+            match update {
+                Update::Thumbnail(thumbnail) => {
+                    let name = thumbnail.name.clone();
+                    if self.thumbnails.store(thumbnail) {
+                        let index = self.images.borrow().iter().position(|image| *image == name);
+                        if let Some(index) = index {
+                            send(self.item(WALLPAPERS), LVM_REDRAWITEMS, index, index as isize);
+                        }
+                    }
+                }
+                Update::Progress(text) => progress = Some(text),
+                Update::Done { result, important } => {
+                    self.pending.set(self.pending.get() - 1);
+                    if self.pending.get() == 0 {
+                        self.cancel.store(false, Ordering::Relaxed);
+                    }
+                    self.set_busy();
+                    self.reload();
+                    let text = match result {
+                        Ok(text) => text,
+                        Err(error) => {
+                            let text = error.to_string();
+                            if important && error != Error::Cancelled {
+                                problem = Some(text.clone());
+                            }
+                            text
+                        }
+                    };
+                    progress = Some(text);
+                }
+            }
+        }
+        if let Some(text) = progress {
+            set_text(self.item(STATUS), &text);
+            // Let new wallpapers appear while they are downloaded, but not too often.
+            if self.last_look.get().is_none_or(|time| time.elapsed() > Duration::from_secs(1)) {
+                self.reload();
+                self.last_look.set(Some(Instant::now()));
+            }
+        }
+        if let Some(problem) = problem {
+            ui::show_error(Some(self.window), &problem);
+        }
+    }
+}

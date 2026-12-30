@@ -18,11 +18,9 @@ fn main() {
     // SAFETY: the handler only touches an atomic.
     let _ = unsafe { SetConsoleCtrlHandler(Some(on_ctrl_c), true) };
     let args: Vec<String> = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
-    let code = wallpaper_manager::win::with_app(|app| {
-        let (out, err) = (&mut stdout(), &mut stderr());
-        run(&args, app, &mut Terminal { interactive: out.is_terminal(), out, err, cancel: &CANCEL })
-    });
-    std::process::exit(code);
+    let (out, err) = (&mut stdout(), &mut stderr());
+    let mut terminal = Terminal { interactive: out.is_terminal(), out, err, cancel: &CANCEL };
+    std::process::exit(run(&args, wallpaper_manager::win::app(), &mut terminal));
 }
 
 #[cfg(not(windows))]

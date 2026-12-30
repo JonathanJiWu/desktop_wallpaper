@@ -138,8 +138,8 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
             app.start()?;
             writeln!(
                 out,
-                "The slideshow is running. It changes every {}.",
-                text::interval(app.settings().interval_minutes)
+                "The slideshow is running. The wallpaper changes {}.",
+                text::every(app.settings().interval_minutes)
             )?;
             if app.due().is_none() {
                 writeln!(out, "There are no wallpapers to show yet. Add some with: wallpaper add <link>")?;
@@ -162,7 +162,7 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
             if !given.is_empty() {
                 app.set_interval(parse_interval(&given).ok_or_else(usage)?)?;
             }
-            writeln!(out, "The wallpaper changes every {}.", text::interval(app.settings().interval_minutes))?;
+            writeln!(out, "The wallpaper changes {}.", text::every(app.settings().interval_minutes))?;
         }
         "mode" => {
             if !given.is_empty() {
@@ -384,11 +384,11 @@ fn status(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
         });
         return print_json(out, &status);
     }
-    let every = text::interval(settings.interval_minutes);
+    let every = text::every(settings.interval_minutes);
     let slideshow = match (settings.slideshow, running) {
-        (false, _) => format!("paused (every {every}). Continue with: wallpaper start"),
-        (true, false) => format!("not running (every {every}). Start it with: wallpaper start"),
-        (true, true) => format!("running, every {every}"),
+        (false, _) => format!("paused ({every}). Continue with: wallpaper start"),
+        (true, false) => format!("not running ({every}). Start it with: wallpaper start"),
+        (true, true) => format!("running, {every}"),
     };
     writeln!(out, "Slideshow      {slideshow}")?;
     if let Some(due) = due.filter(|_| running) {
