@@ -1,23 +1,22 @@
 # Wallpaper Manager
 
-Turns public GitHub repositories into a desktop slideshow for Windows 11. Add a repository, and its
-images are downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode,
-until you say otherwise.
+Turns public GitHub repositories into a desktop slideshow for Windows 11. Add a repository, and its images are
+downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode, until you say otherwise.
 
-It is a small native program: two files of well under a megabyte each, nothing else to install, no
-administrator rights, no service.
+It is a small native program: 1.2 MB on disk, about 2 MB of memory while it waits, no processor time, nothing else to
+install, no administrator rights, no service.
 
 ## Install
 
-1. Get the package `WallpaperManager-windows-x64`: on GitHub, open **Actions > Wallpaper Manager**, choose the
-   latest successful run, and download it under **Artifacts**. Or [build it yourself](#build-it-yourself).
+1. Get the package `WallpaperManager-windows-x64`: on GitHub, open **Actions > Wallpaper Manager**, choose the latest
+   successful run, and download it under **Artifacts**. Or [build it yourself](#build-it-yourself).
 2. Unpack the whole zip file and double-click **install.cmd**.
 
 The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
 
-The installer copies the programs to `%LOCALAPPDATA%\Programs\WallpaperManager`, adds a Start menu shortcut, makes
-the `wallpaper` command available in new terminal windows, and asks whether to start the slideshow when you sign in.
-To do the same without questions:
+The installer copies the programs to `%LOCALAPPDATA%\Programs\WallpaperManager`, adds a Start menu shortcut, makes the
+`wallpaper` command available in new terminal windows, and asks whether to start the slideshow when you sign in. To do
+the same without questions:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -Quiet -Startup On
@@ -43,14 +42,15 @@ important controls. A download that is under way finishes in the background.
 ## Use PowerShell or Windows Terminal
 
 ```powershell
-wallpaper add https://github.com/owner/repository
+wallpaper add https://github.com/tokyo-night/wallpapers
 wallpaper start
 ```
 
-A link to a folder works too, and downloads only that folder:
+A link to a folder works too, and downloads only that folder. To look for repositories, use `wallpaper search`:
 
 ```powershell
 wallpaper add https://github.com/owner/repository/tree/main/landscapes
+wallpaper search gruvbox
 ```
 
 | Command | |
@@ -76,11 +76,11 @@ wallpaper add https://github.com/owner/repository/tree/main/landscapes
 | `wallpaper open` | Open the window |
 | `wallpaper exit` | Close the tray icon; the slideshow rests until you start it |
 
-A collection can be given by its number in the list, its name, or part of its name. Without a value, `interval`, `mode`,
-`startup`, `folder` and `limit` show the current one. `wallpaper help` prints this list.
+A collection can be given by its number in the list, its name, or part of its name. Without a value, `interval`,
+`mode`, `startup`, `folder` and `limit` show the current one. `wallpaper help` prints this list.
 
-Commands return 0 if they worked, 1 if something went wrong and 2 if the command itself was wrong. `list`, `search` and
-`status` can answer in JSON:
+Commands return 0 if they worked, 1 if something went wrong and 2 if the command itself was wrong. `list`, `search`
+and `status` can answer in JSON:
 
 ```powershell
 # The wallpapers of the first collection that are larger than 5 MB
@@ -93,14 +93,16 @@ wallpaper set ($wallpapers | Get-Random).file
 
 ## Good to know
 
-- **Only images are downloaded.** One request to GitHub returns the list of files; then the JPG, PNG, BMP and WebP images
-  are fetched one by one, wherever in the repository they are. Folders whose names start with a dot are skipped, because
-  that is where projects keep banners and screenshots. Identical images are stored once.
-- **A refresh mirrors the repository.** It downloads what is new or changed and deletes what is gone. Your own files in
-  a collection's folder become part of the slideshow and are never deleted.
-- **Each collection may take up to 2 GB.** From larger repositories you get a random selection that stays the same from
-  one refresh to the next. Change this with `wallpaper limit` or in the window.
-- **No repeats.** Every wallpaper of the enabled collections is shown once, in random order, before any is shown again.
+- **Only images are downloaded.** One request to GitHub returns the list of files; then the JPG, PNG, BMP and WebP
+  images are fetched one by one, wherever in the repository they are. Folders whose names start with a dot are
+  skipped, because that is where projects keep banners and screenshots. Identical images are stored once, and files
+  that only pretend to be images are skipped.
+- **A refresh mirrors the repository.** It downloads what is new or changed and deletes what is gone. Your own files
+  in a collection's folder become part of the slideshow and are never deleted.
+- **Each collection may take up to 2 GB.** From larger repositories you get a random selection that stays the same
+  from one refresh to the next. Change this with `wallpaper limit` or in the window.
+- **No repeats.** Every wallpaper of the enabled collections is shown once, in random order, before any is shown
+  again.
 - **No connection needed** once the wallpapers are there. The slideshow never goes online.
 - **It keeps time.** If the computer was off or asleep when a change was due, it happens when you are back.
 
@@ -127,21 +129,38 @@ Everything is in `%LOCALAPPDATA%\WallpaperManager`. That isn't in a folder that 
 }
 ```
 
-GitHub allows 60 requests an hour without an account; adding or refreshing a collection takes one. If that isn't enough,
-put a [personal access token](https://github.com/settings/personal-access-tokens) in the environment variable
+GitHub allows 60 requests an hour without an account; adding or refreshing a collection takes one. If that isn't
+enough, put a [personal access token](https://github.com/settings/personal-access-tokens) in the environment variable
 `WALLPAPER_GITHUB_TOKEN`. It is only sent to GitHub. A token that can read a private repository also makes that
 repository available as a collection.
 
 ## Limitations
 
 - All monitors show the same wallpaper, or parts of one with Span.
-- The lock screen isn't changed.
+- The lock screen isn't changed, and animated images don't move.
 - Only github.com is supported.
-@MORE@
+- WebP images need a version of Windows that accepts them as wallpaper. Windows 11 25H2 does. Some older ones refuse,
+  and the slideshow skips them.
+- If **Settings > Personalization > Background** is set to Windows Spotlight or to a slideshow, choose Picture.
+  Otherwise Windows may keep changing the wallpaper, too.
+- If you use several virtual desktops, Windows 11 25H2 changes the wallpaper on all of them. Older versions may only
+  change the desktop you are looking at.
+- Windows' Smart App Control, where it is on, doesn't let unsigned programs run at all.
+- The window is light even if Windows is set to dark.
 
 ## Resource use
 
-@MEASURED@
+Measured by `tests/e2e.ps1` on Windows Server 2025, which has the same core and desktop as Windows 11 24H2:
+
+| | |
+| --- | --- |
+| Program files | 1.2 MB |
+| Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 1 thread, 0 ms of processor time in 45 s |
+| One change of wallpaper | 9 ms of processor time |
+| Window | 7 MB, given back when it is closed |
+
+On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 11 to 13 MB and the
+window 18 MB.
 
 ## Build it yourself
 
@@ -153,8 +172,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 `cargo test` runs the unit tests, on Linux and macOS too, because only `src/win` and `src/bin` depend on Windows.
-`tests/e2e.ps1` tries out everything on a real desktop, which [the workflow](../.github/workflows/wallpaper-manager.yml) does on
-Windows 11 after every change.
+`tests/e2e.ps1` tries out everything on a real desktop, which [the
+workflow](../.github/workflows/wallpaper-manager.yml) does on Windows 11 after every change.
 
 | | |
 | --- | --- |

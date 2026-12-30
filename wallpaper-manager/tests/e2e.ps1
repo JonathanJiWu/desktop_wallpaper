@@ -110,6 +110,7 @@ public static class Ui {
     public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }
     public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
     public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
+    public static void Enter(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) 13, IntPtr.Zero); }
     public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
     public static string Text(IntPtr window, int id) {
         StringBuilder text = new StringBuilder(1000);
@@ -234,7 +235,7 @@ New-Item "$repositories\octo\webp" -ItemType Directory -Force | Out-Null
 [IO.File]::WriteAllBytes("$repositories\octo\webp\cyan.webp", [Convert]::FromBase64String($webp))
 
 $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8099'
-$server = Start-Process python -ArgumentList "`"$PSScriptRoot\mock_github.py`" `"$repositories`" 8099" -PassThru -WindowStyle Hidden
+$server = Start-Process python -ArgumentList "`"$PSScriptRoot\mock_github.py`" `"$repositories`" 8099" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$Output\requests.txt"
 
 try {
     $system = Get-CimInstance Win32_OperatingSystem
@@ -264,6 +265,9 @@ try {
     [Ui]::Click($window, $ids.Add)
     $dialog = Wait-Window WallpaperManagerAdd
     Check '2. The dialog lists public repositories' (Wait-Until { [Ui]::Rows($dialog, $ids.Results) -eq 3 }) "$([Ui]::Rows($dialog, $ids.Results)) found"
+    [Ui]::Type($dialog, $ids.Link, 'only words')
+    [Ui]::Enter($dialog, $ids.Link)
+    Check '2. Enter searches for words' (Wait-Until { Select-String 'q=only%20words' "$Output\requests.txt" -Quiet })
     [Ui]::Type($dialog, $ids.Link, 'https://github.com/octo/nested/tree/main')
     Save-Screen 'add-dialog'
     [Ui]::Click($dialog, $ids.Ok)
@@ -328,7 +332,12 @@ try {
     $started = Wait-Until { [Desktop]::HasSlideshow }
     wallpaper set blue.bmp | Out-Null
     $works = Test-Desktop Blue
-    Check "The slideshow of Windows gives way" ($started -and $works -and -not [Desktop]::HasSlideshow) "started: $started, afterwards: $([Desktop]::HasSlideshow)"
+    $stopped = Wait-Until { -not [Desktop]::HasSlideshow } 5
+    if ([Environment]::OSVersion.Version.Build -ge 26200) {
+        Check 'The slideshow of Windows gives way' ($started -and $works -and $stopped)
+    } else {
+        Note "The slideshow of Windows gives way: $stopped. It is known not to before Windows 11 25H2"
+    }
     $wallpapers = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers'
     $type = (Get-ItemProperty $wallpapers -ErrorAction Ignore).BackgroundType
     Set-ItemProperty $wallpapers BackgroundType 3 -Type DWord

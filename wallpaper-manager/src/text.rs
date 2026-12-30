@@ -55,7 +55,7 @@ pub fn grouped(number: u64) -> String {
 
 /// What a download or refresh achieved, in a sentence or two.
 pub fn report(report: &Report, limit_mb: Option<u32>) -> String {
-    let unchanged = report.downloaded + report.removed + report.failed == 0 && !report.cancelled;
+    let unchanged = report.downloaded + report.removed + report.failed + report.skipped == 0 && !report.cancelled;
     let mut sentences = vec![if unchanged {
         format!("Everything is up to date: {}.", count(report.total - report.left_out, "wallpaper"))
     } else {
@@ -71,6 +71,13 @@ pub fn report(report: &Report, limit_mb: Option<u32>) -> String {
             "{} more {were} left out to stay within the limit of {limit}.",
             grouped(report.left_out as u64)
         ));
+    }
+    match report.skipped {
+        0 => {}
+        1 => sentences.push("Skipped 1 file that isn't an image, whatever its name says.".into()),
+        n => {
+            sentences.push(format!("Skipped {} files that aren't images, whatever their names say.", grouped(n as u64)))
+        }
     }
     match &report.error {
         Some(error @ Error::Other(_)) => sentences.push(format!("{} failed: {error}", grouped(report.failed as u64))),
@@ -139,6 +146,13 @@ mod tests {
             report(&limited, Some(2048)),
             "Downloaded 3 wallpapers. 9 more were left out to stay within the limit of 2 GB."
         );
+        let skipped = Report { total: 3, downloaded: 3, skipped: 1, ..Report::default() };
+        assert_eq!(
+            report(&skipped, None),
+            "Downloaded 3 wallpapers. Skipped 1 file that isn't an image, whatever its name says."
+        );
+        let skipped = Report { skipped: 2, ..skipped };
+        assert!(report(&skipped, None).ends_with("Skipped 2 files that aren't images, whatever their names say."));
         let failed = Report {
             total: 12,
             downloaded: 10,

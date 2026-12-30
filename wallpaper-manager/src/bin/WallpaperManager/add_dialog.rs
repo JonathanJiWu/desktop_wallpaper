@@ -12,7 +12,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -75,7 +75,11 @@ pub fn ask(owner: HWND, app: &'static App<'static>, link: &str) -> Option<String
         let _ = SetFocus(Some(dialog.item(LINK)));
         let mut message = MSG::default();
         while !dialog.done.get() && GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            if !IsDialogMessageW(window, &message).as_bool() {
+            let enter = message.message == WM_KEYDOWN && message.wParam.0 == usize::from(VK_RETURN.0);
+            if enter && message.hwnd == dialog.item(LINK) {
+                // The usual handling would do nothing while the Add button is disabled.
+                dialog.add_or_search();
+            } else if !IsDialogMessageW(window, &message).as_bool() {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -178,14 +182,7 @@ impl Dialog {
     fn command(&self, id: i32, code: u32) {
         match (id, code) {
             (LINK, EN_CHANGE) => self.enable_buttons(),
-            (ADD, BN_CLICKED) => match self.link() {
-                Some(link) => {
-                    *self.answer.borrow_mut() = Some(link);
-                    self.done.set(true);
-                }
-                // Enter after typing words to search for.
-                None => self.start_search(&text_of(self.item(LINK))),
-            },
+            (ADD, BN_CLICKED) => self.add_or_search(),
             (SEARCH, BN_CLICKED) => self.start_search(&text_of(self.item(LINK))),
             (VISIT, BN_CLICKED) => {
                 if let Some(source) = self.link().and_then(|link| Source::parse(&link).ok()) {
@@ -194,6 +191,16 @@ impl Dialog {
             }
             (CANCEL, BN_CLICKED) => self.done.set(true),
             _ => {}
+        }
+    }
+
+    fn add_or_search(&self) {
+        match self.link() {
+            Some(link) => {
+                *self.answer.borrow_mut() = Some(link);
+                self.done.set(true);
+            }
+            None => self.start_search(&text_of(self.item(LINK))),
         }
     }
 

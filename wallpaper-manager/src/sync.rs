@@ -1,6 +1,6 @@
 //! Brings a collection's folder in line with its repository.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -58,6 +58,8 @@ pub struct Report {
     /// Not downloaded because the size limit was reached.
     pub left_out: usize,
     pub failed: usize,
+    /// Files that turned out not to be images, whatever their names say.
+    pub skipped: usize,
     /// The first thing that went wrong.
     pub error: Option<Error>,
     pub cancelled: bool,
@@ -70,9 +72,14 @@ pub struct LocalImage {
     pub size: u64,
 }
 
-/// The downloaded files by the id of their content, so an image that merely moved within the
-/// repository isn't downloaded again.
-type Manifest = BTreeMap<String, Entry>;
+/// What is known about a collection's files, by the id of their content, so that an image that
+/// merely moved within the repository isn't downloaded again.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Manifest {
+    images: BTreeMap<String, Entry>,
+    not_images: BTreeSet<String>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -89,6 +96,14 @@ struct Plan {
     /// Bytes to download, and of everything chosen, as far as known.
     to_download: u64,
     size: u64,
+}
+
+enum Outcome {
+    /// With the size of the file.
+    Saved(u64),
+    NotAnImage,
+    /// It wouldn't fit within the size limit.
+    NoRoom,
 }
 
 struct Progress {
@@ -140,8 +155,9 @@ impl Job<'_> {
 
                         let mut progress = progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         match result {
-                            Ok(Some(size)) => {
-                                progress.manifest.insert(image.sha.clone(), Entry { file: file.clone(), size });
+                            Ok(Outcome::Saved(size)) => {
+                                let entry = Entry { file: file.clone(), size };
+                                progress.manifest.images.insert(image.sha.clone(), entry);
                                 progress.report.downloaded += 1;
                                 progress.bytes += size;
                                 if progress.saved.elapsed() > Duration::from_secs(10) {
@@ -149,7 +165,12 @@ impl Job<'_> {
                                     progress.saved = Instant::now();
                                 }
                             }
-                            Ok(None) => {
+                            Ok(Outcome::NotAnImage) => {
+                                progress.manifest.not_images.insert(image.sha.clone());
+                                progress.report.skipped += 1;
+                                progress.report.total -= 1;
+                            }
+                            Ok(Outcome::NoRoom) => {
                                 full.store(true, Ordering::Relaxed);
                                 stop.store(true, Ordering::Relaxed);
                                 break;
@@ -164,7 +185,7 @@ impl Job<'_> {
                                 progress.report.error.get_or_insert(error);
                             }
                         }
-                        let done = progress.report.downloaded + progress.report.failed;
+                        let done = progress.report.downloaded + progress.report.failed + progress.report.skipped;
                         (self.on_event)(Event::Progress { done, to_download: count, bytes: progress.bytes });
                     }
                     let _ = fs::remove_file(&part);
@@ -176,7 +197,7 @@ impl Job<'_> {
             progress.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         files::write_json(&manifest_path, &manifest)?;
         if full.into_inner() {
-            report.left_out += count - report.downloaded - report.failed;
+            report.left_out += count - report.downloaded - report.failed - report.skipped;
         }
         report.cancelled = self.cancelled();
         Ok(report)
@@ -188,7 +209,7 @@ impl Job<'_> {
 
     fn plan(&self, mut images: Vec<RemoteImage>, before: &Manifest) -> Plan {
         let mut seen = HashSet::new();
-        images.retain(|image| seen.insert(image.sha.clone()));
+        images.retain(|image| seen.insert(image.sha.clone()) && !before.not_images.contains(&image.sha));
         let total = images.len();
 
         // With a size limit only some images are chosen: a sample from all over the repository
@@ -196,22 +217,25 @@ impl Job<'_> {
         images.sort_by_cached_key(|image| hash(0, &image.sha));
         let mut size = 0;
         let fits = images.iter().take_while(|image| {
-            size += before.get(&image.sha).map_or(image.size, |entry| entry.size);
+            size += before.images.get(&image.sha).map_or(image.size, |entry| entry.size);
             self.limit.is_none_or(|limit| size <= limit)
         });
         images.truncate(fits.count());
 
         let on_disk = |file: &str| fs::metadata(self.dir.join(file)).ok().map(|metadata| metadata.len());
-        let (mut keep, mut missing) = (Manifest::new(), Vec::new());
+        let not_images = before.not_images.intersection(&seen.into_iter().collect()).cloned().collect();
+        let (mut keep, mut missing) = (Manifest { images: BTreeMap::new(), not_images }, Vec::new());
         for image in images {
-            match before.get(&image.sha) {
-                Some(entry) if on_disk(&entry.file) == Some(entry.size) => _ = keep.insert(image.sha, entry.clone()),
+            match before.images.get(&image.sha) {
+                Some(entry) if on_disk(&entry.file) == Some(entry.size) => {
+                    _ = keep.images.insert(image.sha, entry.clone())
+                }
                 _ => missing.push(image),
             }
         }
 
-        let known: HashSet<_> = before.values().map(|entry| entry.file.to_lowercase()).collect();
-        let mut taken: HashSet<_> = keep.values().map(|entry| entry.file.to_lowercase()).collect();
+        let known: HashSet<_> = before.images.values().map(|entry| entry.file.to_lowercase()).collect();
+        let mut taken: HashSet<_> = keep.images.values().map(|entry| entry.file.to_lowercase()).collect();
         let mut download = Vec::new();
         for image in missing {
             let within = image.path.strip_prefix(&self.source.folder).unwrap_or(&image.path).trim_start_matches('/');
@@ -219,7 +243,7 @@ impl Job<'_> {
             match on_disk(&file).filter(|_| !known.contains(&file.to_lowercase())) {
                 // Downloaded by a run that was interrupted before it could take note.
                 Some(size) if size == image.size => {
-                    keep.insert(image.sha, Entry { file, size });
+                    keep.images.insert(image.sha, Entry { file, size });
                     continue;
                 }
                 // The user's own file, which must not be replaced.
@@ -229,20 +253,27 @@ impl Job<'_> {
             download.push((image, file));
         }
 
-        let stale =
-            before.values().filter(|entry| !taken.contains(&entry.file.to_lowercase())).map(|entry| entry.file.clone());
+        let stale = before
+            .images
+            .values()
+            .filter(|entry| !taken.contains(&entry.file.to_lowercase()))
+            .map(|entry| entry.file.clone());
         Plan {
             stale: stale.collect(),
             total,
-            left_out: total - keep.len() - download.len(),
+            left_out: total - keep.images.len() - download.len(),
             to_download: download.iter().map(|(image, _)| image.size).sum(),
-            size: keep.values().map(|entry| entry.size).chain(download.iter().map(|(image, _)| image.size)).sum(),
+            size: keep
+                .images
+                .values()
+                .map(|entry| entry.size)
+                .chain(download.iter().map(|(image, _)| image.size))
+                .sum(),
             keep,
             download,
         }
     }
 
-    /// Returns the size of the downloaded image, or None if it doesn't fit within the size limit.
     fn download(
         &self,
         commit: &str,
@@ -250,7 +281,7 @@ impl Job<'_> {
         file: &str,
         part: &Path,
         room: &AtomicI64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Outcome> {
         let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let mut download = self.github.open(self.source, commit, image).map_err(|error| match error {
             Error::Other(problem) => about(&problem),
@@ -258,14 +289,14 @@ impl Job<'_> {
         })?;
         let extra = download.size.saturating_sub(image.size) as i64;
         if room.fetch_sub(extra, Ordering::Relaxed) < extra {
-            return Ok(None);
+            return Ok(Outcome::NoRoom);
         }
 
         let lost = |error: std::io::Error| Error::Offline(error.to_string());
         let mut start = Vec::new();
         download.body.by_ref().take(16).read_to_end(&mut start).map_err(lost)?;
         if !looks_like_image(&start) {
-            return Err(about("this isn't an image."));
+            return Ok(Outcome::NotAnImage);
         }
         let failed = |error| files::cannot_save(self.dir, error);
         let mut output = File::create(part).map_err(failed)?;
@@ -292,7 +323,7 @@ impl Job<'_> {
         fs::create_dir_all(target.parent().unwrap_or(self.dir))
             .and_then(|()| files::replace(part, &target))
             .map_err(failed)?;
-        Ok(Some(size))
+        Ok(Outcome::Saved(size))
     }
 }
 
@@ -324,7 +355,7 @@ pub fn remove(dir: &Path) -> Result<()> {
     }
     let lock = lock(dir)?;
     let manifest: Manifest = files::read_json(&dir.join(MANIFEST)).unwrap_or_default();
-    for entry in manifest.values() {
+    for entry in manifest.images.values() {
         delete(dir, &entry.file);
     }
     delete_partial_downloads(dir);
@@ -551,7 +582,7 @@ mod tests {
         fixture.http.reply("raw/octo/walls/c0ffee/cut.png", 200, &[], image(3, 1500));
 
         let report = fixture.sync().unwrap();
-        assert_eq!((report.total, report.downloaded, report.failed), (3, 1, 2));
+        assert_eq!((report.total, report.downloaded, report.failed, report.skipped), (3, 1, 2, 0));
         assert!(report.error.is_some());
         assert_eq!(fixture.images(), ["good.png"]);
 
@@ -560,13 +591,16 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_an_image_is_refused() {
+    fn a_file_that_only_pretends_to_be_an_image_is_skipped_for_good() {
         let fixture = Fixture::new();
-        fixture.publish(&[("page.png", b"<!DOCTYPE html>".repeat(200)), ("good.png", image(1, 2000))]);
-        let report = fixture.sync().unwrap();
-        assert_eq!((report.downloaded, report.failed), (1, 1));
-        assert!(report.error.unwrap().to_string().contains("page.png"));
+        let page = b"<svg xmlns=...>".repeat(200);
+        fixture.publish(&[("page.png", page.clone()), ("good.png", image(1, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 1, downloaded: 1, skipped: 1, ..Report::default() });
         assert_eq!(fixture.images(), ["good.png"]);
+
+        fixture.publish(&[("page.png", page), ("good.png", image(1, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 1, ..Report::default() });
+        assert_eq!(fixture.downloads(), 0, "it isn't downloaded again to find out the same");
     }
 
     #[test]
