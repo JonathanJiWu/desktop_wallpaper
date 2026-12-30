@@ -584,6 +584,26 @@ try {
     $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet) -join ' '
     $traces = @(Get-Traces | Where-Object { $_ }) + @(Get-ChildItem $data, $chosen -Recurse -Force -ErrorAction Ignore | ForEach-Object FullName)
     Check 'Uninstalling can remove everything except what is not ours' ("$traces" -eq "$chosen\mine.txt" -and -not (Test-Path $data) -and $said -notlike '*still in*') "$traces $said"
+
+    # 12. The installer the way a new user meets it. It has a question, but only once.
+    'n' | & "$Package\install.cmd" | Out-Null
+    [Ui]::Close((Wait-Window WallpaperManagerWindow))
+    $answers = @(wallpaper startup)
+    'y' | & "$Package\install.cmd" | Out-Null
+    $answers += wallpaper startup
+    Check 'The installer asks only once whether to start with Windows' (@($answers -like '*off').Count -eq 2) ($answers -join ', ')
+
+    # Windows holds on to the file of a program for a moment after it has ended. Here, the moment is a long one.
+    foreach ($what in 'Updating', 'Uninstalling') {
+        $options = if ($what -eq 'Updating') { '-Quiet' } else { '-Uninstall -DeleteWallpapers -Quiet' }
+        $file = [IO.File]::Open("$programs\WallpaperManager.exe", 'Open', 'Read', 'Read')
+        $installer = Start-Process powershell "-NoProfile -ExecutionPolicy Bypass -File `"$Package\install.ps1`" $options" -PassThru -WindowStyle Hidden
+        $null = $installer.Handle # Or else its exit code would be lost.
+        Start-Sleep 4
+        $file.Close()
+        $done = $installer.WaitForExit(20000) -and $installer.ExitCode -eq 0 -and (Test-Path $programs) -eq ($what -eq 'Updating')
+        Check "$what waits for files that are still in use" $done "exit code $($installer.ExitCode)"
+    }
 }
 catch {
     Check 'The test itself' $false "$_ $($_.ScriptStackTrace)"

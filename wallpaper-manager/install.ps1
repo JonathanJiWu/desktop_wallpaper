@@ -8,7 +8,8 @@
     entry in Settings > Apps > Installed apps.
 
 .PARAMETER Startup
-    On or Off: whether the slideshow starts when you sign in to Windows. Asks if left out.
+    On or Off: whether the slideshow starts when you sign in to Windows. If left out, it asks the
+    first time, and an update keeps what was chosen.
 
 .PARAMETER Uninstall
     Removes the program again.
@@ -63,6 +64,18 @@ function Stop-Running {
     }
 }
 
+# Windows holds on to the file of a program for a moment after it has ended. Until then, it can be
+# neither replaced nor deleted. If it takes longer, the attempt will tell what is wrong.
+function Wait-ForFiles {
+    foreach ($file in $command, $window) {
+        for ($attempt = 0; $attempt -lt 100 -and (Test-Path $file); $attempt++) {
+            try { [IO.File]::Open($file, 'Open', 'ReadWrite', 'None').Close(); break }
+            catch [IO.IOException] { Start-Sleep -Milliseconds 100 }
+            catch { break }
+        }
+    }
+}
+
 # Adds the program's folder to the user's Path, or takes it out, and leaves everything else in it
 # exactly as it is, including references such as %USERPROFILE%.
 function Update-Path([bool] $Add) {
@@ -89,8 +102,10 @@ function Install-WallpaperManager {
         throw "WallpaperManager.exe isn't next to this script. Unpack the whole download first, or build it with: cargo build --release"
     }
 
+    $isUpdate = Test-Path $appEntry
     Wait-ForCommand
     Stop-Running
+    Wait-ForFiles
     New-Item $target -ItemType Directory -Force | Out-Null
     # Someone may run the installed copy of this script, and files can't be copied onto themselves.
     if ($source -ne $target) {
@@ -119,9 +134,7 @@ function Install-WallpaperManager {
     @{ NoModify = 1; NoRepair = 1; EstimatedSize = $size }.GetEnumerator() |
         ForEach-Object { New-ItemProperty $appEntry $_.Key -Value $_.Value -PropertyType DWord | Out-Null }
 
-    # An update keeps what was chosen before.
-    $isNew = -not (Test-Path (Join-Path $data 'settings.json'))
-    if (-not $Startup -and $isNew -and -not $Quiet) {
+    if (-not $Startup -and -not $isUpdate -and -not $Quiet) {
         $Startup = if (Confirm-Choice 'Start the slideshow whenever you sign in to Windows?' $true) { 'On' } else { 'Off' }
     }
     if ($Startup) { & $command startup $Startup.ToLower() | Out-Null }
@@ -152,6 +165,7 @@ function Uninstall-WallpaperManager {
         }
     }
     Update-Path -Add $false
+    Wait-ForFiles
     foreach ($item in $shortcut, $appEntry, $target) {
         if (Test-Path $item) { Remove-Item $item -Recurse -Force }
     }

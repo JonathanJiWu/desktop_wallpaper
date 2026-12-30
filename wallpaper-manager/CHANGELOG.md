@@ -2,6 +2,29 @@
 
 The text below a version number becomes the description of its release.
 
+## 0.2.1
+
+Makes installing and updating more reliable. The program itself works exactly as in 0.2.0.
+
+### Fixed
+
+- The installer asks only once whether to start with Windows. If you installed the program again without having changed a setting in between, it used to ask a second time.
+- Updating waits until Windows has let go of the old version's files, and so does uninstalling. Within seconds of the program's very first start, an update could fail because they were still in use.
+
+### Install or update
+
+Open **Command Prompt** or **PowerShell** and paste this line:
+
+```bat
+cmd /c "cd /d %TEMP% & mkdir WallpaperManager 2>nul & cd WallpaperManager && curl -fLO https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest/download/WallpaperManager-windows-x64.zip && tar -xf WallpaperManager-windows-x64.zip && .\install.cmd"
+```
+
+It downloads the latest release, unpacks it and starts the installer. That needs no administrator rights. An older version is replaced; your collections, wallpapers and settings stay.
+
+Or download `WallpaperManager-windows-x64.zip` below, unpack the whole file and double-click `install.cmd`. The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
+
+The [README](https://github.com/JonathanJiWu/desktop_wallpaper/blob/v0.2.1/wallpaper-manager/README.md) explains all commands and settings, and lists the limitations.
+
 ## 0.2.0
 
 See what is in a repository before you add it, and give every monitor its own wallpaper.
