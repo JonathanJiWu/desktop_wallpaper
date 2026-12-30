@@ -10,6 +10,7 @@ mod hash;
 pub mod monitor;
 pub mod names;
 pub mod picture;
+pub mod preview;
 pub mod rotation;
 pub mod source;
 pub mod store;

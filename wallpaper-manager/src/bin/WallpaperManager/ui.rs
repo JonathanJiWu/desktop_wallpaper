@@ -1,13 +1,14 @@
 //! The little that is needed on top of the Windows API to have windows.
 
 use std::ffi::{OsString, c_void};
+use std::ops::Range;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::thread;
 
 use wallpaper_manager::win::Com;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT};
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -107,6 +108,14 @@ pub fn run_messages(dialog: Option<HWND>) {
             }
         }
     }
+}
+
+/// The monitor that a window is on.
+pub fn monitor_of(window: HWND) -> MONITORINFO {
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: the struct has the size it claims.
+    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &mut monitor) };
+    monitor
 }
 
 pub fn instance() -> HINSTANCE {
@@ -224,6 +233,23 @@ pub fn list_set_state(list: HWND, row: usize, state: u32, mask: u32) {
     let (state, mask) = (LIST_VIEW_ITEM_STATE_FLAGS(state), LIST_VIEW_ITEM_STATE_FLAGS(mask));
     let item = LVITEMW { state, stateMask: mask, ..Default::default() };
     send(list, LVM_SETITEMSTATE, row, &raw const item as isize);
+}
+
+/// Which of the pictures in a list can be seen at the moment. They are arranged in rows from top to
+/// bottom, so their order can be searched.
+pub fn list_visible(list: HWND, count: usize) -> Range<usize> {
+    let mut area = RECT::default();
+    // SAFETY: plain query.
+    let _ = unsafe { GetClientRect(list, &mut area) };
+    let place_of = |index: &usize| {
+        let mut place = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+        send(list, LVM_GETITEMRECT, *index, &raw mut place as isize);
+        place
+    };
+    let indexes: Vec<_> = (0..count).collect();
+    let first = indexes.partition_point(|index| place_of(index).bottom <= 0);
+    let end = indexes.partition_point(|index| place_of(index).top < area.bottom);
+    first.min(end)..end
 }
 
 pub fn list_selected(list: HWND) -> Option<usize> {

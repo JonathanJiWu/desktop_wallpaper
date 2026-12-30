@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,17 @@ pub struct Size {
 impl Size {
     /// None if the file isn't an image or is damaged.
     pub fn of(file: &Path) -> io::Result<Option<Size>> {
-        Ok(read(&mut BufReader::new(File::open(file)?)))
+        Ok(read(&mut BufReader::new(File::open(file)?)).map(|(size, _)| size))
+    }
+}
+
+/// How a photo has to be turned to be upright, in quarters to the right, according to the camera.
+pub fn quarters(content: &[u8]) -> u32 {
+    match read(&mut Cursor::new(content)) {
+        Some((_, 3 | 4)) => 2,
+        Some((_, 5 | 6)) => 1,
+        Some((_, 7 | 8)) => 3,
+        _ => 0,
     }
 }
 
@@ -58,12 +68,14 @@ impl Sizes {
     }
 }
 
-fn read(file: &mut (impl Read + Seek)) -> Option<Size> {
+/// Returns the size and how the camera was held, as a number from 1 to 8.
+fn read(file: &mut (impl Read + Seek)) -> Option<(Size, u32)> {
     let mut start = [0; 32];
     file.read_exact(&mut start).ok()?;
     let big = |at: usize| u32::from_be_bytes([start[at], start[at + 1], start[at + 2], start[at + 3]]);
     let little =
         |at: usize, bytes: usize| start[at..at + bytes].iter().rev().fold(0, |n, byte| n << 8 | u32::from(*byte));
+    let mut held = None;
     let (width, height) = match (&start[..4], &start[12..16]) {
         (b"\x89PNG", b"IHDR") => (big(16), big(20)),
         ([b'B', b'M', ..], _) if little(14, 4) == 12 => (little(18, 2), little(20, 2)),
@@ -74,17 +86,18 @@ fn read(file: &mut (impl Read + Seek)) -> Option<Size> {
         (b"RIFF", b"VP8 ") => (little(26, 2) & 0x3FFF, little(28, 2) & 0x3FFF),
         ([0xFF, 0xD8, ..], _) => {
             file.seek(SeekFrom::Start(2)).ok()?;
-            read_jpeg(file)?
+            read_jpeg(file, &mut held)?
         }
         _ => return None,
     };
-    (width > 0 && height > 0).then_some(Size { width, height })
+    let held = held.unwrap_or(1);
+    let size = if held < 5 { Size { width, height } } else { Size { width: height, height: width } };
+    (width > 0 && height > 0).then_some((size, held))
 }
 
 /// A JPEG is a series of segments. One of them begins the picture and has its size. Before it,
 /// there may be one in which a camera has noted how it was held.
-fn read_jpeg(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
-    let mut on_its_side = false;
+fn read_jpeg(file: &mut (impl Read + Seek), held: &mut Option<u32>) -> Option<(u32, u32)> {
     loop {
         if next(file)? != 0xFF {
             return None;
@@ -101,12 +114,13 @@ fn read_jpeg(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
             0xC0..=0xCF => {
                 next(file)?;
                 let (height, width) = (next_pair(file)?.into(), next_pair(file)?.into());
-                return Some(if on_its_side { (height, width) } else { (width, height) });
+                return Some((width, height));
             }
             0xE1 => {
                 let mut content = vec![0; length.into()];
                 file.read_exact(&mut content).ok()?;
-                on_its_side |= is_on_its_side(&content);
+                // If there are several notes, the first one counts.
+                *held = held.or_else(|| how_held(&content));
                 continue;
             }
             _ => {}
@@ -124,34 +138,30 @@ fn next_pair(file: &mut impl Read) -> Option<u16> {
     Some(u16::from_be_bytes([next(file)?, next(file)?]))
 }
 
-/// Whether the camera was turned by a quarter, according to what it wrote in the Exif format.
-fn is_on_its_side(content: &[u8]) -> bool {
-    let orientation = || {
-        let content = content.strip_prefix(b"Exif\0\0")?;
-        let big_endian = content.starts_with(b"MM");
-        let number = |at: usize, bytes: usize| {
-            let digits = content.get(at..at.checked_add(bytes)?)?.iter().map(|byte| u32::from(*byte));
-            let join = |number: u32, digit| number << 8 | digit;
-            Some(if big_endian { digits.fold(0, join) } else { digits.rev().fold(0, join) })
-        };
-        let table = number(4, 4)? as usize;
-        let entries = number(table, 2)? as usize;
-        let entry = (0..entries).map(|n| table + 2 + n * 12).find(|entry| number(*entry, 2) == Some(0x0112))?;
-        number(entry + 8, 2)
+/// What a camera wrote about that in the Exif format. The numbers from 5 mean that it was turned by
+/// a quarter.
+fn how_held(content: &[u8]) -> Option<u32> {
+    let content = content.strip_prefix(b"Exif\0\0")?;
+    let big_endian = content.starts_with(b"MM");
+    let number = |at: usize, bytes: usize| {
+        let digits = content.get(at..at.checked_add(bytes)?)?.iter().map(|byte| u32::from(*byte));
+        let join = |number: u32, digit| number << 8 | digit;
+        Some(if big_endian { digits.fold(0, join) } else { digits.rev().fold(0, join) })
     };
-    orientation().is_some_and(|orientation| (5..=8).contains(&orientation))
+    let table = number(4, 4)? as usize;
+    let entries = number(table, 2)? as usize;
+    let entry = (0..entries).map(|n| table + 2 + n * 12).find(|entry| number(*entry, 2) == Some(0x0112))?;
+    number(entry + 8, 2).filter(|held| (1..=8).contains(held))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
 
     fn size(bytes: &[&[u8]]) -> Option<(u32, u32)> {
         let mut file = bytes.concat();
         file.resize(file.len() + 40, 0); // What follows doesn't matter.
-        read(&mut Cursor::new(file)).map(|size| (size.width, size.height))
+        read(&mut Cursor::new(file)).map(|(size, _)| (size.width, size.height))
     }
 
     /// What a camera writes about a photo, among other things how it was held.
@@ -191,12 +201,23 @@ mod tests {
     #[test]
     fn a_photo_is_measured_the_way_it_is_shown() {
         for big_endian in [false, true] {
-            for (orientation, expected) in [(1, (1920, 1080)), (3, (1920, 1080)), (6, (1080, 1920)), (8, (1080, 1920))]
-            {
-                let photo = size(&[b"\xFF\xD8", &camera(orientation, big_endian), FRAME]);
-                assert_eq!(photo, Some(expected), "{orientation} {big_endian}");
+            for (held, expected, turn) in [
+                (1, (1920, 1080), 0),
+                (3, (1920, 1080), 2),
+                (6, (1080, 1920), 1),
+                (8, (1080, 1920), 3),
+                (9, (1920, 1080), 0),
+            ] {
+                let photo = [b"\xFF\xD8", &camera(held, big_endian)[..], FRAME, &[0; 40]].concat();
+                assert_eq!((size(&[&photo]), quarters(&photo)), (Some(expected), turn), "{held} {big_endian}");
             }
         }
+    }
+
+    #[test]
+    fn the_first_note_of_a_camera_counts() {
+        let edited = [b"\xFF\xD8", &camera(6, true)[..], &camera(1, false), FRAME, &[0; 40]].concat();
+        assert_eq!((size(&[&edited]), quarters(&edited)), (Some((1080, 1920)), 1));
     }
 
     #[test]

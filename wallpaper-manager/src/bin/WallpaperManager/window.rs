@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use wallpaper_manager::app::App;
 use wallpaper_manager::source::Source;
@@ -15,7 +15,6 @@ use wallpaper_manager::sync::{Event, Report};
 use wallpaper_manager::win::{CHANGED, WINDOW_CLASS};
 use wallpaper_manager::{Error, text};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::SystemServices::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -24,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 use crate::add_dialog;
-use crate::thumbnails::{Thumbnail, Thumbnails};
+use crate::thumbnails::{Reader, Thumbnail, Thumbnails};
 use crate::ui::{self, Claim, Fonts, Handler, send, set_text};
 
 /// Another thread has sent an update.
@@ -116,7 +115,7 @@ impl Row {
 
 /// What takes too long for the window to wait. One is done after the other.
 enum Job {
-    Add(String),
+    Add(add_dialog::Answer),
     Refresh(Collection),
     Move(PathBuf),
 }
@@ -174,7 +173,8 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         rows: RefCell::default(),
         open: RefCell::default(),
         images: RefCell::default(),
-        thumbnails: Thumbnails::new(move |thumbnail| tell(Update::Thumbnail(thumbnail))),
+        // Two are enough to fill the window quickly without slowing down anything else.
+        thumbnails: Thumbnails::new(2, move |thumbnail| tell(Update::Thumbnail(thumbnail))),
         thumbnails_wanted: Cell::new(false),
         jobs: RefCell::new(Some(jobs)),
         pending: Cell::new(0),
@@ -196,7 +196,7 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
 fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Update) + Sync) {
     for job in queue {
         let name = match &job {
-            Job::Add(link) => Source::parse(link).map_or(link.clone(), |source| source.name()),
+            Job::Add((link, _)) => Source::parse(link).map_or(link.clone(), |source| source.name()),
             Job::Refresh(collection) => collection.name(),
             Job::Move(folder) => folder.display().to_string(),
         };
@@ -217,10 +217,12 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
             Err(Error::Cancelled)
         } else {
             tell(Update::Progress(format!("Looking at {name}...")));
-            match &job {
-                Job::Add(link) => app.add(link, &on_event, cancel).and_then(|(_, result)| report(result)),
-                Job::Refresh(collection) => app.refresh(collection, &on_event, cancel).and_then(report),
-                Job::Move(folder) => app.set_folder(folder).map(|()| format!("Wallpapers are now kept in {name}")),
+            match job {
+                Job::Add((link, known)) => {
+                    app.add(&link, known, &on_event, cancel).and_then(|(_, result)| report(result))
+                }
+                Job::Refresh(collection) => app.refresh(&collection, &on_event, cancel).and_then(report),
+                Job::Move(folder) => app.set_folder(&folder).map(|()| format!("Wallpapers are now kept in {name}")),
             }
         };
         tell(Update::Done { result, important, news: news.get() });
@@ -346,17 +348,9 @@ impl Main {
         unsafe { GetDlgItem(Some(self.window), id) }.unwrap_or_default()
     }
 
-    /// The monitor that the window is on.
-    fn monitor(&self) -> MONITORINFO {
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: the struct has the size it claims.
-        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut monitor) };
-        monitor
-    }
-
-    /// The part of it that the taskbar leaves free.
+    /// The part of the screen that the taskbar leaves free.
     fn work_area(&self) -> RECT {
-        self.monitor().rcWork
+        ui::monitor_of(self.window).rcWork
     }
 
     fn scaled(&self, length: i32) -> i32 {
@@ -621,9 +615,9 @@ impl Main {
         match (id, code) {
             (ADD, BN_CLICKED) => {
                 let last_link = self.last_link.borrow().clone();
-                if let Some(link) = add_dialog::ask(self.window, app, &last_link) {
-                    *self.last_link.borrow_mut() = link.clone();
-                    self.begin(Job::Add(link));
+                if let Some(answer) = add_dialog::ask(self.window, app, &last_link) {
+                    *self.last_link.borrow_mut() = answer.0.clone();
+                    self.begin(Job::Add(answer));
                 }
             }
             (REFRESH, BN_CLICKED) => {
@@ -643,7 +637,7 @@ impl Main {
                 // SAFETY: plain query.
                 let on_list = unsafe { GetFocus() } == self.item(WALLPAPERS);
                 if let Some(image) = self.selected_image().filter(|_| id == SHOW || on_list) {
-                    let RECT { left, top, .. } = self.monitor().rcMonitor;
+                    let RECT { left, top, .. } = ui::monitor_of(self.window).rcMonitor;
                     self.attempt(app.show(&image, None, (left, top)));
                 }
             }
@@ -793,23 +787,15 @@ impl Main {
 
     fn load_thumbnails(&self) {
         self.thumbnails_wanted.set(false);
-        let list = self.item(WALLPAPERS);
-        let mut area = RECT::default();
-        // SAFETY: plain query.
-        let _ = unsafe { GetClientRect(list, &mut area) };
         let images = self.images.borrow().clone();
-        let place_of = |index: usize| {
-            let mut place = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
-            send(list, LVM_GETITEMRECT, index, &raw mut place as isize);
-            place
-        };
-        // The wallpapers are arranged in rows from top to bottom, so their order can be searched.
-        let indexes: Vec<_> = (0..images.len()).collect();
-        let first = indexes.partition_point(|index| place_of(*index).bottom <= 0);
-        let end = indexes.partition_point(|index| place_of(*index).top < area.bottom);
+        let visible = ui::list_visible(self.item(WALLPAPERS), images.len());
         let settings = self.app.settings();
-        let visible = images[first.min(end)..end].iter().map(|image| (image.clone(), self.app.file(&settings, image)));
-        self.thumbnails.show(visible.collect());
+        let reader = |image: &String| -> Reader {
+            let file = self.app.file(&settings, image);
+            // Windows itself would keep the file open meanwhile, and then nobody could delete it.
+            Box::new(move || fs::read(file).map_err(|error| Error::new(error.to_string())))
+        };
+        self.thumbnails.show(images[visible].iter().map(|image| (image.clone(), reader(image))).collect());
     }
 
     fn begin(&self, job: Job) {

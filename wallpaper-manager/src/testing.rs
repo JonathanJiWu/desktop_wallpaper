@@ -293,7 +293,7 @@ impl World {
 
     pub fn add(&self, name: &str, count: usize) {
         self.publish(name, count);
-        self.app().add(name, &|_| {}, &AtomicBool::new(false)).unwrap();
+        self.app().add(name, None, &|_| {}, &AtomicBool::new(false)).unwrap();
     }
 
     /// Publishes a repository with images of certain sizes: how many, what they are called, their
@@ -310,7 +310,7 @@ impl World {
 
     pub fn add_pictures(&self, name: &str, kinds: &[(usize, &str, u32, u32)]) {
         self.publish_pictures(name, kinds);
-        self.app().add(name, &|_| {}, &AtomicBool::new(false)).unwrap();
+        self.app().add(name, None, &|_| {}, &AtomicBool::new(false)).unwrap();
     }
 
     /// Plugs in monitors, from left to right, and unplugs all others. Like Windows Server, this

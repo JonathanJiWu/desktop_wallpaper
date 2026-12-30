@@ -39,7 +39,7 @@ pub struct RemoteImage {
 }
 
 /// The images of a repository at one commit.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Listing {
     pub commit: String,
     pub images: Vec<RemoteImage>,

@@ -244,7 +244,7 @@ fn help(out: &mut dyn Write) -> io::Result<()> {
 
 fn add(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Failure> {
     let name = Source::parse(link)?.name();
-    let (_, report) = with_progress(&name, true, terminal, |on_event, cancel| app.add(link, on_event, cancel))?;
+    let (_, report) = with_progress(&name, true, terminal, |on_event, cancel| app.add(link, None, on_event, cancel))?;
     finish_download(app, "", &report, terminal)?;
     if !app.settings().slideshow || !app.system.background_running() {
         writeln!(terminal.out, "The slideshow isn't running. Start it with: wallpaper start")?;

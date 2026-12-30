@@ -91,8 +91,15 @@ impl App<'_> {
         }
     }
 
-    /// Adds a repository and downloads its images. Nothing is saved if it can't be read.
-    pub fn add(&self, link: &str, on_event: OnEvent, cancel: &AtomicBool) -> Result<(Collection, Report)> {
+    /// Adds a repository and downloads its images. Nothing is saved if it can't be read. If someone
+    /// has looked at it before, `known` saves asking GitHub again.
+    pub fn add(
+        &self,
+        link: &str,
+        known: Option<Listing>,
+        on_event: OnEvent,
+        cancel: &AtomicBool,
+    ) -> Result<(Collection, Report)> {
         let source = Source::parse(link)?;
         let check_new = |settings: &Settings| {
             let name = source.name();
@@ -104,7 +111,7 @@ impl App<'_> {
             Ok(())
         };
         check_new(&self.store.load()?.0)?;
-        let listing = self.github.list_images(&source)?;
+        let listing = known.map_or_else(|| self.github.list_images(&source), Ok)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -390,7 +397,7 @@ mod tests {
     const HALF_HOUR: u64 = 30 * 60;
 
     fn add(world: &World, link: &str) -> Result<(Collection, Report)> {
-        world.app().add(link, &|_| {}, &NO)
+        world.app().add(link, None, &|_| {}, &NO)
     }
 
     #[test]
@@ -407,6 +414,15 @@ mod tests {
         assert_eq!(world.desktop().unwrap().1, Mode::Fill);
         assert_eq!(world.app().state().changed, 1_000_000);
         assert!(world.system.announcements.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn what_is_known_from_a_preview_need_not_be_asked_again() {
+        let world = World::new();
+        world.publish("octo/walls", 3);
+        let preview = world.app().preview(&Source::parse("octo/walls").unwrap()).unwrap();
+        let (_, report) = world.app().add("octo/walls", Some(preview.listing), &|_| {}, &NO).unwrap();
+        assert_eq!((report.downloaded, world.http.requests_containing("git/trees")), (3, 1));
     }
 
     #[test]

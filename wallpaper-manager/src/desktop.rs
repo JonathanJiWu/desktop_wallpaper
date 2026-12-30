@@ -706,7 +706,7 @@ mod tests {
             world.pass_time(2);
             seen.lock().unwrap().push(world.screens());
         };
-        world.app().add("octo/walls", &watch, &AtomicBool::new(false)).unwrap();
+        world.app().add("octo/walls", None, &watch, &AtomicBool::new(false)).unwrap();
         for screens in seen.into_inner().unwrap() {
             assert!(screens[..2].iter().all(|image| image == "none" || image.starts_with("wide")), "{screens:?}");
             assert!(screens[2] == "none" || screens[2].starts_with("tall"), "{screens:?}");
