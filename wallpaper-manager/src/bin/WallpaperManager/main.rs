@@ -19,9 +19,11 @@ mod window;
 
 #[cfg(windows)]
 fn main() {
-    // Otherwise the folder it was started from, or the USB stick, would be in use all the time.
-    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent) {
-        let _ = std::env::set_current_dir(folder);
+    // Otherwise the folder it was started from, or the USB stick, would be in use all the time. It
+    // isn't the program's own folder either, because whatever Preview opens takes this over, and
+    // would then be in the way of uninstalling.
+    if let Some(home) = std::env::home_dir() {
+        let _ = std::env::set_current_dir(home);
     }
     let app = wallpaper_manager::win::app();
     let result = if std::env::args().any(|arg| arg == "--tray") { tray::run(app) } else { window::run(app) };
