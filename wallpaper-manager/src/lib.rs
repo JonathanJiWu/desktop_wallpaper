@@ -19,3 +19,13 @@ pub mod url;
 pub mod win;
 
 pub use error::{Error, Result};
+
+#[cfg(test)]
+mod tests {
+    /// The workflow turns them into the text of the release.
+    #[test]
+    fn this_version_has_release_notes() {
+        let heading = format!("## {}", env!("CARGO_PKG_VERSION"));
+        assert!(include_str!("../CHANGELOG.md").lines().any(|line| line == heading), "{heading} is missing");
+    }
+}
