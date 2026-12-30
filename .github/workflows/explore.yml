@@ -88,6 +88,7 @@ jobs:
               public short LogPixels; public int BitsPerPel, Width, Height, Flags, Frequency, A, B, C, D, E, F, G, H;
           }
           public static class Desk {
+              [DllImport("user32.dll")] public static extern int SetDisplayConfig(uint paths, IntPtr path, uint modes, IntPtr mode, uint flags);
               static IDesktopWallpaper Get() { return (IDesktopWallpaper) Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD"))); }
               public static string Monitors() {
                   IDesktopWallpaper desktop = Get(); string text = "";
@@ -140,36 +141,23 @@ jobs:
           Start-Sleep 3
           Look '1-added'
           Note "registered: $((Get-ChildItem 'Registry::HKEY_CLASSES_ROOT\CLSID\{C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD}' | ForEach-Object { "$($_.PSChildName) = $($_.GetValue(''))" }) -join '; ')"
-          $second = All | Where-Object { -not $_.Primary } | Select-Object -First 1
-          if ($second) {
-              Note "modes of the second: $([Desk]::Modes($second.DeviceName))"
-              $answer = [Desk]::Turn($second.DeviceName, 1080, 1920, 1); if ($answer) { $answer = "$answer, then $([Desk]::Turn($second.DeviceName, 1440, 2560, 1))" }
-              Note "turning it: $answer"
-              foreach ($n in 1..8) { Note "$($n / 4) s: $(Screens), desktop:$([Desk]::Monitors())"; Start-Sleep -Milliseconds 250 }
-              Clear-Desktop
-              foreach ($color in 'Red', 'Blue') {
-                  $picture = New-Object System.Drawing.Bitmap 1000, 1000; $graphics = [System.Drawing.Graphics]::FromImage($picture); $graphics.Clear([System.Drawing.Color]::FromName($color)); $graphics.Dispose()
-                  $picture.Save("$out\$color.png", [System.Drawing.Imaging.ImageFormat]::Png); $picture.Dispose()
-              }
-              $ids = @([Desk]::Ids())
-              [Desk]::Set($ids[0], "$out\Red.png"); [Desk]::Set($ids[1], "$out\Blue.png")
-              Start-Sleep 5
-              Look '2-two-wallpapers'
-              [Desk]::Set($null, "$out\Red.png"); Start-Sleep 4
-              Look '3-the-same-on-both'
-              [Desk]::Set($ids[1], "$out\Blue.png"); Start-Sleep 3
-              Note "turning it back: $([Desk]::Turn($second.DeviceName, 1920, 1080, 0))"; Start-Sleep 3
-              Look '3b-turned-back'
-              Note "and again: $([Desk]::Turn($second.DeviceName, 1080, 1920, 3))"; Start-Sleep 3
-              Look '3c-turned-the-other-way'
+          foreach ($color in 'Red', 'Blue', 'Green') {
+              $picture = New-Object System.Drawing.Bitmap 1000, 1000; $graphics = [System.Drawing.Graphics]::FromImage($picture); $graphics.Clear([System.Drawing.Color]::FromName($color)); $graphics.Dispose()
+              $picture.Save("$out\$color.png", [System.Drawing.Imaging.ImageFormat]::Png); $picture.Dispose()
           }
-          # Unplug it, and plug it in again.
-          Stop-Process $app -Force -ErrorAction Ignore
-          foreach ($n in 1..4) { Start-Sleep -Milliseconds 500; Note "$($n / 2) s after unplugging: $(Screens), desktop:$([Desk]::Monitors())" }
-          Look '4-unplugged'
-          $app = Start-Process "driver\$kind\IddSampleApp.exe" -PassThru -WindowStyle Minimized
-          foreach ($n in 1..12) { Start-Sleep -Milliseconds 500; Note "$($n / 2) s after plugging in: $(Screens), desktop:$([Desk]::Monitors())" }
-          Look '5-plugged-in-again'
+          Clear-Desktop
+          $ids = @([Desk]::Ids())
+          [Desk]::Set($ids[0], "$out\Red.png"); [Desk]::Set($ids[1], "$out\Blue.png"); Start-Sleep 4
+          Look '2-extended'
+          # 2 is the same on both, 8 only the second, 1 only the first, 4 is one next to the other.
+          foreach ($way in 2, 4, 8, 4, 1, 4) {
+              Note "SetDisplayConfig $way answers $([Desk]::SetDisplayConfig(0, [IntPtr]::Zero, 0, [IntPtr]::Zero, 0x80 -bor $way))"; Start-Sleep 5
+              Look "3-topology-$way"
+              if ($way -eq 2) {
+                  $ids = @([Desk]::Ids())
+                  foreach ($id in $ids) { try { [Desk]::Set($id, "$out\Green.png"); Note "  green on $id" } catch { Note "  $id $($_.Exception.Message)" }; Start-Sleep 3; Look '3-duplicated-green'; [Desk]::Set($null, "$out\Red.png"); Start-Sleep 3 }
+              }
+          }
           Stop-Process $app -Force -ErrorAction Ignore
           exit 0
       - uses: actions/upload-artifact@v6
