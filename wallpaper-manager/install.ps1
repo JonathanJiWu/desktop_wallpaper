@@ -82,12 +82,15 @@ function Install-WallpaperManager {
 
     Stop-Running
     New-Item $target -ItemType Directory -Force | Out-Null
-    foreach ($file in $programs) {
-        Copy-Item (Join-Path $source $file) $target -Force
-        # Windows would otherwise warn about a download each time the program starts.
-        Unblock-File (Join-Path $target $file)
+    # Someone may run the installed copy of this script, and files can't be copied onto themselves.
+    if ($source -ne $target) {
+        foreach ($file in $programs) {
+            Copy-Item (Join-Path $source $file) $target -Force
+            # Windows would otherwise warn about a download each time the program starts.
+            Unblock-File (Join-Path $target $file)
+        }
+        Copy-Item $PSCommandPath (Join-Path $target 'install.ps1') -Force
     }
-    Copy-Item $PSCommandPath (Join-Path $target 'install.ps1') -Force
     Update-Path -Add $true
 
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)

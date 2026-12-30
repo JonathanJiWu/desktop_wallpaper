@@ -1,6 +1,6 @@
 //! The background process: an icon next to the clock and a timer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 
 use wallpaper_manager::app::App;
@@ -35,6 +35,9 @@ struct Tray {
     /// Sent to everyone when Explorer has been restarted and lost all icons.
     taskbar_created: u32,
     tip: RefCell<String>,
+    /// Set while something is done that changes the wallpaper. Windows may deliver messages in the
+    /// middle of that. Acting on them would mean waiting for a lock that this thread holds itself.
+    busy: Cell<bool>,
 }
 
 pub fn run(app: &'static App<'static>) -> Result<()> {
@@ -44,10 +47,10 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
     let window = ui::create_window::<Tray>(TRAY_CLASS, ui::TITLE, WS_OVERLAPPED, None)?;
     // SAFETY: registers a name.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let tray = Tray { app, window, taskbar_created, tip: RefCell::default() };
+    let tray = Tray { app, window, taskbar_created, tip: RefCell::default(), busy: Cell::new(false) };
     ui::set_handler(window, &tray);
     tray.update_icon(NIM_ADD);
-    tray.keep_time();
+    tray.alone(|| tray.keep_time());
     ui::run_messages(None);
     Ok(())
 }
@@ -55,10 +58,10 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
 impl Handler for Tray {
     fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match message {
-            CHANGED | WM_TIMER | WM_TIMECHANGE | WM_POWERBROADCAST => self.keep_time(),
+            CHANGED | WM_TIMER | WM_TIMECHANGE | WM_POWERBROADCAST => self.alone(|| self.keep_time()),
             // The low half of lparam is what happened to the icon; wparam is where.
             ICON_EVENT => match lparam.0 as u32 & 0xFFFF {
-                NIN_SELECT | NIN_KEYSELECT => self.command(OPEN),
+                NIN_SELECT | NIN_KEYSELECT => self.alone(|| self.command(OPEN)),
                 WM_CONTEXTMENU => self.show_menu(wparam.0 as i16, (wparam.0 >> 16) as i16),
                 _ => {}
             },
@@ -76,6 +79,15 @@ impl Handler for Tray {
 }
 
 impl Tray {
+    /// Does something unless something else is being done. Nothing gets lost that way: every
+    /// change is announced, which leads to another look at the clock.
+    fn alone(&self, action: impl FnOnce()) {
+        if !self.busy.replace(true) {
+            action();
+            self.busy.set(false);
+        }
+    }
+
     /// Changes the wallpaper if it is time, and sets the timer for the next look at the clock.
     fn keep_time(&self) {
         let system = self.app.system;
@@ -162,7 +174,7 @@ impl Tray {
             let _ = DestroyMenu(menu);
             choice.0 as usize
         };
-        self.command(choice);
+        self.alone(|| self.command(choice));
     }
 
     /// There is no good place to show errors here. The tip of the icon mentions lasting ones.

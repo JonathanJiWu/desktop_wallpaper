@@ -37,7 +37,8 @@ You can also skip the installation and just run `WallpaperManager.exe` from any 
 | Settings | Start with Windows, how much to download per collection, and where to keep it. |
 
 Closing the window doesn't stop the slideshow. It is run by the icon next to the clock, whose menu has the most
-important controls. A download that is under way finishes in the background.
+important controls. Windows 11 may hide the icon behind the **^** arrow; drag it out to keep it in view. A download
+that is under way when you close the window finishes in the background.
 
 ## Use PowerShell or Windows Terminal
 

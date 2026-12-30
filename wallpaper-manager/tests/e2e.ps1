@@ -429,6 +429,12 @@ try {
         Check '10. Half an hour with one change takes next to no CPU time' ($used -lt 1000) ('{0:n0} ms, {1:n1} MB private, {2:n1} MB working set' -f $used, ($tray.PrivateMemorySize64 / 1MB), ($tray.WorkingSet64 / 1MB))
     }
 
+    foreach ($from in $Package, $programs) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "$from\install.ps1" -Quiet
+        $kept = $LASTEXITCODE -eq 0 -and (Wait-Until { (Status).running }) -and (Status).starts_with_windows -and (Status).collections -eq 2
+        Check 'Installing again while it is running keeps everything' $kept "from $from"
+    }
+
     # Remove everything again
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet
     $left = @($programs, $data, "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Wallpaper Manager.lnk") | Where-Object { Test-Path $_ }
