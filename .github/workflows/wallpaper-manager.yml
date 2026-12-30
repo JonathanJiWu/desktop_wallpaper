@@ -3,6 +3,8 @@ name: Wallpaper Manager
 
 on:
   push:
+    # Not for tags: a release is what has already passed on its branch.
+    branches: ['**']
     paths: ['wallpaper-manager/**', '.github/workflows/wallpaper-manager.yml']
   workflow_dispatch:
 
@@ -22,7 +24,7 @@ jobs:
       run:
         working-directory: wallpaper-manager
     steps:
-      # Without the wallpapers in the root of the repository.
+      # Without the wallpapers.
       - uses: actions/checkout@v6
         with:
           sparse-checkout: /wallpaper-manager/

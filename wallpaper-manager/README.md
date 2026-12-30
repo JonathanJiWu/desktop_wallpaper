@@ -10,8 +10,9 @@ to install, no administrator rights, no service.
 
 ## Install
 
-1. Get the package `WallpaperManager-windows-x64`: on GitHub, open **Actions > Wallpaper Manager**, choose the latest
-   successful run, and download it under **Artifacts**. Or [build it yourself](#build-it-yourself).
+1. Download `WallpaperManager-windows-x64.zip` from
+   [the latest release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), or
+   [build it yourself](#build-it-yourself).
 2. Unpack the whole zip file and double-click **install.cmd**.
 
 The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
@@ -182,6 +183,9 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 `cargo test` runs the unit tests, on Linux and macOS too, because only `src/win` and `src/bin` depend on Windows.
 `tests/e2e.ps1` tries out everything on a real desktop, which [the
 workflow](../.github/workflows/wallpaper-manager.yml) does on Windows 11 after every change.
+
+To publish a new version, raise `version` in `Cargo.toml`. When the workflow has passed on `main`, attach its artifact
+`WallpaperManager-windows-x64` to a new release, as `WallpaperManager-windows-x64.zip`.
 
 | | |
 | --- | --- |
