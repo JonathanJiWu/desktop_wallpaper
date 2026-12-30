@@ -30,9 +30,12 @@ const NEWS: u32 = WM_APP + 2;
 /// Thumbnails are missing.
 const LOAD_THUMBNAILS: u32 = WM_APP + 3;
 
-/// The timer that runs while someone may still be typing, and its milliseconds.
+/// The timer that runs while something else may follow, and its milliseconds: after a selection, and
+/// while someone types. Half a name can be that of another repository, and GitHub answers only so
+/// many questions an hour.
 const PAUSE: usize = 1;
-const PAUSE_LENGTH: u32 = 400;
+const AFTER_SELECTING: u32 = 300;
+const WHILE_TYPING: u32 = 1200;
 
 /// Buttons with these ids are pressed by the Enter and Escape keys.
 const ADD: i32 = IDOK.0;
@@ -69,6 +72,8 @@ struct Dialog {
     /// The number of the latest search; the results of earlier ones don't matter.
     search: Cell<u32>,
     repos: RefCell<Vec<Repo>>,
+    /// The length of the text in the text box. If it changes by one, someone is typing.
+    length: Cell<usize>,
     /// The repository whose wallpapers are shown.
     source: RefCell<Option<Source>>,
     /// Goes up with every other one. What is being loaded for earlier ones isn't needed any more.
@@ -102,6 +107,7 @@ pub fn ask(owner: HWND, app: &'static App<'static>, link: &str) -> Option<Answer
         tell,
         search: Cell::new(0),
         repos: RefCell::default(),
+        length: Cell::new(0),
         source: RefCell::default(),
         turn: Arc::default(),
         problem: RefCell::default(),
@@ -277,8 +283,11 @@ impl Dialog {
         match (id, code) {
             (LINK, EN_CHANGE) => {
                 self.enable_buttons();
+                let length = text_of(self.item(LINK)).chars().count();
+                let is_typing = self.length.replace(length).abs_diff(length) == 1;
+                let pause = if is_typing { WHILE_TYPING } else { AFTER_SELECTING };
                 // SAFETY: a timer of our own window.
-                unsafe { SetTimer(Some(self.window), PAUSE, PAUSE_LENGTH, None) };
+                unsafe { SetTimer(Some(self.window), PAUSE, pause, None) };
             }
             (ADD, BN_CLICKED) => self.add_or_search(),
             (SEARCH, BN_CLICKED) => self.start_search(&text_of(self.item(LINK))),

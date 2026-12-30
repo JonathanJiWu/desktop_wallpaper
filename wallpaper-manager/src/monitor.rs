@@ -1,5 +1,7 @@
 //! The monitors, and which images suit them.
 
+use std::path::PathBuf;
+
 use crate::hash::hash;
 use crate::picture::Size;
 
@@ -11,6 +13,8 @@ pub struct Monitor {
     pub left: i32,
     pub top: i32,
     pub size: Size,
+    /// The file that Windows shows there.
+    pub shows: PathBuf,
 }
 
 /// An image of the slideshow.
@@ -47,11 +51,12 @@ impl Monitor {
 
     /// The images to choose from for this monitor: those that suit it, or all if there are none.
     /// If there are enough of them that are large enough, only those.
-    pub fn choose_from<'a>(&self, images: &'a [Image]) -> Vec<&'a str> {
-        let suited: Vec<_> = images.iter().filter(|image| image.size.is_none_or(|size| self.suits(size))).collect();
+    pub fn choose_from<'a>(&self, images: &[&'a Image]) -> Vec<&'a str> {
+        let may_suit = |image: &&Image| image.size.is_none_or(|size| self.suits(size));
+        let suited: Vec<_> = images.iter().copied().filter(may_suit).collect();
         // Images of unknown size may suit it, but they are no reason to do without all others.
         let found = suited.iter().any(|image| image.size.is_some());
-        let suited = if found { suited } else { images.iter().collect() };
+        let suited = if found { suited } else { images.to_vec() };
         let covers = |size: Size| size.width >= self.size.width && size.height >= self.size.height;
         let large: Vec<_> = suited.iter().copied().filter(|image| image.size.is_some_and(covers)).collect();
         let choice = if large.len() >= ENOUGH { large } else { suited };
@@ -64,7 +69,7 @@ mod tests {
     use super::*;
 
     fn monitor(width: u32, height: u32) -> Monitor {
-        Monitor { id: "x".into(), left: 0, top: 0, size: Size { width, height } }
+        Monitor { id: "x".into(), left: 0, top: 0, size: Size { width, height }, shows: PathBuf::new() }
     }
 
     /// What such images are called, how many there are, and their width and height.
@@ -83,7 +88,7 @@ mod tests {
     fn choice(monitor: Monitor, kinds: &[Kind]) -> Vec<(String, usize)> {
         let images = images(kinds);
         let mut found: Vec<(String, usize)> = Vec::new();
-        for name in monitor.choose_from(&images) {
+        for name in monitor.choose_from(&images.iter().collect::<Vec<_>>()) {
             let kind = name.split(' ').next().unwrap();
             match found.last_mut().filter(|(last, _)| last == kind) {
                 Some((_, count)) => *count += 1,

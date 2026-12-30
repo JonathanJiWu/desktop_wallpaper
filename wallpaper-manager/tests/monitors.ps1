@@ -143,7 +143,9 @@ function Save-Monitors([string] $File) {
 }
 
 $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8098'
-$server = Start-Process python -ArgumentList "`"$PSScriptRoot\mock_github.py`" `"$repositories`" 8098" -PassThru -WindowStyle Hidden
+$servers = foreach ($arguments in '8098', '8096 1') {
+    Start-Process python -ArgumentList "`"$PSScriptRoot\mock_github.py`" `"$repositories`" $arguments" -PassThru -WindowStyle Hidden
+}
 
 try {
     Complete-Welcome
@@ -216,6 +218,20 @@ try {
     Connect-Monitor
     Check-Monitors 'A monitor that comes back gets back what it had' 'wide', 'tall' { "$seen" -eq "$before" }
     Note ("That took {0:n1} s" -f $plugged.Elapsed.TotalSeconds)
+    # As after sleeping. Some versions of Windows then show there what is on the first one.
+    Disconnect-Monitor
+    Connect-Monitor
+    Check-Monitors 'So does one that was off only for a moment' 'wide', 'tall' { "$seen" -eq "$before" }
+
+    # The first download, from a slow server. The tray hears about every picture that arrives.
+    wallpaper remove octo/mixed | Out-Null
+    $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8096'
+    $download = Start-Process $program 'add octo/mixed' -PassThru -WindowStyle Hidden
+    $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8098'
+    $wrong = while (-not $download.HasExited) { $told = @(Get-Told); if ($told[0] -notlike 'wide/*' -or $told[1] -notlike 'tall/*') { "$told" } }
+    Check-Monitors 'During the first download, too, they get what suits them' 'wide', 'tall' { -not $wrong }
+    if ($wrong) { Note "Seen meanwhile: $(@($wrong | Select-Object -Unique) -join '; ')" }
+    $before = $seen
 
     # On the other side, and turned while the slideshow wasn't running
     Set-Monitor -Upright -Left
@@ -250,7 +266,7 @@ catch {
 }
 finally {
     wallpaper exit | Out-Null
-    $server, $plug | Where-Object { $_ } | Stop-Process -Force -ErrorAction Ignore
+    $servers, $plug | ForEach-Object { $_ } | Where-Object { $_ } | Stop-Process -Force -ErrorAction Ignore
 }
 
 exit (Publish-Results 'Two monitors' "$Output\monitors.txt")

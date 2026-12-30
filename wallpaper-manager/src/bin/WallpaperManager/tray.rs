@@ -21,6 +21,10 @@ const ICON_EVENT: u32 = WM_APP + 2;
 /// The icon was chosen with the keyboard. Missing from the bindings.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
+/// Windows, too, needs some time until it shows everything the way it wants when monitors come and
+/// go.
+const LOOKS: u32 = 2;
+
 const OPEN: usize = 1;
 const NEXT: usize = 2;
 const PREVIOUS: usize = 3;
@@ -37,6 +41,8 @@ struct Tray {
     shown: Cell<bool>,
     tries: Cell<u32>,
     last_attempt: Cell<u64>,
+    /// How many more times to make sure that every monitor has the right wallpaper.
+    looks: Cell<u32>,
     /// Set while something is done that changes the wallpaper. Windows may deliver messages in the
     /// middle of that. Acting on them would mean waiting for a lock that this thread holds itself.
     busy: Cell<bool>,
@@ -57,6 +63,7 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         shown: Cell::new(false),
         tries: Cell::new(12),
         last_attempt: Cell::new(0),
+        looks: Cell::new(LOOKS),
         busy: Cell::new(false),
     };
     ui::set_handler(window, &tray);
@@ -74,8 +81,11 @@ impl Handler for Tray {
         match message {
             CHANGED | WM_TIMER | WM_TIMECHANGE | WM_POWERBROADCAST => self.alone(|| self.keep_time()),
             // A monitor has been plugged in, unplugged or turned. Often, more is about to happen.
-            // SAFETY: the timer of our own window.
-            WM_DISPLAYCHANGE => _ = unsafe { SetTimer(Some(self.window), 1, 2000, None) },
+            WM_DISPLAYCHANGE => {
+                self.looks.set(LOOKS);
+                // SAFETY: the timer of our own window.
+                unsafe { SetTimer(Some(self.window), 1, 2000, None) };
+            }
             // The low half of lparam is what happened to the icon; wparam is where.
             ICON_EVENT => match lparam.0 as u32 & 0xFFFF {
                 NIN_SELECT | NIN_KEYSELECT => self.alone(|| self.command(OPEN)),
@@ -107,7 +117,12 @@ impl Tray {
 
     /// Changes the wallpaper if it is time, and sets the timer for the next look at the clock.
     fn keep_time(&self) {
-        let mut rest = self.app.keep_time(&self.last_attempt);
+        let looks = self.looks.get();
+        let mut rest = self.app.keep_time(&self.last_attempt, looks > 0);
+        self.looks.set(looks.saturating_sub(1));
+        if looks > 1 {
+            rest = rest.map(|rest| rest.min(15));
+        }
         if !self.shown.get() && self.tries.get() > 0 {
             // The taskbar can be too busy for new icons just after the user has signed in.
             self.tries.set(self.tries.get() - 1);

@@ -1,18 +1,19 @@
 # Wallpaper Manager
 
-Turns public GitHub repositories into a desktop slideshow for Windows 11. Add a repository, and its images are
-downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode, until you say otherwise.
+Turns public GitHub repositories into a desktop slideshow for Windows 11. Look at what a repository has, add it, and
+its images are downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode, until you say
+otherwise. If you have several monitors, each one gets its own.
 
-It is a small native program: 1.3 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
+It is a small native program: 1.4 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
 to install, no administrator rights, no service.
 
 ![The window with a collection of 102 wallpapers](../.github/wallpaper-manager.jpg)
 
 ## Install
 
-1. Download `WallpaperManager-windows-x64.zip` from
-   [the latest release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), or
-   [build it yourself](#build-it-yourself).
+1. Download `WallpaperManager-windows-x64.zip` from [the latest
+   release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), or [build it
+   yourself](#build-it-yourself).
 2. Unpack the whole zip file and double-click **install.cmd**.
 
 The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
@@ -33,11 +34,13 @@ You can also skip the installation and just run `WallpaperManager.exe` from any 
 
 | Area | What you can do |
 | --- | --- |
-| Collections | **Add** a repository by pasting its link, or search GitHub for one. Untick a collection to leave it out of the slideshow. **Refresh** gets new images; **Remove** deletes the collection and its files. |
-| Wallpapers | Browse what has been downloaded. Double-click an image to put it on the desktop. **Preview** opens it full size. |
+| Collections | **Add** a repository by pasting its link, or search GitHub for one. You see its wallpapers before you decide. Untick a collection to leave it out of the slideshow. **Refresh** gets new images; **Remove** deletes the collection and its files. |
+| Wallpapers | Browse what has been downloaded. Double-click an image to put it on the desktop, on the monitor that the window is on if it suits that one. **Preview** opens it full size. |
 | Slideshow | Pause, resume, go back and forth, and choose how often the wallpaper changes. |
 | Display | Fill, Fit, Stretch, Center, Tile or Span. |
 | Settings | Start with Windows, how much to download per collection, and where to keep it. |
+
+![Adding a repository, with a preview of its wallpapers](../.github/add-wallpapers.jpg)
 
 Closing the window doesn't stop the slideshow. It is run by the icon next to the clock, whose menu has the most
 important controls. Windows 11 may hide the icon behind the **^** arrow; drag it out to keep it in view. A download
@@ -70,7 +73,7 @@ wallpaper search gruvbox
 | `wallpaper stop` | Pause the slideshow |
 | `wallpaper next` | Change to the next wallpaper now |
 | `wallpaper previous` | Go back to the previous wallpaper |
-| `wallpaper set <file name>` | Show one particular wallpaper |
+| `wallpaper set <file> [on <monitor>]` | Show one particular wallpaper, for example `on 2` |
 | `wallpaper interval [time]` | Change every `10m`, `2h` or `1d` |
 | `wallpaper mode [mode]` | `fill`, `fit`, `stretch`, `center`, `tile` or `span` |
 | `wallpaper status` | Show what is going on |
@@ -80,8 +83,9 @@ wallpaper search gruvbox
 | `wallpaper open` | Open the window |
 | `wallpaper exit` | Close the tray icon; the slideshow rests until you start it |
 
-A collection can be given by its number in the list, its name, or part of its name. Without a value, `interval`,
-`mode`, `startup`, `folder` and `limit` show the current one. `wallpaper help` prints this list.
+A collection can be given by its number in the list, its name, or part of its name. Monitors are counted from the
+left; `wallpaper status` lists them, and without `on`, a wallpaper goes to one that it suits. Without a value,
+`interval`, `mode`, `startup`, `folder` and `limit` show the current one. `wallpaper help` prints this list.
 
 Commands return 0 if they worked, 1 if something went wrong and 2 if the command itself was wrong. `list`, `search`
 and `status` can answer in JSON:
@@ -106,8 +110,15 @@ wallpaper set ($wallpapers | Get-Random).file
   edited.
 - **Each collection may take up to 2 GB.** From larger repositories you get a random selection that stays the same
   from one refresh to the next. Change this with `wallpaper limit` or in the window.
+- **Each monitor has its own wallpaper.** Monitors that are higher than wide get pictures of that shape, and wide
+  monitors get wide ones, as long as your collections have at least one. Of those, a monitor gets only the ones that
+  are large enough for it, if there are at least ten. When you plug in or turn a monitor, it gets a wallpaper that
+  suits it after a few seconds. Span shows one picture across all monitors.
 - **No repeats.** Every wallpaper of the enabled collections is shown once, in random order, before any is shown
-  again.
+  again, and never on two monitors at a time. Only a monitor for which there are few suitable wallpapers shows those
+  more often.
+- **Previews load the pictures you can see** in full size, a few megabytes each, because GitHub has no smaller ones.
+  Nothing is saved until you add the repository.
 - **No connection needed** once the wallpapers are there. The slideshow never goes online.
 - **It keeps time.** If the computer was off or asleep when a change was due, it happens when you are back.
 
@@ -118,7 +129,8 @@ Everything is in `%LOCALAPPDATA%\WallpaperManager`. That isn't in a folder that 
 | File | |
 | --- | --- |
 | `settings.json` | Your settings and collections. You can edit it; a mistake is reported and nothing is overwritten. |
-| `state.json` | The current wallpaper, the latest ones, and the place in the shuffled order |
+| `state.json` | The current wallpapers, the latest ones, and which have had their turn |
+| `sizes.json` | How large the images are, if you have several monitors. It can be deleted at any time. |
 | `Wallpapers\` | One folder per collection, unless you chose another place |
 
 ```json
@@ -137,14 +149,15 @@ Everything is in `%LOCALAPPDATA%\WallpaperManager`. That isn't in a folder that 
 If you change `folder` here, write every backslash twice: `"D:\\Wallpapers"`. `wallpaper folder D:\Wallpapers` is
 easier, and it moves the files, too.
 
-GitHub allows 60 requests an hour without an account; adding or refreshing a collection takes one. If that isn't
-enough, put a [personal access token](https://github.com/settings/personal-access-tokens) in the environment variable
-`WALLPAPER_GITHUB_TOKEN`. It is only sent to GitHub. A token that can read a private repository also makes that
-repository available as a collection.
+GitHub allows 60 requests an hour without an account. Looking at a repository takes one, and so does refreshing a
+collection; the pictures themselves don't count. If that isn't enough, put a [personal access
+token](https://github.com/settings/personal-access-tokens) in the environment variable `WALLPAPER_GITHUB_TOKEN`. It is
+only sent to GitHub. A token that can read a private repository also makes that repository available as a collection.
 
 ## Limitations
 
-- All monitors show the same wallpaper, or parts of one with Span.
+- With one monitor, or with Span, the shape and size of the pictures doesn't matter; Fill crops them to fit.
+- Monitors that show the same picture (**Duplicate these displays**) count as one.
 - The lock screen isn't changed, and animated images don't move.
 - Only github.com is supported.
 - WebP images need a version of Windows that accepts them as wallpaper. Windows 11 25H2 does. Some older ones refuse,
@@ -163,9 +176,9 @@ Measured by `tests/e2e.ps1` on Windows Server 2025, which has the same core and 
 
 | | |
 | --- | --- |
-| Program files | 1.3 MB |
+| Program files | 1.4 MB |
 | Tray icon, waiting for the next change | 1.7 to 2.0 MB of private memory, 0 ms of processor time in 45 s |
-| One change of wallpaper | 9 to 31 ms of processor time |
+| One change of wallpaper | 9 to 31 ms of processor time, or about 47 ms on two monitors |
 | Window | 7 to 9 MB, given back when it is closed |
 
 On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 10 to 13 MB and the
@@ -181,8 +194,9 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 `cargo test` runs the unit tests, on Linux and macOS too, because only `src/win` and `src/bin` depend on Windows.
-`tests/e2e.ps1` tries out everything on a real desktop, which [the
-workflow](../.github/workflows/wallpaper-manager.yml) does on Windows 11 after every change.
+`tests/e2e.ps1` tries out everything on a real desktop, and `tests/monitors.ps1` does so with a second monitor that is
+plugged in, turned and unplugged. [The workflow](../.github/workflows/wallpaper-manager.yml) runs both on Windows 11
+after every change.
 
 To publish a new version, raise `version` in `Cargo.toml`, describe it in `CHANGELOG.md`, and merge that into `main`.
 When it has passed all tests there, the workflow releases it.
@@ -191,7 +205,10 @@ When it has passed all tests there, the workflow releases it.
 | --- | --- |
 | `src/app.rs` | Everything the app can do; the command line, the tray icon and the window all use it |
 | `src/github.rs`, `src/sync.rs` | Listing repositories and downloading images |
+| `src/preview.rs` | What a repository has, before it is added |
 | `src/rotation.rs` | The order of the slideshow |
+| `src/monitor.rs`, `src/picture.rs` | Which images suit which monitor |
+| `src/desktop.rs` | What is on the monitors, and how it changes |
 | `src/store.rs` | Settings, shared safely between processes |
 | `src/win` | Downloads (WinHTTP), wallpaper (IDesktopWallpaper), startup |
 | `src/bin/wallpaper.rs` | The `wallpaper` command |

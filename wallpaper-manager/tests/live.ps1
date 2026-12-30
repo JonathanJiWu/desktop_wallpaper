@@ -57,10 +57,18 @@ function Test-Repository([string] $Link, [string] $Picture) {
         [Ui]::Type($dialog, $ids.Link, $Link)
         $watch.Restart()
         $listed = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -gt 0 } 20
-        # Gainsboro is close to the gray of the pictures that haven't been loaded.
-        $loaded = Wait-Until { -not (Find-Colors $dialog $ids.Previews Gainsboro) } 60
+        # The middles of the first six pictures. Until they are loaded, there is a certain gray.
+        $loaded = Wait-Until {
+            $area = [Ui]::Area($dialog, $ids.Previews)
+            $list = Get-Screen (New-Object System.Drawing.Rectangle $area[0], $area[1], $area[2], $area[3])
+            $missing = foreach ($x in 90, 274, 458) { foreach ($y in 50, 157) { if ($list.GetPixel($x, $y).ToArgb() -eq 0xFFE4E4E4) { $x } } }
+            $list.Dispose()
+            -not $missing
+        } 60
         Check "Preview in $([int] $watch.Elapsed.TotalSeconds) s: $([Ui]::Text($dialog, $ids.Summary))" ($listed -and $loaded)
         Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
+        $process = Get-Process WallpaperManager | Sort-Object StartTime | Select-Object -Last 1
+        Note ('Memory of the window after the preview: {0:n1} MB private, at most {1:n1} MB' -f ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
         [Ui]::Close($dialog)
         [Ui]::Close($window)
         & $Program exit | Out-Null

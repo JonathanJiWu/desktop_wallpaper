@@ -13,7 +13,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::app::System;
 use crate::monitor::Monitor;
@@ -151,17 +151,29 @@ unsafe fn find_monitors(desktop: &IDesktopWallpaper) -> windows::core::Result<Ve
     // SAFETY: the caller has initialised COM; every id is a string that is ours to free.
     unsafe {
         for index in 0..desktop.GetMonitorDevicePathCount()? {
-            let path = desktop.GetMonitorDevicePathAt(index)?;
-            let id = String::from_utf16_lossy(path.as_wide());
-            CoTaskMemFree(Some(path.0.cast()));
+            let id = take_string(desktop.GetMonitorDevicePathAt(index)?);
             let Ok(RECT { left, top, right, bottom }) = desktop.GetMonitorRECT(&HSTRING::from(&id)) else { continue };
             let size = Size { width: (right - left).max(0) as u32, height: (bottom - top).max(0) as u32 };
             if size.width > 0 && size.height > 0 {
-                monitors.push(Monitor { id, left, top, size });
+                let shows = desktop.GetWallpaper(&HSTRING::from(&id)).map(|path| take_string(path));
+                monitors.push(Monitor { id, left, top, size, shows: shows.unwrap_or_default().into() });
             }
         }
     }
     Ok(monitors)
+}
+
+/// Copies a string that COM has given us and frees it.
+///
+/// # Safety
+/// It must be such a string.
+unsafe fn take_string(text: PWSTR) -> String {
+    // SAFETY: promised by the caller.
+    unsafe {
+        let copy = String::from_utf16_lossy(text.as_wide());
+        CoTaskMemFree(Some(text.0.cast()));
+        copy
+    }
 }
 
 fn place_of(monitor: &Monitor) -> (i32, i32, u32, u32) {

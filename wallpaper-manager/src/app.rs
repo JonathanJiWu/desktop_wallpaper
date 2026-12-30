@@ -303,9 +303,11 @@ impl App<'_> {
         Some(state.changed + u64::from(settings.interval_minutes) * 60)
     }
 
-    /// Changes the wallpaper if it is time, or if the monitors have changed. Returns for how many seconds the tray can rest before
-    /// it should ask again, or None if nothing will happen until the user does something.
-    pub fn keep_time(&self, last_attempt: &Cell<u64>) -> Option<u64> {
+    /// Changes the wallpaper if it is time, and takes care of new monitors. `disturbed` means that
+    /// monitors have come or gone since the last call. Returns for how many seconds the tray can
+    /// rest before it should ask again, or None if nothing will happen until the user does
+    /// something.
+    pub fn keep_time(&self, last_attempt: &Cell<u64>, disturbed: bool) -> Option<u64> {
         // Someone may be about to correct the settings, so keep looking.
         let Ok((settings, _)) = self.store.load() else { return Some(SHORTEST_REST) };
         if !settings.slideshow || settings.collections.is_empty() {
@@ -322,7 +324,7 @@ impl App<'_> {
             let _ = self.advance();
             due = self.due();
         }
-        self.arrange();
+        self.arrange(disturbed);
         // Without any wallpapers: they may be on a drive that isn't connected yet.
         let Some(due) = due else { return Some(LONGEST_REST) };
         let rest = due.saturating_sub(now);
@@ -752,7 +754,7 @@ mod tests {
             }
             looks -= 1;
             let announced = world.system.announcements.load(Ordering::Relaxed);
-            world.app().keep_time(last_attempt);
+            world.app().keep_time(last_attempt, false);
             looks += world.system.announcements.load(Ordering::Relaxed) - announced;
         }
         world.system.shown.lock().unwrap().len() - before
@@ -761,20 +763,20 @@ mod tests {
     #[test]
     fn the_tray_changes_the_wallpaper_when_it_is_time_and_rests_in_between() {
         let (world, last_attempt) = (World::new(), Cell::new(0));
-        assert_eq!(world.app().keep_time(&last_attempt), None, "nothing to do without collections");
+        assert_eq!(world.app().keep_time(&last_attempt, false), None, "nothing to do without collections");
         world.add("octo/walls", 10);
-        assert_eq!(world.app().keep_time(&last_attempt), Some(600), "looks at the clock every now and then");
+        assert_eq!(world.app().keep_time(&last_attempt, false), Some(600), "looks at the clock every now and then");
         world.pass_time(HALF_HOUR - 100);
-        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (0, Some(100)));
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt, false)), (0, Some(100)));
         world.pass_time(100);
-        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (1, Some(600)));
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt, false)), (1, Some(600)));
         world.app().set_interval(1).unwrap();
         for _ in 0..5 {
             world.pass_time(60);
             assert_eq!(run_tray(&world, &last_attempt), 1, "every minute");
         }
         world.app().stop().unwrap();
-        assert_eq!(world.app().keep_time(&last_attempt), None);
+        assert_eq!(world.app().keep_time(&last_attempt, false), None);
     }
 
     #[test]
@@ -784,7 +786,7 @@ mod tests {
         let (folder, away) = (world.dir.path().join("wallpapers"), world.dir.path().join("away"));
         std::fs::rename(&folder, &away).unwrap();
         world.pass_time(HALF_HOUR);
-        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (0, Some(600)));
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt, false)), (0, Some(600)));
         std::fs::rename(&away, &folder).unwrap();
         assert_eq!(run_tray(&world, &last_attempt), 1);
     }
@@ -798,10 +800,10 @@ mod tests {
         let obstacle = world.dir.path().join("settings/state.tmp");
         std::fs::create_dir(&obstacle).unwrap();
         assert_eq!(run_tray(&world, &last_attempt), 1);
-        assert_eq!(world.app().keep_time(&last_attempt), Some(60));
+        assert_eq!(world.app().keep_time(&last_attempt, false), Some(60));
         world.pass_time(60);
         std::fs::remove_dir(&obstacle).unwrap();
-        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (1, Some(600)));
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt, false)), (1, Some(600)));
     }
 
     #[test]
@@ -836,7 +838,7 @@ mod tests {
         }
         assert!(add(&world, "octo/walls").is_err());
         assert_eq!(std::fs::read_to_string(world.dir.path().join("settings/settings.json")).unwrap(), broken);
-        assert_eq!(world.app().keep_time(&last_attempt), Some(60), "it looks again, for it may be corrected");
+        assert_eq!(world.app().keep_time(&last_attempt, false), Some(60), "it looks again, for it may be corrected");
         edit_settings(&world, |text| text.replace(r#""D:\Wallpapers""#, "null"));
         assert_eq!(world.app().settings().collections.len(), 1);
     }

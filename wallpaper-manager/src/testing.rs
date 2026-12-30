@@ -200,6 +200,8 @@ pub struct FakeSystem {
     pub monitors: Mutex<Vec<Monitor>>,
     /// What is on the monitors, by their ids.
     pub screens: Mutex<HashMap<String, PathBuf>>,
+    /// What was last meant for all of them.
+    pub common: Mutex<Option<PathBuf>>,
     pub clock: AtomicU64,
     /// Images whose name contains one of these can't be displayed.
     pub broken: Mutex<Vec<String>>,
@@ -210,7 +212,11 @@ pub struct FakeSystem {
 
 impl System for FakeSystem {
     fn monitors(&self) -> Vec<Monitor> {
-        self.monitors.lock().unwrap().clone()
+        let mut monitors = self.monitors.lock().unwrap().clone();
+        for monitor in &mut monitors {
+            monitor.shows = self.screens.lock().unwrap().get(&monitor.id).cloned().unwrap_or_default();
+        }
+        monitors
     }
     fn set_wallpaper(&self, image: &Path, mode: Mode, only: Option<&Monitor>) -> Result<()> {
         assert!(
@@ -222,6 +228,9 @@ impl System for FakeSystem {
             return Err(Error::new("Windows can't show this image."));
         }
         assert!(only.is_none() || mode != Mode::Span, "Windows would show it on all of them");
+        if only.is_none() {
+            *self.common.lock().unwrap() = Some(image.into());
+        }
         for monitor in self.monitors().iter().filter(|monitor| only.is_none_or(|only| only.id == monitor.id)) {
             self.screens.lock().unwrap().insert(monitor.id.clone(), image.into());
         }
@@ -314,18 +323,25 @@ impl World {
     }
 
     /// Plugs in monitors, from left to right, and unplugs all others. Like Windows Server, this
-    /// one doesn't remember what was on a monitor that comes back.
+    /// one doesn't remember what was on a monitor that comes back, and shows there what is on one
+    /// that has stayed, or else what was meant for all.
     pub fn connect(&self, monitors: &[(&str, u32, u32)]) {
         let (mut list, mut left) = (Vec::new(), 0);
         for (id, width, height) in monitors {
-            list.push(Monitor { id: id.to_string(), left, top: 0, size: Size { width: *width, height: *height } });
+            let size = Size { width: *width, height: *height };
+            list.push(Monitor { id: id.to_string(), left, top: 0, size, shows: PathBuf::new() });
             left += width.cast_signed();
         }
         let before = std::mem::replace(&mut *self.system.monitors.lock().unwrap(), list.clone());
         let mut screens = self.system.screens.lock().unwrap();
-        let usual = before.iter().chain(&list).find_map(|monitor| screens.get(&monitor.id).cloned());
+        let stays = |monitor: &&Monitor| list.iter().any(|other| other.id == monitor.id);
+        let of_another = before.iter().filter(stays).find_map(|monitor| screens.get(&monitor.id).cloned());
+        let common = self.system.common.lock().unwrap().clone();
         for new in list.iter().filter(|monitor| before.iter().all(|other| other.id != monitor.id)) {
-            screens.insert(new.id.clone(), usual.clone().unwrap_or_else(|| "none".into()));
+            let known = screens.contains_key(&new.id);
+            let shows =
+                if known { of_another.clone().or(common.clone()) } else { common.clone().or(of_another.clone()) };
+            screens.insert(new.id.clone(), shows.unwrap_or_else(|| "none".into()));
         }
     }
 
