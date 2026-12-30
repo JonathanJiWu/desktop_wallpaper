@@ -67,7 +67,7 @@ function Test-Repository([string] $Link, [string] $Picture) {
         } 60
         Check "Preview in $([int] $watch.Elapsed.TotalSeconds) s: $([Ui]::Text($dialog, $ids.Summary))" ($listed -and $loaded)
         Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
-        $process = Get-Process WallpaperManager | Sort-Object StartTime | Select-Object -Last 1
+        $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
         Note ('Memory of the window after the preview: {0:n1} MB private, at most {1:n1} MB' -f ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
         [Ui]::Close($dialog)
         [Ui]::Close($window)

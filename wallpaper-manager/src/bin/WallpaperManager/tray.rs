@@ -43,9 +43,12 @@ struct Tray {
     last_attempt: Cell<u64>,
     /// How many more times to make sure that every monitor has the right wallpaper.
     looks: Cell<u32>,
-    /// Set while something is done that changes the wallpaper. Windows may deliver messages in the
-    /// middle of that. Acting on them would mean waiting for a lock that this thread holds itself.
+    /// Set while something is done that has to do with the desktop. Windows may deliver messages in
+    /// the middle of that. Acting on them could mean waiting for a lock that this thread holds
+    /// itself.
     busy: Cell<bool>,
+    /// Set if there were any.
+    missed: Cell<bool>,
 }
 
 pub fn run(app: &'static App<'static>) -> Result<()> {
@@ -65,6 +68,7 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         last_attempt: Cell::new(0),
         looks: Cell::new(LOOKS),
         busy: Cell::new(false),
+        missed: Cell::new(false),
     };
     ui::set_handler(window, &tray);
     tray.update_icon(NIM_ADD);
@@ -106,12 +110,17 @@ impl Handler for Tray {
 }
 
 impl Tray {
-    /// Does something unless something else is being done. Nothing gets lost that way: every
-    /// change is announced, which leads to another look at the clock.
+    /// Does something unless something else is being done. In that case, there will be another look
+    /// at the clock and the settings afterwards.
     fn alone(&self, action: impl FnOnce()) {
-        if !self.busy.replace(true) {
-            action();
-            self.busy.set(false);
+        if self.busy.replace(true) {
+            return self.missed.set(true);
+        }
+        action();
+        self.busy.set(false);
+        if self.missed.take() {
+            // SAFETY: a message without pointers to our own window.
+            let _ = unsafe { PostMessageW(Some(self.window), CHANGED, WPARAM(0), LPARAM(0)) };
         }
     }
 

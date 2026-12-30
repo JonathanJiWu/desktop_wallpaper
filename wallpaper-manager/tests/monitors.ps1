@@ -228,9 +228,10 @@ try {
     $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8096'
     $download = Start-Process $program 'add octo/mixed' -PassThru -WindowStyle Hidden
     $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8098'
-    $wrong = while (-not $download.HasExited) { $told = @(Get-Told); if ($told[0] -notlike 'wide/*' -or $told[1] -notlike 'tall/*') { "$told" } }
-    Check-Monitors 'During the first download, too, they get what suits them' 'wide', 'tall' { -not $wrong }
-    if ($wrong) { Note "Seen meanwhile: $(@($wrong | Select-Object -Unique) -join '; ')" }
+    # A monitor may be without a wallpaper of ours for a moment, but it must not have one that is wrong.
+    $meanwhile = @(while (-not $download.HasExited) { @(Get-Told) -join ' and ' }) | Select-Object -Unique
+    Check 'During the first download, no monitor gets what does not suit it' (-not ($meanwhile -match '^tall|wide\S*$')) "$($meanwhile -join '; ')"
+    Check-Monitors 'After it, both have what suits them' 'wide', 'tall'
     $before = $seen
 
     # On the other side, and turned while the slideshow wasn't running
