@@ -129,6 +129,8 @@ enum Update {
         important: bool,
         /// Whether images have been downloaded, possibly in place of others.
         news: bool,
+        /// The link that has been added, if that was it.
+        added: Option<String>,
     },
 }
 
@@ -213,19 +215,22 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
             let text = format!("{name}: {}", text::report(&report, app.settings().limit_mb));
             if report.error.is_some() { Err(Error::new(text)) } else { Ok(text) }
         };
+        let mut added = None;
         let result = if cancel.load(Ordering::Relaxed) {
             Err(Error::Cancelled)
         } else {
             tell(Update::Progress(format!("Looking at {name}...")));
             match job {
                 Job::Add((link, known)) => {
-                    app.add(&link, known, &on_event, cancel).and_then(|(_, result)| report(result))
+                    let result = app.add(&link, known, &on_event, cancel);
+                    added = result.is_ok().then_some(link);
+                    result.and_then(|(_, result)| report(result))
                 }
                 Job::Refresh(collection) => app.refresh(&collection, &on_event, cancel).and_then(report),
                 Job::Move(folder) => app.set_folder(&folder).map(|()| format!("Wallpapers are now kept in {name}")),
             }
         };
-        tell(Update::Done { result, important, news: news.get() });
+        tell(Update::Done { result, important, news: news.get(), added });
     }
 }
 
@@ -827,7 +832,11 @@ impl Main {
                     }
                 }
                 Update::Progress(text) => progress = Some(text),
-                Update::Done { result, important, news } => {
+                Update::Done { result, important, news, added } => {
+                    // There is no need to offer it again.
+                    if added.is_some_and(|link| link == *self.last_link.borrow()) {
+                        self.last_link.borrow_mut().clear();
+                    }
                     self.pending.set(self.pending.get() - 1);
                     if self.pending.get() == 0 {
                         self.cancel.store(false, Ordering::Relaxed);

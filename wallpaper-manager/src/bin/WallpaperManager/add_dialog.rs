@@ -1,7 +1,7 @@
 //! Asks for a repository. Helps to find one on GitHub and shows what is in it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,14 +51,16 @@ const SUMMARY: i32 = 206;
 const ABOUT: i32 = 207;
 const PREVIEWS: i32 = 208;
 
-/// The size of the pictures, in units of 1/96 inch.
+/// The size of the pictures, and the widths of the columns with the repositories, their stars and
+/// their size, in units of 1/96 inch.
 const PICTURE: (i32, i32) = (176, 99);
+const COLUMNS: [i32; 3] = [212, 54, 62];
 
 enum News {
     /// The results of the search with this number.
     Found(u32, Result<Vec<Repo>, Error>),
-    /// What the repository with this number has.
-    Preview(u32, Result<Preview, Error>),
+    /// What the repository with this link has.
+    Preview(String, Result<Preview, Error>),
     Thumbnail(Thumbnail),
 }
 
@@ -68,10 +70,13 @@ pub type Answer = (String, Option<Listing>);
 struct Dialog {
     app: &'static App<'static>,
     window: HWND,
+    dpi: Cell<u32>,
+    fonts: RefCell<Fonts>,
     news: Receiver<News>,
     tell: Arc<dyn Fn(News) + Send + Sync>,
     /// The number of the latest search; the results of earlier ones don't matter.
     search: Cell<u32>,
+    search_failed: Cell<bool>,
     repos: RefCell<Vec<Repo>>,
     /// The length of the text in the text box. If it changes by one, someone is typing.
     length: Cell<usize>,
@@ -79,9 +84,12 @@ struct Dialog {
     source: RefCell<Option<Source>>,
     /// Goes up with every other one. What is being loaded for earlier ones isn't needed any more.
     turn: Arc<AtomicU32>,
+    /// Why it can't be shown, or one of its pictures.
     problem: RefCell<Option<Error>>,
-    /// What is known about repositories, by their links, so that GitHub is asked only once.
+    /// What is known about repositories, by their links, and which ones GitHub has been asked
+    /// about, so that it is asked only once.
     previews: RefCell<HashMap<String, Rc<Preview>>>,
+    asked: RefCell<HashSet<String>>,
     thumbnails: Thumbnails,
     thumbnails_wanted: Cell<bool>,
     answer: RefCell<Option<Answer>>,
@@ -101,18 +109,24 @@ pub fn ask(owner: HWND, app: &'static App<'static>, link: &str) -> Option<Answer
         let _ = unsafe { PostMessageW(Some(HWND(address as *mut _)), NEWS, WPARAM(0), LPARAM(0)) };
     });
     let deliver = tell.clone();
+    // SAFETY: plain query.
+    let dpi = unsafe { GetDpiForWindow(owner) };
     let dialog = Dialog {
         app,
         window,
+        dpi: Cell::new(dpi),
+        fonts: RefCell::new(Fonts::new(dpi)),
         news,
         tell,
         search: Cell::new(0),
+        search_failed: Cell::new(false),
         repos: RefCell::default(),
         length: Cell::new(0),
         source: RefCell::default(),
         turn: Arc::default(),
         problem: RefCell::default(),
         previews: RefCell::default(),
+        asked: RefCell::default(),
         // As many as download a collection.
         thumbnails: Thumbnails::new(4, move |thumbnail| deliver(News::Thumbnail(thumbnail))),
         thumbnails_wanted: Cell::new(false),
@@ -121,11 +135,14 @@ pub fn ask(owner: HWND, app: &'static App<'static>, link: &str) -> Option<Answer
     };
     // SAFETY: the owner outlives this function, which also ends the dialog.
     unsafe {
-        let dpi = GetDpiForWindow(owner);
-        dialog.create_controls(link);
-        dialog.arrange_controls(owner, dpi);
-        let fonts = Fonts::new(dpi);
-        fonts.apply(window, &[SUMMARY]);
+        dialog.create_controls();
+        dialog.find_place(owner);
+        dialog.dress();
+        dialog.layout();
+        // Only now does the text box have its size. Before that, it would show the end of the text.
+        set_text(dialog.item(LINK), link);
+        send(dialog.item(LINK), EM_SETSEL, 0, -1);
+        dialog.enable_buttons();
         ui::set_handler(window, &dialog);
         dialog.start_search("");
         dialog.look();
@@ -166,6 +183,16 @@ impl Handler for Dialog {
             WM_TIMER => self.look(),
             NEWS => self.take_news(),
             LOAD_THUMBNAILS => self.load_thumbnails(),
+            WM_DPICHANGED => {
+                self.dpi.set(wparam.0 as u32 & 0xFFFF);
+                self.dress();
+                // SAFETY: the message suggests a new place for the window.
+                unsafe {
+                    let RECT { left, top, right, bottom } = *(lparam.0 as *const RECT);
+                    let _ = MoveWindow(self.window, left, top, right - left, bottom - top, true);
+                }
+                self.layout();
+            }
             WM_CLOSE => self.done.set(true),
             _ => return None,
         }
@@ -174,13 +201,12 @@ impl Handler for Dialog {
 }
 
 impl Dialog {
-    fn create_controls(&self, link: &str) {
+    fn create_controls(&self) {
         const STATIC: PCWSTR = w!("Static");
         const BUTTON: PCWSTR = w!("Button");
         const LIST: PCWSTR = w!("SysListView32");
         let none = PCWSTR::null();
         let tab = WS_TABSTOP.0;
-        let line = SS_ENDELLIPSIS.0 | SS_NOPREFIX.0;
         let list = tab | WS_BORDER.0 | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
         let explanation = w!("&Link of a GitHub repository or of a folder in it, or words to search for:");
         // In the order of the Tab key. A label right before a list also names it for screen
@@ -189,10 +215,10 @@ impl Dialog {
             (LABEL, STATIC, explanation, 0),
             (LINK, w!("Edit"), none, tab | WS_BORDER.0 | ES_AUTOHSCROLL as u32),
             (SEARCH, BUTTON, w!("&Search"), tab),
-            (RESULTS_LABEL, STATIC, none, line),
+            (RESULTS_LABEL, STATIC, none, SS_NOPREFIX.0),
             (RESULTS, LIST, none, list | LVS_REPORT | LVS_NOSORTHEADER),
             (ABOUT, STATIC, none, SS_NOPREFIX.0),
-            (SUMMARY, STATIC, none, line),
+            (SUMMARY, STATIC, none, SS_ENDELLIPSIS.0 | SS_NOPREFIX.0),
             (PREVIEWS, LIST, none, list | LVS_ICON | LVS_AUTOARRANGE | LVS_OWNERDATA),
             (VISIT, BUTTON, w!("&View on GitHub"), tab),
             (ADD, BUTTON, w!("&Add"), tab | BS_DEFPUSHBUTTON as u32),
@@ -200,9 +226,6 @@ impl Dialog {
         ] {
             ui::add_control(self.window, id, class, text, style);
         }
-        set_text(self.item(LINK), link);
-        send(self.item(LINK), EM_SETSEL, 0, -1);
-        self.enable_buttons();
 
         for (list, extra) in [(RESULTS, LVS_EX_FULLROWSELECT), (PREVIEWS, LVS_EX_INFOTIP | LVS_EX_HIDELABELS)] {
             let (list, style) = (self.item(list), extra | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
@@ -210,40 +233,73 @@ impl Dialog {
             // SAFETY: gives the list the look it has in Explorer.
             let _ = unsafe { SetWindowTheme(list, w!("Explorer"), PCWSTR::null()) };
         }
+        let results = self.item(RESULTS);
+        for (index, (title, format)) in
+            [(w!("Repository"), LVCFMT_LEFT), (w!("Stars"), LVCFMT_RIGHT), (w!("Size"), LVCFMT_RIGHT)]
+                .into_iter()
+                .enumerate()
+        {
+            ui::list_add_column(results, index, format, title);
+        }
     }
 
-    /// Gives the dialog and everything in it a size and a place, all within the screen.
-    fn arrange_controls(&self, owner: HWND, dpi: u32) {
-        let scaled = |length: i32| length * dpi as i32 / 96;
+    fn scaled(&self, length: i32) -> i32 {
+        length * self.dpi.get() as i32 / 96
+    }
+
+    /// Puts the dialog over its owner, all within the screen.
+    fn find_place(&self, owner: HWND) {
         let RECT { left, top, right, bottom } = ui::monitor_of(owner).rcWork;
-        let (mut frame, mut over) = (RECT::default(), RECT::default());
+        let mut size = RECT { right: self.scaled(968), bottom: self.scaled(486), ..Default::default() };
+        let mut over = RECT::default();
         // SAFETY: plain calls with our own windows.
         unsafe {
             let style = WINDOW_STYLE(GetWindowLongPtrW(self.window, GWL_STYLE) as u32);
-            let _ = AdjustWindowRectExForDpi(&mut frame, style, false, Default::default(), dpi);
+            let _ = AdjustWindowRectExForDpi(&mut size, style, false, Default::default(), self.dpi.get());
             let _ = GetWindowRect(owner, &mut over);
         }
-        let (more_width, more_height) = (frame.right - frame.left, frame.bottom - frame.top);
-        let width = (scaled(968) + more_width).min(right - left);
-        let height = (scaled(486) + more_height).min(bottom - top);
-        // Over the owner, if it isn't too close to an edge.
+        let (width, height) = ((size.right - size.left).min(right - left), (size.bottom - size.top).min(bottom - top));
         let x = ((over.left + over.right - width) / 2).min(right - width).max(left);
         let y = ((over.top + over.bottom - height) / 2).min(bottom - height).max(top);
         // SAFETY: as above.
         let _ = unsafe { MoveWindow(self.window, x, y, width, height, false) };
+    }
 
+    /// Fonts, columns and pictures of the right size for the screen the dialog is on.
+    fn dress(&self) {
+        let fonts = Fonts::new(self.dpi.get());
+        fonts.apply(self.window, &[SUMMARY]);
+        drop(self.fonts.replace(fonts));
+        for (column, width) in COLUMNS.into_iter().enumerate() {
+            send(self.item(RESULTS), LVM_SETCOLUMNWIDTH, column, self.scaled(width) as isize);
+        }
+        let (width, height) = (self.scaled(PICTURE.0), self.scaled(PICTURE.1));
+        let images = self.thumbnails.resize(width, height);
+        let old = send(self.item(PREVIEWS), LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images.0);
+        // SAFETY: nobody uses the old list any more.
+        let _ = unsafe { ImageList_Destroy(Some(HIMAGELIST(old))) };
+        let (x, y) = (width + self.scaled(8), height + self.scaled(8));
+        send(self.item(PREVIEWS), LVM_SETICONSPACING, 0, (y << 16 | x) as isize);
+    }
+
+    fn layout(&self) {
+        let mut area = RECT::default();
+        // SAFETY: plain query.
+        let _ = unsafe { GetClientRect(self.window, &mut area) };
         // From here on in units of 1/96 inch, whatever the screen.
-        let units = |pixels: i32| pixels * 96 / dpi as i32;
-        let (width, height) = (units(width - more_width), units(height - more_height));
+        let units = |pixels: i32| pixels * 96 / self.dpi.get() as i32;
+        let (width, height) = (units(area.right), units(area.bottom));
         let buttons = height - 12 - 26;
         let list_height = buttons - 10 - 94;
         let x = 12 + 352 + 12;
         let rest = width - x - 12;
+        // What goes wrong takes more words.
+        let label = if self.search_failed.get() { (62, 32) } else { (72, 18) };
         for (id, x, y, w, h) in [
             (LABEL, 12, 12, width - 24, 18),
             (LINK, 12, 34, width - 24 - 94, 24),
             (SEARCH, width - 98, 33, 86, 26),
-            (RESULTS_LABEL, 12, 72, 352, 18),
+            (RESULTS_LABEL, 12, label.0, 352, label.1),
             (RESULTS, 12, 94, 352, list_height),
             (SUMMARY, x, 72, rest, 18),
             (PREVIEWS, x, 94, rest, list_height - 38),
@@ -252,22 +308,12 @@ impl Dialog {
             (ADD, width - 192, buttons, 86, 26),
             (CANCEL, width - 98, buttons, 86, 26),
         ] {
+            let (x, y, w, h) = (self.scaled(x), self.scaled(y), self.scaled(w), self.scaled(h));
+            // Without copying pixels that may already belong to another control.
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
             // SAFETY: moves one of our controls.
-            let _ = unsafe { MoveWindow(self.item(id), scaled(x), scaled(y), scaled(w), scaled(h), false) };
+            let _ = unsafe { SetWindowPos(self.item(id), None, x, y, w, h, flags) };
         }
-
-        let results = self.item(RESULTS);
-        let columns =
-            [(w!("Repository"), LVCFMT_LEFT, 212), (w!("Stars"), LVCFMT_RIGHT, 54), (w!("Size"), LVCFMT_RIGHT, 62)];
-        for (index, (title, format, width)) in columns.into_iter().enumerate() {
-            ui::list_add_column(results, index, format, title);
-            send(results, LVM_SETCOLUMNWIDTH, index, scaled(width) as isize);
-        }
-        let (width, height) = (scaled(PICTURE.0), scaled(PICTURE.1));
-        let images = self.thumbnails.resize(width, height);
-        send(self.item(PREVIEWS), LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images.0);
-        let (x, y) = (width + scaled(8), height + scaled(8));
-        send(self.item(PREVIEWS), LVM_SETICONSPACING, 0, (y << 16 | x) as isize);
     }
 
     fn item(&self, id: i32) -> HWND {
@@ -286,9 +332,7 @@ impl Dialog {
                 self.enable_buttons();
                 let length = text_of(self.item(LINK)).chars().count();
                 let is_typing = self.length.replace(length).abs_diff(length) == 1;
-                let pause = if is_typing { WHILE_TYPING } else { AFTER_SELECTING };
-                // SAFETY: a timer of our own window.
-                unsafe { SetTimer(Some(self.window), PAUSE, pause, None) };
+                self.look_after(if is_typing { WHILE_TYPING } else { AFTER_SELECTING });
             }
             (ADD, BN_CLICKED) => self.add_or_search(),
             (SEARCH, BN_CLICKED) => self.start_search(&text_of(self.item(LINK))),
@@ -308,6 +352,8 @@ impl Dialog {
         match (header.idFrom as i32, header.code) {
             (RESULTS, LVN_ITEMCHANGED) => self.take_selected(),
             (RESULTS, LVN_ITEMACTIVATE) => self.command(ADD, BN_CLICKED),
+            // Perhaps to try again what didn't work.
+            (RESULTS, NM_CLICK) => self.look_after(AFTER_SELECTING),
             (PREVIEWS, LVN_GETDISPINFOW) => {
                 self.describe_item(unsafe { &mut (*(lparam.0 as *mut NMLVDISPINFOW)).item })
             }
@@ -320,6 +366,11 @@ impl Dialog {
             }
             _ => {}
         }
+    }
+
+    fn look_after(&self, milliseconds: u32) {
+        // SAFETY: a timer of our own window.
+        unsafe { SetTimer(Some(self.window), PAUSE, milliseconds, None) };
     }
 
     fn add_or_search(&self) {
@@ -353,12 +404,11 @@ impl Dialog {
         while let Ok(news) = self.news.try_recv() {
             match news {
                 News::Found(number, result) if number == self.search.get() => self.show_results(result),
-                News::Preview(turn, result) => {
-                    let is_current = turn == self.turn.load(Ordering::Relaxed);
+                News::Preview(link, result) => {
+                    self.asked.borrow_mut().remove(&link);
+                    let is_current = self.source.borrow().as_ref().is_some_and(|source| source.url() == link);
                     match result {
-                        Ok(preview) => {
-                            _ = self.previews.borrow_mut().insert(preview.source.url(), Rc::new(preview));
-                        }
+                        Ok(preview) => _ = self.previews.borrow_mut().insert(link, Rc::new(preview)),
                         Err(error) if is_current => *self.problem.borrow_mut() = Some(error),
                         Err(_) => {}
                     }
@@ -367,11 +417,13 @@ impl Dialog {
                     }
                 }
                 News::Thumbnail(thumbnail) => {
-                    let name = thumbnail.name.clone();
-                    if self.thumbnails.store(thumbnail)
-                        && let Some(preview) = self.preview()
-                        && let Some(index) = preview.images.iter().position(|image| image.sha == name)
-                    {
+                    let Some(preview) = self.preview() else { continue };
+                    let index = preview.images.iter().position(|image| image.sha == thumbnail.name);
+                    if let (Some(_), Some(problem)) = (index, thumbnail.problem()) {
+                        *self.problem.borrow_mut() = Some(problem.clone());
+                        self.show_texts();
+                    }
+                    if let (true, Some(index)) = (self.thumbnails.store(thumbnail), index) {
                         send(self.item(PREVIEWS), LVM_REDRAWITEMS, index, index as isize);
                     }
                 }
@@ -381,11 +433,15 @@ impl Dialog {
     }
 
     fn show_results(&self, result: Result<Vec<Repo>, Error>) {
+        let failed = result.is_err();
         let (repos, message) = match result {
             Ok(repos) if repos.is_empty() => (repos, "Nothing was found. Try other words.".into()),
             Ok(repos) => (repos, "Public wallpaper repositories, most popular first:".into()),
-            Err(error) => (Vec::new(), error.to_string()),
+            Err(ref error) => (Vec::new(), error.to_string()),
         };
+        if self.search_failed.replace(failed) != failed {
+            self.layout();
+        }
         set_text(self.item(RESULTS_LABEL), &message);
         let list = self.item(RESULTS);
         self.repos.borrow_mut().clear();
@@ -412,17 +468,19 @@ impl Dialog {
         // SAFETY: a timer of our own window.
         let _ = unsafe { KillTimer(Some(self.window), PAUSE) };
         let source = self.wanted();
-        if source == *self.source.borrow() {
+        if source == *self.source.borrow() && self.problem.borrow().is_none() {
             return;
         }
-        let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
+        self.turn.fetch_add(1, Ordering::Relaxed);
         *self.source.borrow_mut() = source.clone();
         *self.problem.borrow_mut() = None;
-        self.thumbnails.show(Vec::new());
-        self.thumbnails.retry();
+        self.thumbnails.restart();
         if let (Some(source), None) = (source, self.preview()) {
-            let (app, tell) = (self.app, self.tell.clone());
-            thread::spawn(move || tell(News::Preview(turn, app.preview(&source))));
+            let link = source.url();
+            if self.asked.borrow_mut().insert(link.clone()) {
+                let (app, tell) = (self.app, self.tell.clone());
+                thread::spawn(move || tell(News::Preview(link, app.preview(&source))));
+            }
         }
         self.show_preview();
     }
@@ -438,28 +496,8 @@ impl Dialog {
     }
 
     fn show_preview(&self) {
-        let (source, preview, problem) = (self.source.borrow().clone(), self.preview(), self.problem.borrow().clone());
-        let (summary, about) = match (source, &preview, problem) {
-            (None, ..) => ("Select a repository to see its wallpapers".into(), String::new()),
-            (Some(source), Some(preview), _) => {
-                let (settings, name) = (self.app.settings(), source.name());
-                let is_there = |collection: &Collection| collection.name().eq_ignore_ascii_case(&name);
-                let about = if settings.collections.iter().any(is_there) {
-                    "This is one of your collections already.".into()
-                } else {
-                    let name = format!("{}/{}", source.owner, source.repo);
-                    let repos = self.repos.borrow();
-                    let repo = repos.iter().find(|repo| repo.name.eq_ignore_ascii_case(&name));
-                    repo.map(|repo| repo.about.clone()).unwrap_or_default()
-                };
-                (format!("{name}: {}", preview.summary(settings.limit_mb)), about)
-            }
-            (Some(source), None, Some(problem)) => (format!("No preview of {}", source.name()), problem.to_string()),
-            (Some(source), None, None) => (format!("Looking at {}...", source.name()), String::new()),
-        };
-        set_text(self.item(SUMMARY), &summary);
-        set_text(self.item(ABOUT), &about);
-        let (list, count) = (self.item(PREVIEWS), preview.map_or(0, |preview| preview.images.len()));
+        self.show_texts();
+        let (list, count) = (self.item(PREVIEWS), self.preview().map_or(0, |preview| preview.images.len()));
         // Windows is done after the first message. Wine has to be told to arrange the pictures and
         // to look again.
         send(list, LVM_SETITEMCOUNT, count, 0);
@@ -468,6 +506,36 @@ impl Dialog {
         send(list, LVM_ENSUREVISIBLE, 0, 0);
         // SAFETY: one of our controls.
         let _ = unsafe { InvalidateRect(Some(list), None, true) };
+    }
+
+    /// Says what is shown, or why nothing is.
+    fn show_texts(&self) {
+        let (source, preview) = (self.source.borrow().clone(), self.preview());
+        let problem = self.problem.borrow().as_ref().map(Error::to_string);
+        let (summary, about) = match (source, preview, problem) {
+            (None, ..) => ("Select a repository to see its wallpapers".into(), String::new()),
+            (Some(source), Some(preview), problem) => {
+                let summary = preview.summary(self.app.settings().limit_mb);
+                let about = problem.map(|problem| format!("Some pictures are missing. {problem}"));
+                (format!("{}: {summary}", source.name()), about.unwrap_or_else(|| self.about(&source)))
+            }
+            (Some(source), None, Some(problem)) => (format!("No preview of {}", source.name()), problem),
+            (Some(source), None, None) => (format!("Looking at {}...", source.name()), String::new()),
+        };
+        set_text(self.item(SUMMARY), &summary);
+        set_text(self.item(ABOUT), &about);
+    }
+
+    /// What else there is to say about a repository.
+    fn about(&self, source: &Source) -> String {
+        let is_there = |collection: &Collection| collection.name().eq_ignore_ascii_case(&source.name());
+        if self.app.settings().collections.iter().any(is_there) {
+            return "This is one of your collections already.".into();
+        }
+        let name = format!("{}/{}", source.owner, source.repo);
+        let repos = self.repos.borrow();
+        let repo = repos.iter().find(|repo| repo.name.eq_ignore_ascii_case(&name));
+        repo.map(|repo| repo.about.clone()).unwrap_or_default()
     }
 
     /// Tells the list what to show for one image.

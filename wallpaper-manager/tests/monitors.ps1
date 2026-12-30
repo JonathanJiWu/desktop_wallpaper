@@ -126,8 +126,9 @@ function Check-Monitors([string] $What, [string[]] $Folders, [scriptblock] $And 
     $isRight = {
         $script:seen = @(Get-Seen)
         $script:told = @(Get-Told)
-        $wrong = 0..($Folders.Count - 1) | Where-Object { $seen[$_] -notlike "$($Folders[$_])/*" }
-        $seen.Count -eq $Folders.Count -and -not $wrong -and "$seen" -eq "$told" -and
+        # One that is wrong can have the number 0, which PowerShell takes for no.
+        $wrong = @(0..($Folders.Count - 1) | Where-Object { $seen[$_] -notlike "$($Folders[$_])/*" })
+        $seen.Count -eq $Folders.Count -and $wrong.Count -eq 0 -and "$seen" -eq "$told" -and
             @($seen | Sort-Object -Unique).Count -eq $seen.Count -and (& $And)
     }
     # GitHub's machine with Windows 11 opens a terminal with wsl now and then, which covers a lot.

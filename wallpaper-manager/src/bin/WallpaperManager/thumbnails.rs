@@ -17,11 +17,16 @@ use wallpaper_manager::{Error, picture};
 /// Gets the content of an image file, wherever it is. Runs on another thread.
 pub type Reader = Box<dyn FnOnce() -> wallpaper_manager::Result<Vec<u8>> + Send>;
 
+/// Gets the finished thumbnails, on other threads.
+type Deliver = Arc<dyn Fn(Thumbnail) + Send + Sync>;
+
 pub struct Thumbnails {
     images: Cell<HIMAGELIST>,
     size: Cell<(i32, i32)>,
     cache: RefCell<Cache>,
-    queue: Arc<Queue>,
+    workers: usize,
+    deliver: Deliver,
+    queue: RefCell<Arc<Queue>>,
 }
 
 /// Which picture is where in the image list. Place 0 is the placeholder.
@@ -30,12 +35,14 @@ struct Cache {
     places: HashMap<String, usize>,
     names: Vec<Option<String>>,
     visible: HashSet<String>,
-    broken: HashSet<String>,
+    /// Those that couldn't be loaded, and whether there is hope that they can be later.
+    broken: HashMap<String, bool>,
     hand: usize,
 }
 
 #[derive(Default)]
 struct Queue {
+    number: u32,
     work: Mutex<Work>,
     changed: Condvar,
 }
@@ -59,24 +66,63 @@ pub struct Thumbnail {
     size: (i32, i32),
     /// Blue, green, red and opacity of every pixel.
     pixels: wallpaper_manager::Result<Vec<u8>>,
+    /// The number of the queue it comes from.
+    origin: u32,
+}
+
+impl Thumbnail {
+    /// Why it couldn't be loaded.
+    pub fn problem(&self) -> Option<&Error> {
+        self.pixels.as_ref().err().filter(|error| **error != Error::Cancelled)
+    }
+}
+
+impl Queue {
+    /// Creates a queue with its own workers.
+    fn start(number: u32, workers: usize, deliver: &Deliver) -> Arc<Queue> {
+        let queue = Arc::new(Queue { number, ..Queue::default() });
+        for _ in 0..workers {
+            let (queue, deliver) = (queue.clone(), deliver.clone());
+            thread::spawn(move || work(&queue, &*deliver));
+        }
+        queue
+    }
+
+    /// Lets the workers go when they are done with what they are doing.
+    fn close(&self) {
+        self.work.lock().unwrap().closed = true;
+        self.changed.notify_all();
+    }
 }
 
 impl Drop for Thumbnails {
     fn drop(&mut self) {
-        self.queue.work.lock().unwrap().closed = true;
-        self.queue.changed.notify_all();
+        self.queue.borrow().close();
     }
 }
 
 impl Thumbnails {
     /// `deliver` is called from other threads, of which there are `workers`.
-    pub fn new(workers: usize, deliver: impl Fn(Thumbnail) + Clone + Send + 'static) -> Self {
-        let queue = Arc::new(Queue::default());
-        for _ in 0..workers {
-            let (queue, deliver) = (queue.clone(), deliver.clone());
-            thread::spawn(move || work(&queue, deliver));
+    pub fn new(workers: usize, deliver: impl Fn(Thumbnail) + Send + Sync + 'static) -> Self {
+        let deliver: Deliver = Arc::new(deliver);
+        let queue = RefCell::new(Queue::start(0, workers, &deliver));
+        Thumbnails {
+            images: Cell::default(),
+            size: Cell::default(),
+            cache: RefCell::default(),
+            workers,
+            deliver,
+            queue,
         }
-        Thumbnails { images: Cell::default(), size: Cell::default(), cache: RefCell::default(), queue }
+    }
+
+    /// Forgets what is still wanted and what has failed, for something else will be shown. The new
+    /// workers don't have to wait for the old ones, who may be stuck with a server that doesn't
+    /// answer.
+    pub fn restart(&self) {
+        let number = self.queue.borrow().number + 1;
+        self.queue.replace(Queue::start(number, self.workers, &self.deliver)).close();
+        self.cache.borrow_mut().broken.clear();
     }
 
     /// Starts over with thumbnails of another size. The caller owns the returned image list.
@@ -103,7 +149,7 @@ impl Thumbnails {
     /// Where a thumbnail is in the image list. None while it isn't there yet.
     pub fn place(&self, name: &str) -> Option<i32> {
         let cache = self.cache.borrow();
-        let placeholder = cache.broken.contains(name).then_some(0);
+        let placeholder = cache.broken.contains_key(name).then_some(0);
         cache.places.get(name).map(|place| *place as i32).or(placeholder)
     }
 
@@ -118,35 +164,43 @@ impl Thumbnails {
             // SAFETY: the list exists since `resize`.
             let _ = unsafe { ImageList_SetImageCount(self.images.get(), count as u32) };
         }
-        let mut work = self.queue.work.lock().unwrap();
+        let Cache { visible: now_visible, broken, .. } = &mut *cache;
+        broken.retain(|name, there_is_hope| !*there_is_hope || now_visible.contains(name));
+        let queue = self.queue.borrow();
+        let mut work = queue.work.lock().unwrap();
         let is_missing = |name: &String| {
-            !cache.places.contains_key(name) && !cache.broken.contains(name) && !work.under_way.contains(name)
+            !cache.places.contains_key(name) && !cache.broken.contains_key(name) && !work.under_way.contains(name)
         };
         let missing = visible.into_iter().filter(|(name, _)| is_missing(name));
         let mut wanted: Vec<_> = missing.map(|(name, read)| Request { name, read, size: self.size.get() }).collect();
         wanted.reverse(); // The workers take them from the end.
         work.wanted = wanted;
-        self.queue.changed.notify_all();
-    }
-
-    /// Lets those be loaded again that failed, for example without a connection.
-    pub fn retry(&self) {
-        self.cache.borrow_mut().broken.clear();
+        queue.changed.notify_all();
     }
 
     /// Takes in a loaded thumbnail. False if there is nothing new to be seen.
     pub fn store(&self, thumbnail: Thumbnail) -> bool {
-        self.queue.work.lock().unwrap().under_way.remove(&thumbnail.name);
+        let queue = self.queue.borrow();
+        let is_current = thumbnail.origin == queue.number;
+        if is_current {
+            queue.work.lock().unwrap().under_way.remove(&thumbnail.name);
+        }
         let mut cache = self.cache.borrow_mut();
-        if thumbnail.size != self.size.get() || cache.places.contains_key(&thumbnail.name) {
+        if thumbnail.size != self.size.get() {
+            // The size has changed meanwhile. Painting it will show that it is missing.
+            return is_current;
+        }
+        if cache.places.contains_key(&thumbnail.name) {
             return false;
         }
         let pixels = match thumbnail.pixels {
             Ok(pixels) => pixels,
+            Err(_) if !is_current => return false,
             // It may be wanted again by now. If so, painting it will show that it is missing.
             Err(Error::Cancelled) => return true,
-            Err(_) => {
-                cache.broken.insert(thumbnail.name);
+            Err(error) => {
+                let there_is_hope = matches!(error, Error::Offline(_) | Error::RateLimited { .. });
+                cache.broken.insert(thumbnail.name, there_is_hope);
                 return false;
             }
         };
@@ -194,7 +248,7 @@ impl Thumbnails {
     }
 }
 
-fn work(queue: &Queue, deliver: impl Fn(Thumbnail)) {
+fn work(queue: &Queue, deliver: &dyn Fn(Thumbnail)) {
     let _com = Com::new();
     // SAFETY: COM is initialised on this thread.
     let factory: Result<IWICImagingFactory> =
@@ -216,7 +270,7 @@ fn work(queue: &Queue, deliver: impl Fn(Thumbnail)) {
         let decode =
             |content: Vec<u8>| decode(&factory, &content, request.size).map_err(|error| Error::new(error.message()));
         let pixels = (request.read)().and_then(decode);
-        deliver(Thumbnail { name: request.name, size: request.size, pixels });
+        deliver(Thumbnail { name: request.name, size: request.size, pixels, origin: queue.number });
     }
 }
 
@@ -224,7 +278,8 @@ fn work(queue: &Queue, deliver: impl Fn(Thumbnail)) {
 const BACKGROUND: [u8; 4] = [0xF0, 0xF0, 0xF0, 0xFF];
 
 /// Decodes an image and makes it as small as the thumbnail. A wide one covers it, even if a bit of
-/// it is cut off. Of an upright one, that would leave too little, so it is shown whole.
+/// it is cut off. Of an upright or an extremely wide one, that would leave too little, so it is
+/// shown whole.
 fn decode(factory: &IWICImagingFactory, content: &[u8], (width, height): (i32, i32)) -> Result<Vec<u8>> {
     // Windows shows photos the way the camera was held.
     let quarters = picture::quarters(content);
@@ -240,7 +295,8 @@ fn decode(factory: &IWICImagingFactory, content: &[u8], (width, height): (i32, i
         let full = (full_width as i32, full_height as i32);
         let (shown_width, shown_height) = turned(full);
         let factors = (f64::from(width) / f64::from(shown_width), f64::from(height) / f64::from(shown_height));
-        let scale = if shown_height > shown_width { factors.0.min(factors.1) } else { factors.0.max(factors.1) };
+        let ratio = f64::from(shown_width) / f64::from(shown_height);
+        let scale = if (1.0..20.0).contains(&ratio) { factors.0.max(factors.1) } else { factors.0.min(factors.1) };
         let scaled = |length: i32| ((f64::from(length) * scale).round() as i32).max(1);
         let saved = (scaled(full.0), scaled(full.1));
 
@@ -335,6 +391,14 @@ mod tests {
     }
 
     #[test]
+    fn even_extremely_long_pictures_have_a_thumbnail() {
+        let wide = "r".repeat(60_000);
+        assert_eq!(thumbnail_of(&bitmap(&[&wide]), (4, 3)), ["....", "rrrr", "...."]);
+        let tall = vec!["r"; 60_000];
+        assert_eq!(thumbnail_of(&bitmap(&tall), (3, 2)), [".r.", ".r."]);
+    }
+
+    #[test]
     fn photos_are_turned_the_way_the_camera_was_held() {
         // Saved as a wide picture, red on the left and blue on the right.
         let mut photo = include_bytes!("../../../tests/photo.jpg").to_vec();
@@ -362,19 +426,63 @@ mod tests {
         delivered.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
+    /// As if the current workers had delivered it.
+    fn deliver(thumbnails: &Thumbnails, name: &str, pixels: wallpaper_manager::Result<Vec<u8>>) -> bool {
+        let origin = thumbnails.queue.borrow().number;
+        thumbnails.store(Thumbnail { name: name.into(), size: (2, 1), pixels, origin })
+    }
+
     #[test]
     fn thumbnails_can_be_forgotten() {
         let (thumbnails, _) = thumbnails(0);
-        let thumbnail = |name: &str, pixels| Thumbnail { name: name.into(), size: (2, 1), pixels };
-        assert!(thumbnails.store(thumbnail("good.png", Ok(vec![0; 8]))));
-        thumbnails.store(thumbnail("broken.png", Err(Error::new("broken"))));
+        assert!(deliver(&thumbnails, "good.png", Ok(vec![0; 8])));
+        deliver(&thumbnails, "broken.png", Err(Error::new("broken")));
         assert_eq!((thumbnails.place("good.png"), thumbnails.place("broken.png")), (Some(1), Some(0)));
 
-        thumbnails.retry();
+        thumbnails.restart();
         assert_eq!((thumbnails.place("good.png"), thumbnails.place("broken.png")), (Some(1), None));
         thumbnails.forget();
         assert_eq!((thumbnails.place("good.png"), thumbnails.place("broken.png")), (None, None));
-        assert!(thumbnails.store(thumbnail("good.png", Ok(vec![0; 8]))));
+        assert!(deliver(&thumbnails, "good.png", Ok(vec![0; 8])));
+    }
+
+    #[test]
+    fn what_failed_for_lack_of_a_connection_is_tried_again_when_it_comes_back_into_view() {
+        let (thumbnails, _) = thumbnails(0);
+        let look_at = |name: &str| thumbnails.show(vec![(name.into(), Box::new(|| Ok(red())))]);
+        look_at("a");
+        deliver(&thumbnails, "a", Err(Error::Offline("test".into())));
+        deliver(&thumbnails, "damaged", Err(Error::new("damaged")));
+        look_at("a");
+        assert_eq!(thumbnails.place("a"), Some(0), "not over and over");
+        look_at("b");
+        assert_eq!((thumbnails.place("a"), thumbnails.place("damaged")), (None, Some(0)));
+    }
+
+    #[test]
+    fn workers_that_are_stuck_do_not_hold_up_what_comes_next() {
+        let (thumbnails, delivered) = thumbnails(2);
+        let (go_on, gate) = channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let stuck = |name: &str| -> (String, Reader) {
+            let gate = gate.clone();
+            (name.into(), Box::new(move || gate.lock().unwrap().recv().map(|()| red()).map_err(|_| Error::Cancelled)))
+        };
+        thumbnails.show(vec![stuck("a"), stuck("b")]);
+        while thumbnails.queue.borrow().work.lock().unwrap().under_way.len() < 2 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thumbnails.restart();
+        thumbnails.show(vec![("c".into(), Box::new(|| Ok(red()))), ("a".into(), Box::new(|| Ok(red())))]);
+        let mut names = [wait(&delivered), wait(&delivered)].map(|thumbnail| thumbnail.name);
+        names.sort();
+        assert_eq!(names, ["a", "c"]);
+        // What the others still deliver in the end does no harm.
+        drop(go_on);
+        let late = wait(&delivered);
+        assert!(thumbnails.queue.borrow().work.lock().unwrap().under_way.contains("a"));
+        assert!(!thumbnails.store(late));
+        assert!(thumbnails.queue.borrow().work.lock().unwrap().under_way.contains("a"));
     }
 
     #[test]
@@ -383,7 +491,7 @@ mod tests {
         let (go_on, gate) = channel::<()>();
         let slowly: Reader = Box::new(move || gate.recv().map(|()| red()).map_err(|_| Error::Cancelled));
         thumbnails.show(vec![("a".into(), slowly)]);
-        while thumbnails.queue.work.lock().unwrap().under_way.is_empty() {
+        while thumbnails.queue.borrow().work.lock().unwrap().under_way.is_empty() {
             thread::sleep(Duration::from_millis(1));
         }
         // It is still visible, but already on its way.

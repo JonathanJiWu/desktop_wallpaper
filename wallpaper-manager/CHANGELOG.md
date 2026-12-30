@@ -10,7 +10,7 @@ See what is in a repository before you add it, and give every monitor its own wa
 
 - **Previews:** select a search result or paste a link in the Add window, and you see how many wallpapers the repository has, how much there is to download, and the pictures themselves. Nothing is saved until you add it.
 - **Several monitors:** each one gets a different wallpaper. Upright monitors get upright pictures and wide ones get wide pictures whenever your collections have any, preferably with enough pixels for the monitor. One that you plug in or turn gets a wallpaper that suits it after a few seconds, and one that comes back gets back what it had. Span still shows one picture across all of them.
-- **On a particular monitor:** `wallpaper set mountain.jpg on 2` puts a wallpaper on the second monitor from the left, and `wallpaper status` lists what is on each of them. In the window, **Set as wallpaper** is for the monitor that the window is on.
+- **On a particular monitor:** `wallpaper set mountain.jpg on 2` puts a wallpaper on the second monitor from the left, and `wallpaper status` lists what is on each of them. In the window, **Set as wallpaper** is for the monitor that the window is on, or for another one if the picture suits that better.
 - Upright pictures are no longer cropped to a wide strip in the window, and photos are shown the way the camera was held.
 
 With one monitor, the slideshow works as before.

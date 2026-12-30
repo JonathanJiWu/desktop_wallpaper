@@ -170,6 +170,7 @@ impl App<'_> {
         if waiting.load(Ordering::Relaxed) {
             self.fill_gaps();
         }
+        self.measure();
         self.change_collection(collection, |collection| collection.total = report.total)?;
         Ok(report)
     }

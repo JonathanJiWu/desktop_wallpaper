@@ -169,6 +169,13 @@ impl App<'_> {
         self.settle(New::Suitable, false);
     }
 
+    /// Finds out how large new images are, if that matters, so that the next change doesn't have to.
+    pub(crate) fn measure(&self) {
+        if self.system.monitors().len() > 1 {
+            let _ = self.change(|_| Ok(()));
+        }
+    }
+
     fn settle(&self, new: New, disturbed: bool) {
         let before = self.state().rotation.current().to_vec();
         // If this fails, nothing has changed, and there will be another opportunity.
@@ -1001,6 +1008,7 @@ mod tests {
         world.app().advance().unwrap();
         assert_eq!(std::fs::read_to_string(&sizes).unwrap(), saved.clone() + " ");
         world.add_pictures("cat/pics", &[(2, "more", 3840, 2160)]);
+        assert!(std::fs::read_to_string(&sizes).unwrap().contains("cat__pics/"), "right after the download");
         world.app().remove(&world.app().find("octo/walls").unwrap()).unwrap();
         world.add_pictures("dog/art", &[(1, "last", 3840, 2160)]);
         world.app().advance().unwrap();

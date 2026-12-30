@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::Read;
 
 use crate::app::App;
-use crate::github::{Download, Listing, MAX_LFS_POINTER, RemoteImage};
+use crate::github::{Download, Listing, MAX_LFS_POINTER, RemoteImage, looks_like_image};
 use crate::hash::hash;
 use crate::source::Source;
 use crate::{Error, Result, text};
@@ -58,6 +58,8 @@ impl App<'_> {
         let (mut content, mut part, mut body) = (Vec::new(), vec![0; 64 << 10], body.take(LARGEST));
         loop {
             match body.read(&mut part).map_err(|error| Error::Offline(error.to_string()))? {
+                // Whatever its name says. Nothing else is given to the decoders of Windows.
+                0 if !looks_like_image(&content) => return Err(Error::new(format!("{} isn't an image.", image.path))),
                 0 => return Ok(content),
                 _ if !still() => return Err(Error::Cancelled),
                 count => content.extend(&part[..count]),
@@ -73,7 +75,8 @@ impl Preview {
         if self.listing.is_none() {
             return format!("more than {count}");
         }
-        if self.images.iter().any(|image| image.size <= MAX_LFS_POINTER) {
+        let pointers = self.images.iter().filter(|image| image.size <= MAX_LFS_POINTER).count();
+        if pointers * 2 > self.images.len() {
             // They are kept in Git LFS, where their sizes aren't known.
             return count;
         }
@@ -178,6 +181,7 @@ mod tests {
         assert_eq!(summary(&[3 << 20; 1500], Some(2048)), "1,500 wallpapers, 4.4 GB, more than the limit of 2 GB");
         assert_eq!(summary(&[3 << 20; 1500], None), "1,500 wallpapers, 4.4 GB");
         assert_eq!(summary(&[130, 131], Some(2)), "2 wallpapers", "in Git LFS, only pointers have a size");
+        assert_eq!(summary(&[130, 3 << 20, 3 << 20], Some(2)), "3 wallpapers, 6 MB, more than the limit of 2 MB");
     }
 
     #[test]
@@ -196,6 +200,15 @@ mod tests {
         assert_eq!(load(0), Err(Error::Cancelled));
         assert_eq!(world.http.requests.lock().unwrap().len(), 0);
         assert_eq!(load(1000).unwrap().len(), 1 << 20);
+    }
+
+    #[test]
+    fn only_images_are_handed_on() {
+        let world = World::new();
+        world.http.repo("octo/walls", &[("a.png", b"MZ is how programs begin, whatever they are called")]);
+        let image = &preview(&world).images[0];
+        let error = world.app().load(&source(), "c0ffee", image, &|| true).unwrap_err().to_string();
+        assert!(error.contains("isn't an image"), "{error}");
     }
 
     #[test]
