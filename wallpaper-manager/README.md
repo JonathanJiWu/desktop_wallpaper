@@ -11,24 +11,35 @@ to install, no administrator rights, no service.
 
 ## Install
 
-1. Download `WallpaperManager-windows-x64.zip` from
-   [the latest release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), or
-   [build it yourself](#build-it-yourself).
-2. Unpack the whole zip file and double-click **install.cmd**.
+Open **Command Prompt** or **PowerShell** and paste this line:
 
-The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
-
-The installer copies the programs to `%LOCALAPPDATA%\Programs\WallpaperManager`, adds a Start menu shortcut, makes the
-`wallpaper` command available in new terminal windows, and asks whether to start the slideshow when you sign in. To do
-the same without questions:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1 -Quiet -Startup On
+```bat
+cmd /c "cd /d %TEMP% & mkdir WallpaperManager 2>nul & cd WallpaperManager && curl -fLO https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest/download/WallpaperManager-windows-x64.zip && tar -xf WallpaperManager-windows-x64.zip && .\install.cmd"
 ```
 
-To update, install the new version over the old one. To remove it, use **Settings > Apps > Installed apps**.
+It downloads [the latest release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest), unpacks it in your
+temporary folder and starts the installer. The same line updates an older version; your collections, wallpapers and
+settings stay.
 
-You can also skip the installation and just run `WallpaperManager.exe` from any folder.
+Without the command line:
+
+1. Download `WallpaperManager-windows-x64.zip` from
+   [the latest release](https://github.com/JonathanJiWu/desktop_wallpaper/releases/latest).
+2. Unpack the whole zip file and double-click **install.cmd**. The programs aren't signed, so Windows may warn you the
+   first time: choose **More info > Run anyway**.
+
+The installer needs no administrator rights. It copies the programs to `%LOCALAPPDATA%\Programs\WallpaperManager`, adds
+a Start menu shortcut, makes the `wallpaper` command available in new terminal windows, and asks whether to start the
+slideshow when you sign in. To do all that without questions, replace `.\install.cmd` at the end of the line with this:
+
+```bat
+.\install.cmd -Quiet -Startup On
+```
+
+To remove the program, use **Settings > Apps > Installed apps**.
+
+You can also skip the installation and just run `WallpaperManager.exe` from any folder, or
+[build it yourself](#build-it-yourself).
 
 ## Use the window
 
@@ -197,8 +208,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 `cargo test` runs the unit tests, on Linux and macOS too, because only `src/win` and `src/bin` depend on Windows.
 `tests/e2e.ps1` tries out everything on a real desktop, and `tests/monitors.ps1` does so with a second monitor that is
-plugged in, turned and unplugged. [The workflow](../.github/workflows/wallpaper-manager.yml) runs both on Windows 11
-after every change.
+plugged in, turned and unplugged. `tests/readme.ps1` installs the latest release with the line at the top of this page.
+[The workflow](../.github/workflows/wallpaper-manager.yml) runs them on Windows 11 after every change.
 
 To publish a new version, raise `version` in `Cargo.toml`, describe it in `CHANGELOG.md`, and merge that into `main`.
 When it has passed all tests there, the workflow releases it.

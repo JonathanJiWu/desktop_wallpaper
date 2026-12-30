@@ -9,7 +9,7 @@
     doesn't matter, such as a GitHub Actions runner.
 
 .PARAMETER Package
-    Folder with the two programs and install.ps1.
+    Folder with the two programs, install.cmd and install.ps1.
 
 .PARAMETER Output
     Folder for the results and screenshots.
@@ -143,7 +143,7 @@ try {
     Save-Screen "$Output\new.png"
 
     # 1. Install and launch
-    & powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Quiet -Startup On
+    $null | & "$Package\install.cmd" -Quiet -Startup On # Without input, it can't wait for a key if it fails.
     Check '1. The installer succeeds without administrator rights' ($LASTEXITCODE -eq 0)
     $env:Path = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
     Check '1. The wallpaper command is on the Path' ((Get-Command wallpaper -ErrorAction Ignore).Source -eq "$programs\wallpaper.exe")

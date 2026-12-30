@@ -129,6 +129,11 @@ foreach ($name in $pictures.Keys) {
 # Which pictures can be seen on the monitors, from left to right. Other windows may be in the way, so
 # it looks at two places, and at the second only if the first has none of the colors.
 function Get-Seen {
+    # GitHub's machine with Windows 11 opens a terminal with wsl now and then, which covers a lot.
+    if ($terminal = Get-Process wsl -ErrorAction Ignore) {
+        $terminal | Stop-Process -Force -ErrorAction Ignore
+        Note 'Closed a terminal that this machine had opened by itself'
+    }
     foreach ($monitor in Get-Monitors) {
         $area = $monitor.Bounds
         $name = foreach ($spot in (0.6, 0.3), (0.5, 0.89)) {
@@ -159,9 +164,8 @@ function Check-Monitors([string] $What, [string[]] $Folders, [scriptblock] $And 
         $seen.Count -eq $Folders.Count -and $wrong.Count -eq 0 -and "$seen" -eq "$told" -and
             @($seen | Sort-Object -Unique).Count -eq $seen.Count -and (& $And)
     }
-    # GitHub's machine with Windows 11 opens a terminal with wsl now and then, which covers a lot.
-    Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
     $ok = Wait-Until $isRight 15
+    if (-not $ok) { Save-Monitors "$Output\$($What -replace '\W+', '-').png" }
     Check $What $ok "$($seen -join ' and ')$(if ("$seen" -ne "$told") { ", but the program says $($told -join ' and ')" })"
 }
 
