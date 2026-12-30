@@ -98,18 +98,22 @@ foreach ($name in $pictures.Keys) {
     New-Picture "$repositories\octo\mixed\$($name -replace '/', '\')" $pictures[$name] $width $height
 }
 
-# Which pictures can be seen on the monitors, from left to right.
+# Which pictures can be seen on the monitors, from left to right. Other windows may be in the way, so
+# it looks at two places, and at the second only if the first has none of the colors.
 function Get-Seen {
     foreach ($monitor in Get-Monitors) {
         $area = $monitor.Bounds
-        $dot = Get-Screen (New-Object System.Drawing.Rectangle ($area.Left + [int] ($area.Width * 0.6)), ($area.Top + [int] ($area.Height * 0.3)), 1, 1)
-        $actual = $dot.GetPixel(0, 0)
-        $dot.Dispose()
-        $name = $pictures.Keys | Where-Object {
-            $color = [System.Drawing.Color]::FromName($pictures[$_])
-            [Math]::Abs($actual.R - $color.R) + [Math]::Abs($actual.G - $color.G) + [Math]::Abs($actual.B - $color.B) -lt 30
+        $name = foreach ($spot in (0.6, 0.3), (0.5, 0.89)) {
+            $x, $y = ($area.Left + [int] ($area.Width * $spot[0])), ($area.Top + [int] ($area.Height * $spot[1]))
+            $dot = Get-Screen (New-Object System.Drawing.Rectangle $x, $y, 1, 1)
+            $actual = $dot.GetPixel(0, 0)
+            $dot.Dispose()
+            $pictures.Keys | Where-Object {
+                $color = [System.Drawing.Color]::FromName($pictures[$_])
+                [Math]::Abs($actual.R - $color.R) + [Math]::Abs($actual.G - $color.G) + [Math]::Abs($actual.B - $color.B) -lt 30
+            }
         }
-        if ($name) { $name } else { "$($actual.R),$($actual.G),$($actual.B)" }
+        if ($name) { @($name)[0] } else { "$($actual.R),$($actual.G),$($actual.B)" }
     }
 }
 
@@ -126,6 +130,8 @@ function Check-Monitors([string] $What, [string[]] $Folders, [scriptblock] $And 
         $seen.Count -eq $Folders.Count -and -not $wrong -and "$seen" -eq "$told" -and
             @($seen | Sort-Object -Unique).Count -eq $seen.Count -and (& $And)
     }
+    # GitHub's machine with Windows 11 opens a terminal with wsl now and then, which covers a lot.
+    Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
     $ok = Wait-Until $isRight 15
     Check $What $ok "$($seen -join ' and ')$(if ("$seen" -ne "$told") { ", but the program says $($told -join ' and ')" })"
 }
@@ -225,7 +231,8 @@ try {
     wallpaper set wide/green.png on 2 | Out-Null
     wallpaper open
     $window = Wait-Window WallpaperManagerWindow
-    Wait-Until { [Ui]::Rows($window, $ids.Wallpapers) -eq 8 } | Out-Null
+    Wait-Until { [Ui]::Visible() -contains $window -and [Ui]::Rows($window, $ids.Wallpapers) -eq 8 } | Out-Null
+    Start-Sleep 1 # It has to find its own place first.
     $second = Get-Monitors | Where-Object { -not $_.Primary }
     [Ui]::Move($window, $second.Bounds.Left + 100, $second.Bounds.Top + 700)
     [Ui]::Press($window, $ids.Wallpapers, $keys.End)
