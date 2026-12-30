@@ -222,11 +222,20 @@ impl App<'_> {
         let folder = &std::path::absolute(folder).map_err(|error| files::cannot_save(folder, error))?;
         let settings = self.settings();
         let old = self.folder(&settings);
-        if *folder == old {
-            return Ok(());
+        let inside = |dir: PathBuf| {
+            let existing = folder.ancestors().find_map(|part| fs::canonicalize(part).ok());
+            existing.zip(fs::canonicalize(dir).ok()).is_some_and(|(existing, dir)| existing.starts_with(dir))
+        };
+        if settings.collections.iter().any(|collection| inside(old.join(&collection.dir))) {
+            return Err(Error::new("That folder is inside one of your collections. Choose another one."));
         }
         let failed = |error| files::cannot_save(folder, error);
         fs::create_dir_all(folder).map_err(failed)?;
+        // The same folder can be written in many ways, and moving files onto themselves would
+        // destroy them.
+        if fs::canonicalize(folder).ok() == fs::canonicalize(&old).ok() {
+            return self.change_settings(|settings| settings.folder = Some(folder.into()));
+        }
         for (index, collection) in settings.collections.iter().enumerate() {
             let result = sync::check_idle(&old.join(&collection.dir)).and_then(|()| {
                 files::move_tree(&old.join(&collection.dir), &folder.join(&collection.dir)).map_err(failed)
@@ -311,6 +320,7 @@ impl App<'_> {
                 return Err(Error::new("There are no wallpapers to show. Add a collection or enable one."));
             }
             // One image that Windows can't show shouldn't end the slideshow.
+            let mut problem = Error::new("There is no earlier wallpaper.");
             for _ in 0..(images.len() * 2).min(20) {
                 let Some(image) = pick(&mut state.rotation, &images) else { break };
                 match self.apply(settings, state, &image) {
@@ -320,10 +330,11 @@ impl App<'_> {
                         // Makes the next attempt due in a few minutes.
                         let interval = u64::from(settings.interval_minutes) * 60;
                         state.changed = self.system.now() - interval.saturating_sub(RETRY_AFTER);
+                        problem = error;
                     }
                 }
             }
-            Err(Error::new(state.problem.clone().unwrap_or("There is no earlier wallpaper.".into())))
+            Err(problem)
         });
         self.system.announce();
         result
@@ -531,6 +542,12 @@ mod tests {
         world.add("octo/walls", 5);
         let first = world.desktop();
         assert!(world.app().previous().unwrap_err().to_string().contains("earlier"));
+        let remember_problem = |_: &mut Settings, state: &mut State| {
+            state.problem = Some("An old problem".into());
+            Ok(())
+        };
+        world.app().store.update(remember_problem).unwrap();
+        assert!(world.app().previous().unwrap_err().to_string().contains("earlier"));
         world.app().next().unwrap();
         let second = world.desktop();
         assert_ne!(first, second);
@@ -737,6 +754,30 @@ mod tests {
         assert!(world.system.shown.lock().unwrap().last().unwrap().0.starts_with(&elsewhere));
         world.app().set_folder(&elsewhere).unwrap();
         assert!(world.app().set_folder(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn choosing_the_same_folder_again_keeps_the_wallpapers() {
+        let world = World::new();
+        world.add("octo/walls", 3);
+        let same = world.dir.path().join("wallpapers/../wallpapers/.");
+        #[cfg(windows)]
+        let same = PathBuf::from(same.to_string_lossy().to_uppercase());
+        world.app().set_folder(&same).unwrap();
+        let settings = world.app().settings();
+        let images = world.app().images(&settings, &settings.collections[0]);
+        assert_eq!(images.iter().map(|image| image.size).collect::<Vec<_>>(), [2000, 2000, 2000]);
+    }
+
+    #[test]
+    fn wallpapers_cannot_be_moved_into_themselves() {
+        let world = World::new();
+        world.add("octo/walls", 3);
+        for inside in ["wallpapers/octo__walls", "wallpapers/octo__walls/deep/er"] {
+            assert!(world.app().set_folder(&world.dir.path().join(inside)).is_err(), "{inside}");
+        }
+        let settings = world.app().settings();
+        assert_eq!((world.app().images(&settings, &settings.collections[0]).len(), settings.folder), (3, None));
     }
 
     #[test]

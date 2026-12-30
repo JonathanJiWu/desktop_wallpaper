@@ -85,14 +85,15 @@ impl Tray {
             let _ = self.app.advance();
             due = self.app.due();
         }
+        let settings = self.app.settings();
+        // Without wallpapers, keep looking: they may be on a drive that isn't connected yet.
+        let wait = due.map_or(LONGEST_WAIT, |due| due.saturating_sub(system.now()).clamp(1, LONGEST_WAIT));
         // SAFETY: a timer of our own window; the working set is only trimmed, not limited.
         unsafe {
-            match due {
-                Some(due) => {
-                    let seconds = due.saturating_sub(system.now()).clamp(1, LONGEST_WAIT);
-                    SetTimer(Some(self.window), 1, seconds as u32 * 1000, None);
-                }
-                None => _ = KillTimer(Some(self.window), 1),
+            if settings.slideshow && !settings.collections.is_empty() {
+                SetTimer(Some(self.window), 1, wait as u32 * 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.window), 1);
             }
             // Nothing happens until then, so let Windows use the memory for something else.
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -102,7 +103,7 @@ impl Tray {
         let news = match (due, state.problem) {
             (_, Some(problem)) => problem,
             (Some(due), None) => format!("Next change {}", system.time_text(due)),
-            (None, None) if self.app.settings().slideshow => "No wallpapers yet".into(),
+            (None, None) if settings.slideshow => "No wallpapers yet".into(),
             (None, None) => "Paused".into(),
         };
         let tip = format!("Wallpaper Manager\n{news}");

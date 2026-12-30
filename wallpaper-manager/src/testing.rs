@@ -110,10 +110,14 @@ pub struct TempDir(PathBuf);
 impl TempDir {
     pub fn new() -> Self {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let unique = format!("wallpaper-test-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir(path)
+        loop {
+            let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("wallpaper-test-{}-{number}", std::process::id()));
+            // Fails if a crashed run has left the folder behind.
+            if std::fs::create_dir(&path).is_ok() {
+                return TempDir(path);
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {

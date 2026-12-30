@@ -215,13 +215,18 @@ impl Job<'_> {
         let mut download = Vec::new();
         for image in missing {
             let within = image.path.strip_prefix(&self.source.folder).unwrap_or(&image.path).trim_start_matches('/');
-            let file = unique_local_path(within, &image.sha, &mut taken);
-            if on_disk(&file) == Some(image.size) && !known.contains(&file.to_lowercase()) {
+            let mut file = unique_local_path(within, &image.sha, &mut taken);
+            match on_disk(&file).filter(|_| !known.contains(&file.to_lowercase())) {
                 // Downloaded by a run that was interrupted before it could take note.
-                keep.insert(image.sha, Entry { file, size: image.size });
-            } else {
-                download.push((image, file));
+                Some(size) if size == image.size => {
+                    keep.insert(image.sha, Entry { file, size });
+                    continue;
+                }
+                // The user's own file, which must not be replaced.
+                Some(_) => file = unique_local_path(within, &image.sha, &mut taken),
+                None => {}
             }
+            download.push((image, file));
         }
 
         let stale =
@@ -656,6 +661,17 @@ mod tests {
         remove(fixture.dir.path()).unwrap();
         assert!(!fixture.dir.path().exists());
         remove(fixture.dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_the_user_is_not_overwritten() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.dir.path().join("Sky.png"), "my own picture").unwrap();
+        fixture.publish(&[("sky.png", image(1, 2000))]);
+        assert_eq!(fixture.sync().unwrap().downloaded, 1);
+        assert_eq!(fixture.read("Sky.png"), b"my own picture");
+        assert_eq!(fixture.images().len(), 2);
+        assert_eq!(fixture.sync().unwrap().downloaded, 0, "and the other one is remembered");
     }
 
     #[test]

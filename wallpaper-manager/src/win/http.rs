@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::io::{self, Read};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -13,7 +13,7 @@ use crate::{Error, Result};
 /// Costs nothing until the first request.
 #[derive(Default)]
 pub struct WinHttp {
-    session: OnceLock<Handle>,
+    session: OnceLock<Arc<Handle>>,
 }
 
 /// A WinHTTP handle that is closed when no longer needed.
@@ -37,12 +37,12 @@ impl Drop for Handle {
 }
 
 impl WinHttp {
-    fn session(&self) -> Result<*mut c_void> {
+    fn session(&self) -> Result<Arc<Handle>> {
         if self.session.get().is_none() {
             // If two threads get here at once, one of the sessions is dropped.
-            let _ = self.session.set(open_session()?);
+            let _ = self.session.set(Arc::new(open_session()?));
         }
-        Ok(self.session.get().map_or(ptr::null_mut(), |session| session.0))
+        self.session.get().cloned().ok_or_else(|| Error::new("There is no session."))
     }
 }
 
@@ -72,7 +72,8 @@ impl Http for WinHttp {
         // SAFETY: every pointer outlives the call it is passed to, and the handles stay open for
         // as long as they are used.
         unsafe {
-            let connection = Handle::new(WinHttpConnect(self.session()?, &HSTRING::from(host), port, 0))?;
+            let session = self.session()?;
+            let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
             let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
             let path = HSTRING::from(path);
             let (method, none) = (w!("GET"), PCWSTR::null());
@@ -87,14 +88,20 @@ impl Http for WinHttp {
             let status = lines.next().and_then(|line| line.split(' ').nth(1)?.parse().ok()).unwrap_or(0);
             let headers =
                 lines.filter_map(|line| line.split_once(':').map(|(k, v)| (k.into(), v.trim().into()))).collect();
-            Ok(Response { status, headers, body: Box::new(Body { request, _connection: connection }) })
+            Ok(Response {
+                status,
+                headers,
+                body: Box::new(Body { request, _connection: connection, _session: session }),
+            })
         }
     }
 }
 
+/// Closed in this order. The session must last as long as anything that uses it.
 struct Body {
     request: Handle,
     _connection: Handle,
+    _session: Arc<Handle>,
 }
 
 impl Read for Body {

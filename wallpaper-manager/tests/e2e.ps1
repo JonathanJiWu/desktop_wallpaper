@@ -98,6 +98,62 @@ function Get-MainWindow {
     $script:window
 }
 
+Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
+[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+'@
+function Press-Keys([byte[]] $Keys) {
+    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
+    [array]::Reverse($Keys)
+    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
+    Start-Sleep 2
+}
+
+# The interface of the desktop itself, to see what it says and to start its own slideshow.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+[ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IDesktopWallpaper {
+    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor, [MarshalAs(UnmanagedType.LPWStr)] string file);
+    [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor);
+    [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint index);
+    uint GetMonitorDevicePathCount();
+    void GetMonitorRECT(IntPtr monitor, IntPtr rect);
+    void SetBackgroundColor(uint color);
+    uint GetBackgroundColor();
+    void SetPosition(int position);
+    int GetPosition();
+    void SetSlideshow(IntPtr items);
+    IntPtr GetSlideshow();
+    void SetSlideshowOptions(int options, uint milliseconds);
+    void GetSlideshowOptions(out int options, out uint milliseconds);
+    void AdvanceSlideshow(IntPtr monitor, int direction);
+    int GetStatus();
+}
+
+public static class Desktop {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid type, out IntPtr item);
+    [DllImport("shell32.dll", PreserveSig = false)]
+    static extern void SHCreateShellItemArrayFromShellItem(IntPtr item, ref Guid type, out IntPtr items);
+
+    static IDesktopWallpaper Get() {
+        return (IDesktopWallpaper) Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD")));
+    }
+    public static string Wallpaper { get { return Get().GetWallpaper(null); } }
+    public static int Position { get { return Get().GetPosition(); } }
+    public static bool HasSlideshow { get { return (Get().GetStatus() & 2) != 0; } }
+    public static void StartSlideshow(string folder) {
+        Guid itemType = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), arrayType = new Guid("B63EA76D-1F85-456F-A19C-48159EFA858B");
+        IntPtr item, items;
+        SHCreateItemFromParsingName(folder, IntPtr.Zero, ref itemType, out item);
+        SHCreateShellItemArrayFromShellItem(item, ref arrayType, out items);
+        Get().SetSlideshow(items);
+    }
+}
+'@
+
 # --- Preparations ---
 
 $pictures = @{
@@ -176,6 +232,7 @@ try {
     Check '5. Fill is the default' ($registry.WallpaperStyle -eq '10' -and $registry.TileWallpaper -eq '0') "WallpaperStyle $($registry.WallpaperStyle)"
     wallpaper set small.png | Out-Null
     Check '5. Fill covers the whole screen' ((Test-Desktop Magenta 0.5 0.5) -and (Test-Desktop Magenta 0.02 0.05)) $seen
+    Check '5. The desktop itself confirms it' ([Desktop]::Wallpaper -eq (Status).current_file -and [Desktop]::Position -eq 4) "$([Desktop]::Wallpaper), position $([Desktop]::Position)"
     $styles = [ordered] @{ Fit = '6 0'; Stretch = '2 0'; Center = '0 0'; Tile = '0 1'; Span = '22 0'; Fill = '10 0' }
     foreach ($mode in $styles.Keys) {
         wallpaper mode $mode | Out-Null
@@ -196,6 +253,28 @@ try {
     $works = Test-Desktop Cyan 0.5 0.5 5
     Note "WebP wallpapers work on this version of Windows: $works (saw $seen; $webpAnswer)"
     wallpaper remove octo/webp | Out-Null
+
+    # What else can be going on with the desktop
+    wallpaper set red.png | Out-Null
+    Press-Keys 0x5B, 0x11, 0x44 # Windows+Ctrl+D: a new virtual desktop
+    wallpaper set green.jpg | Out-Null
+    $new = Test-Desktop Green
+    Press-Keys 0x5B, 0x11, 0x25 # Windows+Ctrl+Left: back to the first one
+    $first = Test-Desktop Green 0.5 0.5 4
+    Note "Virtual desktops: the new one follows: $new. The first one follows: $first (saw $seen)"
+    Press-Keys 0x5B, 0x11, 0x27
+    Press-Keys 0x5B, 0x11, 0x73 # Windows+Ctrl+F4: close it
+    [Desktop]::StartSlideshow("$repositories\octo\colors")
+    $started = Wait-Until { [Desktop]::HasSlideshow }
+    wallpaper set blue.bmp | Out-Null
+    $works = Test-Desktop Blue
+    Check "The slideshow of Windows gives way" ($started -and $works -and -not [Desktop]::HasSlideshow) "started: $started, afterwards: $([Desktop]::HasSlideshow)"
+    $wallpapers = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers'
+    $type = (Get-ItemProperty $wallpapers -ErrorAction Ignore).BackgroundType
+    Set-ItemProperty $wallpapers BackgroundType 3 -Type DWord
+    wallpaper set red.png | Out-Null
+    Start-Sleep 1
+    Note "Windows Spotlight: background type was '$type', then 3 for Spotlight, and is $((Get-ItemProperty $wallpapers).BackgroundType) after setting a wallpaper"
 
     # 6. Every 30 minutes. Pretend that the last change was almost 30 minutes ago.
     Check '6. The interval is 30 minutes at first' ((Status).interval_minutes -eq 30)
