@@ -115,7 +115,7 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
         return Err(usage());
     }
 
-    if !["open", "exit"].contains(&command) {
+    if !["open", "exit", "startup"].contains(&command) {
         // Better no answer than one as if there were no collections.
         app.store.load()?;
     }
@@ -656,8 +656,9 @@ mod tests {
             let output = run(&world, line);
             assert_eq!((output.code, output.err.contains("settings.json")), (1, true), "{line}: {}", output.err);
         }
-        ok(&world, "help");
-        ok(&world, "exit");
+        for line in ["help", "exit", "startup on", "startup off"] {
+            ok(&world, line); // They don't need the settings, and uninstalling needs the last one.
+        }
     }
 
     #[test]

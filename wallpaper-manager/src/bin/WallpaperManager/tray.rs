@@ -162,6 +162,10 @@ impl Tray {
     }
 
     fn show_menu(&self, x: i16, y: i16) {
+        if self.busy.get() {
+            // Everything else would have to wait until the menu is closed.
+            return;
+        }
         let toggle = if self.app.settings().slideshow { w!("&Pause slideshow") } else { w!("&Resume slideshow") };
         // SAFETY: the menu exists until it is destroyed at the end.
         let choice = unsafe {

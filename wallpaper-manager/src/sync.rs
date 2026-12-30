@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -85,12 +85,28 @@ struct Manifest {
 struct Entry {
     file: String,
     size: u64,
+    /// When the content was last changed, in seconds since 1970.
+    modified: u64,
 }
 
 impl Entry {
-    /// Whether the file is still the one that was downloaded.
-    fn is_untouched(&self, dir: &Path) -> bool {
-        size_of(dir, &self.file) == Some(self.size)
+    /// Describes a file as it is now. None if it is missing or empty, as a power cut can leave it.
+    fn of(dir: &Path, file: &str) -> Option<Self> {
+        let metadata = fs::metadata(dir.join(file)).ok()?;
+        if metadata.is_file() && metadata.len() == 0 {
+            return None;
+        }
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        Some(Entry { file: file.into(), size: metadata.len(), modified })
+    }
+
+    /// Whether the file is still the one that was downloaded, or has the same content.
+    fn is_untouched(&self, dir: &Path, id: &str) -> bool {
+        Entry::of(dir, &self.file).is_some_and(|now| {
+            // Some drives keep only every other second.
+            let same_time = now.modified.abs_diff(self.modified) <= 2;
+            now.size == self.size && (same_time || has_content(&dir.join(&self.file), id))
+        })
     }
 }
 
@@ -106,8 +122,7 @@ struct Plan {
 }
 
 enum Outcome {
-    /// With the size of the file.
-    Saved(u64),
+    Saved(Entry),
     NotAnImage,
     /// It wouldn't fit within the size limit.
     NoRoom,
@@ -165,11 +180,10 @@ impl Job<'_> {
 
                         let mut progress = progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         match result {
-                            Ok(Outcome::Saved(size)) => {
-                                let entry = Entry { file: file.clone(), size };
-                                progress.manifest.images.insert(image.sha.clone(), entry);
+                            Ok(Outcome::Saved(entry)) => {
                                 progress.report.downloaded += 1;
-                                progress.bytes += size;
+                                progress.bytes += entry.size;
+                                progress.manifest.images.insert(image.sha.clone(), entry);
                                 if progress.saved.elapsed() > Duration::from_secs(10) {
                                     let _ = files::write_json(&self.dir.join(MANIFEST), &progress.manifest);
                                     progress.saved = Instant::now();
@@ -236,8 +250,8 @@ impl Job<'_> {
         let (mut keep, mut missing) = (Manifest { images: BTreeMap::new(), not_images }, Vec::new());
         for image in images {
             match before.images.get(&image.sha) {
-                // Even if its size has changed: then the user has edited it and wants it that way.
-                Some(entry) if size_of(self.dir, &entry.file).is_some() => {
+                // Even if it has changed: then the user has edited it and wants it that way.
+                Some(entry) if Entry::of(self.dir, &entry.file).is_some() => {
                     keep.images.insert(image.sha, entry.clone());
                 }
                 _ => missing.push(image),
@@ -247,9 +261,9 @@ impl Job<'_> {
         // Files the program may replace or delete: those it has downloaded and nobody has edited.
         let own: HashMap<_, _> = before
             .images
-            .values()
-            .filter(|entry| entry.is_untouched(self.dir))
-            .map(|entry| (entry.file.to_lowercase(), entry))
+            .iter()
+            .filter(|(id, entry)| entry.is_untouched(self.dir, id))
+            .map(|(_, entry)| (entry.file.to_lowercase(), entry))
             .collect();
         let mut taken: HashSet<_> = keep.images.values().map(|entry| entry.file.to_lowercase()).collect();
         let mut download = Vec::new();
@@ -258,14 +272,13 @@ impl Job<'_> {
             loop {
                 let file = unique_local_path(within, &image.sha, &mut taken);
                 let own_file = own.contains_key(&file.to_lowercase());
-                let Some(size) = size_of(self.dir, &file).filter(|_| !own_file) else {
+                let Some(entry) = Entry::of(self.dir, &file).filter(|_| !own_file) else {
                     download.push((image, file));
                     break;
                 };
                 // Downloaded by a run that was interrupted before it could take note?
-                let same = || fs::read(self.dir.join(&file)).is_ok_and(|content| git_id(&content) == image.sha);
-                if size == image.size && same() {
-                    keep.images.insert(image.sha, Entry { file, size });
+                if entry.size == image.size && has_content(&self.dir.join(&file), &image.sha) {
+                    keep.images.insert(image.sha, entry);
                     break;
                 }
                 // No, it is the user's own, so try another name.
@@ -339,9 +352,6 @@ impl Job<'_> {
         let lost = |error: std::io::Error| Error::Offline(error.to_string());
         let mut start = Vec::new();
         download.body.by_ref().take(16).read_to_end(&mut start).map_err(lost)?;
-        if !looks_like_image(&start) {
-            return Ok(Outcome::NotAnImage);
-        }
         let failed = |error| files::cannot_save(self.dir, error);
         let mut output = File::create(part).map_err(failed)?;
         output.write_all(&start).map_err(failed)?;
@@ -358,16 +368,27 @@ impl Job<'_> {
             output.write_all(&buffer[..count]).map_err(failed)?;
             size += count as u64;
         }
+        // Otherwise a power cut could leave an empty file that counts as downloaded.
+        output.sync_all().map_err(failed)?;
         drop(output);
-        if size != download.size {
-            return Err(about("the download was incomplete."));
+        let is_image = looks_like_image(&start);
+        // The id of a file in Git LFS is that of its pointer.
+        let in_lfs = download.size != image.size;
+        if size != download.size || !(is_image || in_lfs || has_content(part, &image.sha)) {
+            // A company's proxy may have answered in GitHub's place, for example.
+            return Err(about("the download was incomplete or altered on the way."));
+        }
+        if !is_image {
+            return Ok(Outcome::NotAnImage);
         }
 
         let target = self.dir.join(file);
         fs::create_dir_all(target.parent().unwrap_or(self.dir))
             .and_then(|()| files::replace(part, &target))
             .map_err(failed)?;
-        Ok(Outcome::Saved(size))
+        Entry::of(self.dir, file)
+            .map(Outcome::Saved)
+            .ok_or_else(|| about("the file vanished right after it was saved."))
     }
 }
 
@@ -399,7 +420,7 @@ pub fn remove(dir: &Path) -> Result<()> {
     }
     let lock = lock(dir)?;
     let manifest: Manifest = files::read_json_or_default(&dir.join(MANIFEST))?;
-    for entry in manifest.images.values().filter(|entry| entry.is_untouched(dir)) {
+    for (_, entry) in manifest.images.iter().filter(|(id, entry)| entry.is_untouched(dir, id)) {
         delete(dir, &entry.file);
     }
     delete_partial_downloads(dir);
@@ -420,8 +441,9 @@ fn lock(dir: &Path) -> Result<File> {
         .ok_or_else(|| Error::new("This collection is already being updated. Try again when that is done."))
 }
 
-fn size_of(dir: &Path, file: &str) -> Option<u64> {
-    fs::metadata(dir.join(file)).ok().map(|metadata| metadata.len())
+/// Whether git would give this file that id.
+fn has_content(file: &Path, id: &str) -> bool {
+    fs::read(file).is_ok_and(|content| git_id(&content) == id)
 }
 
 fn part_name(worker: usize) -> String {
@@ -653,6 +675,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_answer_is_not_held_against_an_image() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(5));
+        fixture.http.forget();
+        let tree: Vec<_> = many(5).iter().map(|(path, body)| node(path, &sha(body), body.len())).collect();
+        let list = serde_json::json!({ "sha": "c0ffee", "tree": tree }).to_string();
+        fixture.http.reply("api/repos/octo/walls/git/trees/HEAD?recursive=1", 200, &[], list);
+        // From a company's proxy, or from a connection that ended without telling.
+        for (path, answer) in
+            [("000", "<html>Blocked by policy</html>"), ("001", ""), ("002", "\u{89}PN"), ("003", "no")]
+        {
+            fixture.http.reply(&format!("raw/octo/walls/c0ffee/{path}.png"), 200, &[], answer);
+        }
+        fixture.http.reply("raw/octo/walls/c0ffee/004.png", 200, &[], image(4, 2000));
+        let report = fixture.sync().unwrap();
+        assert_eq!((report.downloaded, report.failed, report.skipped, report.total), (1, 4, 0, 5));
+
+        fixture.publish(&many(5));
+        assert_eq!(fixture.sync().unwrap().downloaded, 4, "they get another chance");
+    }
+
+    #[test]
     fn losing_the_connection_stops_early_and_the_next_refresh_continues() {
         let fixture = Fixture::new();
         let files = many(60);
@@ -711,6 +755,47 @@ mod tests {
 
         remove(fixture.dir.path()).unwrap();
         assert_eq!(fixture.dir.files(), ["a.png".to_string()].into());
+    }
+
+    #[test]
+    fn an_edit_that_keeps_the_size_is_recognized() {
+        // As when someone paints on an uncompressed image.
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000)), ("b.png", image(2, 2000))]);
+        fixture.sync().unwrap();
+        let (edited, copied) = (fixture.dir.path().join("a.png"), fixture.dir.path().join("b.png"));
+        std::fs::write(&edited, image(9, 2000)).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        for file in [&edited, &copied] {
+            // The other file only looks edited, as after copying it to a drive and back.
+            File::options().write(true).open(file).unwrap().set_modified(later).unwrap();
+        }
+        fixture.publish(&[("a.png", image(3, 2000)), ("c.png", image(4, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 2, downloaded: 2, removed: 1, ..Report::default() });
+        assert_eq!(fixture.read("a.png"), image(9, 2000));
+        remove(fixture.dir.path()).unwrap();
+        assert_eq!(fixture.dir.files(), ["a.png".to_string()].into());
+    }
+
+    #[test]
+    fn a_folder_in_the_way_is_left_alone() {
+        let fixture = Fixture::new();
+        std::fs::create_dir(fixture.dir.path().join("001.png")).unwrap();
+        fixture.publish(&many(3));
+        assert_eq!(fixture.sync().unwrap(), Report { total: 3, downloaded: 3, ..Report::default() });
+        assert_eq!(fixture.images().len(), 3);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 3, ..Report::default() });
+    }
+
+    #[test]
+    fn an_image_left_empty_by_a_power_cut_is_repaired() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(3));
+        fixture.sync().unwrap();
+        std::fs::write(fixture.dir.path().join("001.png"), "").unwrap();
+        assert_eq!(fixture.sync().unwrap(), Report { total: 3, downloaded: 1, ..Report::default() });
+        assert_eq!(fixture.images().len(), 3);
+        assert_eq!(fixture.read("001.png"), image(1, 2000));
     }
 
     #[test]

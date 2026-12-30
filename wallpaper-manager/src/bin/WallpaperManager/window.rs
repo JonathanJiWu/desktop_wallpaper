@@ -852,7 +852,7 @@ impl Main {
         }
         if let Some(mut text) = progress {
             if self.pending.get() > 1 {
-                text = format!("{text}. {} more waiting", self.pending.get() - 1);
+                text = format!("{}. {} more waiting", text.trim_end_matches('.'), self.pending.get() - 1);
             }
             // Let new wallpapers appear while they are downloaded, but not too often.
             if self.last_look.get().is_none_or(|time| time.elapsed() > Duration::from_secs(1)) {

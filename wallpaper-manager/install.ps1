@@ -45,6 +45,15 @@ function Confirm-Choice([string] $Question, [bool] $Default) {
     if ($answer) { $answer -match '^\s*y' } else { $Default }
 }
 
+# A program that is running can be neither replaced nor deleted, and this one may be downloading.
+function Wait-ForCommand {
+    while (Get-Process wallpaper -ErrorAction Ignore | Where-Object Path -eq $command) {
+        $problem = 'The wallpaper command is still busy in a terminal window. Let it finish, then'
+        if ($Quiet) { throw "$problem try again." }
+        Read-Host "$problem press Enter" | Out-Null
+    }
+}
+
 function Stop-Running {
     if (Test-Path $command) { & $command exit | Out-Null }
     # The window, if it is open. Only ours: another copy may be running from elsewhere.
@@ -80,10 +89,7 @@ function Install-WallpaperManager {
         throw "WallpaperManager.exe isn't next to this script. Unpack the whole download first, or build it with: cargo build --release"
     }
 
-    if (Get-Process wallpaper -ErrorAction Ignore | Where-Object Path -eq $command) {
-        throw 'The wallpaper command is still busy in a terminal window. Let it finish, then try again.'
-    }
-
+    Wait-ForCommand
     Stop-Running
     New-Item $target -ItemType Directory -Force | Out-Null
     # Someone may run the installed copy of this script, and files can't be copied onto themselves.
@@ -129,14 +135,16 @@ function Uninstall-WallpaperManager {
     if (-not $DeleteWallpapers -and (Test-Path $data)) {
         $script:DeleteWallpapers = Confirm-Choice 'Also delete your settings and the downloaded wallpapers?' $false
     }
+    Wait-ForCommand
     Stop-Running
-    $folder = $null
+    $chosen, $collections = $data, @()
     if (Test-Path $command) {
-        $folder = (& $command status --json | ConvertFrom-Json).folder
+        $chosen = (& $command status --json | ConvertFrom-Json).folder
+        $collections = & $command list --json | ConvertFrom-Json
         & $command startup off | Out-Null
         if ($DeleteWallpapers) {
             # The program knows which files it has downloaded and leaves all others alone.
-            foreach ($collection in (& $command list --json | ConvertFrom-Json)) { & $command remove $collection.name }
+            foreach ($collection in $collections) { & $command remove $collection.name }
             Get-ChildItem $data -File -Force -ErrorAction Ignore | Remove-Item -Force
             foreach ($folder in (Join-Path $data 'Wallpapers'), $data) {
                 if ((Test-Path $folder) -and -not (Get-ChildItem $folder -Force)) { Remove-Item $folder -Force }
@@ -148,11 +156,10 @@ function Uninstall-WallpaperManager {
         if (Test-Path $item) { Remove-Item $item -Recurse -Force }
     }
     Write-Host 'Wallpaper Manager has been removed.'
-    foreach ($place in $data, $folder) {
-        if ($place -and (Test-Path $place) -and ($place -eq $data -or -not $place.StartsWith("$data\"))) {
-            Write-Host "Your settings or wallpapers are still in $place"
-        }
-    }
+    $places = @($data | Where-Object { Test-Path $_ })
+    # A folder that the user has chosen may hold other things too, which are none of our business.
+    if ("$chosen" -notlike "$data\*" -and ($collections | Where-Object { Test-Path $_.folder })) { $places += $chosen }
+    foreach ($place in $places) { Write-Host "Your settings or wallpapers are still in $place" }
 }
 
 if ($Uninstall) { Uninstall-WallpaperManager } else { Install-WallpaperManager }

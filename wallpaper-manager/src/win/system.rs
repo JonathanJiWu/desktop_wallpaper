@@ -76,10 +76,8 @@ impl System for WinSystem {
     }
 
     fn starts_with_windows(&self) -> bool {
-        // An entry may be left over from a copy of the program that was somewhere else.
-        let command: Vec<u8> = startup_command().encode_utf16().chain([0]).flat_map(u16::to_ne_bytes).collect();
         let switched_off = read_registry(APPROVED_KEY, RRF_RT_REG_BINARY).is_some_and(|data| data[0] & 1 == 1);
-        read_registry(RUN_KEY, RRF_RT_REG_SZ) == Some(command) && !switched_off
+        read_registry(RUN_KEY, RRF_RT_REG_SZ).is_some_and(|data| starts_this_program(&data)) && !switched_off
     }
 
     fn set_starts_with_windows(&self, on: bool) -> Result<()> {
@@ -214,6 +212,14 @@ fn startup_command() -> String {
     format!("\"{}\" --tray", program().display())
 }
 
+/// An entry may also be left over from a copy of the program that was somewhere else.
+fn starts_this_program(entry: &[u8]) -> bool {
+    let units: Vec<_> = entry.as_chunks().0.iter().copied().map(u16::from_ne_bytes).collect();
+    // Windows doesn't mind whether a path is written in capitals, and the program can be started
+    // either way.
+    String::from_utf16_lossy(&units).trim_end_matches('\0').to_lowercase() == startup_command().to_lowercase()
+}
+
 /// Starts the program through the shell, so that it doesn't inherit our output. If it did,
 /// `wallpaper start | Out-Null` would wait until the tray icon is closed.
 fn launch(arguments: &str) -> Result<()> {
@@ -266,6 +272,17 @@ fn local_time(time: u64) -> Option<SYSTEMTIME> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_startup_entry_counts_however_the_path_is_written() {
+        let entry = |text: &str| text.encode_utf16().chain([0]).flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
+        let command = startup_command();
+        for text in [&command, &command.to_uppercase(), &command.to_lowercase()] {
+            assert!(starts_this_program(&entry(text)), "{text}");
+        }
+        assert!(!starts_this_program(&entry(r#""C:\Elsewhere\WallpaperManager.exe" --tray"#)));
+        assert!(!starts_this_program(&entry(&command.replace(" --tray", ""))));
+    }
 
     #[test]
     fn times_of_other_days_mention_the_day() {

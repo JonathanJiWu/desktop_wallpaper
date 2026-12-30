@@ -158,14 +158,17 @@ impl<'a> GitHub<'a> {
     pub fn search(&self, words: &str) -> Result<Vec<Repo>> {
         let query = match (words.trim(), Source::parse(words)) {
             ("", _) => "wallpapers in:name size:>20000".into(),
-            (_, Ok(Source { owner, repo, .. })) => format!("repo:{owner}/{repo}"),
+            (_, Ok(Source { owner, repo, .. })) => format!("repo:{owner}/{repo} fork:true"),
             (words, _) => format!("{words} wallpapers size:>5000"),
         };
         let query = url::encode(&query);
         let address = format!("{}/search/repositories?q={query}&sort=stars&order=desc&per_page=50", self.api);
         let response = self.get(&address)?;
-        if response.status != 200 {
-            return Err(unexpected(response.status));
+        match response.status {
+            200 => {}
+            // How GitHub says that there is no such repository.
+            422 => return Ok(Vec::new()),
+            status => return Err(unexpected(status)),
         }
         let found: Found = parse(response)?;
         let to_repo = |item: FoundRepo| Repo {
@@ -510,7 +513,15 @@ mod tests {
         }
         let requests = http.requests.lock().unwrap();
         assert!(requests[0].contains("?q=wallpapers%20in%3Aname%20size%3A%3E20000&"), "{}", requests[0]);
-        assert!(requests[1].contains("?q=repo%3Aocto%2Fwalls&"), "{}", requests[1]);
+        assert!(requests[1].contains("?q=repo%3Aocto%2Fwalls%20fork%3Atrue&"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn searching_for_a_repository_that_does_not_exist_finds_nothing() {
+        let http = FakeHttp::default();
+        let address = "api/search/repositories?q=repo%3Aocto%2Fnone%20fork%3Atrue&sort=stars&order=desc&per_page=50";
+        http.reply(address, 422, &[], r#"{"message":"Validation Failed"}"#);
+        assert_eq!(github(&http).search("octo/none"), Ok(vec![]));
     }
 
     #[test]
