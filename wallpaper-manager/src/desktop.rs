@@ -445,19 +445,26 @@ impl Change<'_> {
             if rotation.renew_round(&choices, images) {
                 choices = options(&self.places, &self.images, rotation, images, new);
             }
-            for (choice, failures) in choices.iter_mut().zip(&failures) {
-                if *failures >= MOST_FAILURES {
-                    choice.images.clear();
-                } else if *failures >= MANY_FAILURES {
-                    let is_safe = |image: &&str| {
-                        rotation.has_shown(image) && !images.iter().flatten().any(|taken| taken == image)
-                    };
-                    let all = || self.images.iter().map(|image| image.name.as_str());
-                    let safe: Vec<_> = choice.images.iter().copied().filter(is_safe).collect();
-                    let safe = if safe.is_empty() { all().filter(is_safe).collect() } else { safe };
-                    if !safe.is_empty() {
-                        choice.images = safe;
+            for ((choice, place), failures) in choices.iter_mut().zip(&self.places).zip(&failures) {
+                if *failures < MANY_FAILURES {
+                    continue;
+                }
+                let is_known =
+                    |image: &&str| rotation.has_shown(image) && !images.iter().flatten().any(|taken| taken == image);
+                let there_now = find_in(rotation.current(), place);
+                let known: Vec<_> = choice.images.iter().copied().filter(is_known).collect();
+                let others: Vec<_> = known.iter().copied().filter(|image| Some(*image) != there_now).collect();
+                if !others.is_empty() {
+                    choice.images = others;
+                } else if known.is_empty() {
+                    let all = self.images.iter().map(|image| image.name.as_str());
+                    let known: Vec<_> = all.filter(is_known).collect();
+                    if !known.is_empty() || *failures >= MOST_FAILURES {
+                        choice.images = known;
                     }
+                } else if *failures >= MOST_FAILURES {
+                    // Even what is there now is better than an error.
+                    choice.images = known;
                 }
             }
             let picked = rotation.pick(&choices, images, &mut || RandomState::new().hash_one(0));
@@ -1032,10 +1039,11 @@ mod tests {
         refuse(&world, &["bad"]);
         world.app().start().unwrap();
         let mut seen = HashSet::new();
-        for _ in 0..100 {
+        for number in 0..100 {
             let before = world.screens();
             world.app().advance().unwrap();
-            assert_ne!(world.screens(), before);
+            // At first, only one may be known to work.
+            assert!(world.screens() != before || number < 10, "{before:?} twice, change {number}");
             seen.extend(world.screens());
         }
         assert_eq!(seen.len(), 8, "{seen:?}");
@@ -1046,6 +1054,50 @@ mod tests {
             seen.extend(world.screens());
         }
         assert_eq!(seen.len(), 38, "{seen:?}");
+    }
+
+    #[test]
+    fn a_moment_of_trouble_has_no_lasting_effect() {
+        let world = world(&[WIDE, UPRIGHT], 50, 3);
+        refuse(&world, &["tall"]);
+        world.app().advance().unwrap();
+        refuse(&world, &[]);
+        for _ in 0..10 {
+            world.app().advance().unwrap();
+            assert!(world.screens()[1].starts_with("tall"), "{:?}", world.screens());
+        }
+    }
+
+    #[test]
+    fn a_change_does_not_try_every_image_that_windows_refuses() {
+        let world = World::new();
+        world.connect(&[WIDE]);
+        world.add_pictures("octo/walls", &[(8, "good", 3840, 2160)]);
+        for _ in 0..8 {
+            world.app().advance().unwrap();
+        }
+        refuse(&world, &["bad"]);
+        world.add_pictures("cat/pics", &[(90, "bad", 3840, 2160)]);
+        for _ in 0..30 {
+            let before = world.system.attempts.load(Ordering::Relaxed);
+            world.app().advance().unwrap();
+            let attempts = world.system.attempts.load(Ordering::Relaxed) - before;
+            assert!(attempts <= 10, "{attempts} attempts");
+        }
+    }
+
+    #[test]
+    fn with_a_single_wallpaper_that_works_there_is_no_error() {
+        let world = World::new();
+        world.connect(&[WIDE]);
+        world.app().stop().unwrap();
+        world.add_pictures("octo/walls", &[(50, "bad", 3840, 2160), (1, "good", 3840, 2160)]);
+        world.app().show("octo__walls/good-0.png", None, (0, 0)).unwrap();
+        refuse(&world, &["bad"]);
+        for _ in 0..20 {
+            world.app().advance().unwrap();
+            assert_eq!((world.screens(), world.app().state().problem), (vec!["good-0.png".to_string()], None));
+        }
     }
 
     #[test]

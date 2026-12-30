@@ -196,6 +196,8 @@ impl Drop for TempDir {
 pub struct FakeSystem {
     /// Everything that was ever shown, on whatever monitor.
     pub shown: Mutex<Vec<(PathBuf, Mode)>>,
+    /// How often something was to be shown, whether it worked or not.
+    pub attempts: AtomicU32,
     /// The monitors that are on.
     pub monitors: Mutex<Vec<Monitor>>,
     /// What is on the monitors, by their ids.
@@ -219,6 +221,7 @@ impl System for FakeSystem {
         monitors
     }
     fn set_wallpaper(&self, image: &Path, mode: Mode, only: Option<&Monitor>) -> Result<()> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
         assert!(
             !cfg!(windows) || !image.to_string_lossy().contains('/'),
             "Windows needs backslashes: {}",

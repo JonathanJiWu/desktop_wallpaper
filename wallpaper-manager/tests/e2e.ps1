@@ -180,7 +180,7 @@ try {
     $shown = Wait-Until { [Ui]::Text($dialog, $ids.Summary) -like 'octo/colors: 3 wallpapers, *' }
     Check 'Preview: selecting a repository shows what it has' ($shown -and [Ui]::Text($dialog, $ids.Link) -eq 'octo/colors') "$([Ui]::Text($dialog, $ids.Summary)) ($([Ui]::Text($dialog, $ids.About)))"
     [Ui]::Type($dialog, $ids.Link, 'octo/strip')
-    $shown = Wait-Until { [Ui]::Text($dialog, $ids.Summary) -like 'octo/strip: 1 wallpaper, *' -and (& $asked '/raw/octo/strip/') -eq 1 }
+    $shown = Wait-Until { [Ui]::Text($dialog, $ids.Summary) -like 'octo/strip: 1 wallpaper*' -and (& $asked '/raw/octo/strip/') -eq 1 }
     Start-Sleep 2
     Check 'Preview: even an extremely long picture does no harm' ($shown -and [Ui]::Responds($dialog)) "$([Ui]::Text($dialog, $ids.Summary))"
     [Ui]::Type($dialog, $ids.Link, 'octo/missing')

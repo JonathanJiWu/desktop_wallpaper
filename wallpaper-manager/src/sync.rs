@@ -1256,6 +1256,22 @@ mod tests {
     }
 
     #[test]
+    fn someone_who_only_looks_whether_it_is_idle_disturbs_nobody() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000))]);
+        fixture.sync().unwrap();
+        let look = lock(fixture.dir.path()).unwrap();
+        assert!(check_idle(fixture.dir.path()).is_err());
+        let ends = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(look);
+        });
+        assert_eq!(fixture.sync().unwrap().total, 1);
+        ends.join().unwrap();
+        assert!(check_idle(fixture.dir.path()).is_ok());
+    }
+
+    #[test]
     fn scanning_ignores_what_is_not_a_wallpaper() {
         let dir = TempDir::new();
         for file in ["b.JPG", "a.png", ".hidden.png", "notes.txt", "Thumbs.db", "z/c.webp"] {

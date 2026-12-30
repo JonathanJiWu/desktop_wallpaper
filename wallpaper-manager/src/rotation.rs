@@ -50,8 +50,8 @@ impl Rotation {
             open.any(|(choice, _)| !choice.images.is_empty()) && images().all(|image| self.turns_of(image) > 0);
         if is_over {
             let over: HashSet<_> = images().map(|image| id(image)).collect();
-            self.turns.retain(|id, _| !over.contains(id));
-            self.refused.clear();
+            let refused = std::mem::take(&mut self.refused);
+            self.turns.retain(|id, _| !over.contains(id) && !refused.contains_key(id));
         }
         is_over
     }
@@ -539,5 +539,24 @@ mod tests {
         let mut rotation: Rotation = serde_json::from_str(saved).unwrap();
         advance(&mut rotation, &images(3), &mut random(1));
         assert_eq!(rotation.current().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_image_takes_part_again_in_the_next_round() {
+        let (all, mut rng, mut rotation) = (images(10), random(5), Rotation::default());
+        let (refused, others) = all.split_first().unwrap();
+        for _ in 0..2 {
+            assert!(!rotation.is_refused(refused), "once may have been bad luck");
+            rotation.take_turn(refused, &[choice(1, &all)]);
+            rotation.refuse(refused);
+        }
+        assert!(rotation.is_refused(refused));
+        for _ in others {
+            advance(&mut rotation, others, &mut rng);
+        }
+        assert!(rotation.renew_round(&[choice(1, others)], &[None]));
+        assert!(!rotation.is_refused(refused));
+        let round: HashSet<_> = all.iter().map(|_| advance(&mut rotation, &all, &mut rng)).collect();
+        assert_eq!(round.len(), 10, "each of them once");
     }
 }
