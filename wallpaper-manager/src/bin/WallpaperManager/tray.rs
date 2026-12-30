@@ -73,6 +73,9 @@ impl Handler for Tray {
     fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match message {
             CHANGED | WM_TIMER | WM_TIMECHANGE | WM_POWERBROADCAST => self.alone(|| self.keep_time()),
+            // A monitor has been plugged in, unplugged or turned. Often, more is about to happen.
+            // SAFETY: the timer of our own window.
+            WM_DISPLAYCHANGE => _ = unsafe { SetTimer(Some(self.window), 1, 2000, None) },
             // The low half of lparam is what happened to the icon; wparam is where.
             ICON_EVENT => match lparam.0 as u32 & 0xFFFF {
                 NIN_SELECT | NIN_KEYSELECT => self.alone(|| self.command(OPEN)),
@@ -199,8 +202,8 @@ impl Tray {
     fn command(&self, id: usize) {
         let _ = match id {
             OPEN => self.app.system.open_window(),
-            NEXT => self.app.next().map(drop),
-            PREVIOUS => self.app.previous().map(drop),
+            NEXT => self.app.next(),
+            PREVIOUS => self.app.previous(),
             TOGGLE if self.app.settings().slideshow => self.app.stop(),
             TOGGLE => self.app.start(),
             EXIT => {

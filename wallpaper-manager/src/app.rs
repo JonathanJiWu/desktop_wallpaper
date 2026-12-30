@@ -2,13 +2,12 @@
 
 use std::cell::Cell;
 use std::fs;
-use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::github::{GitHub, Listing, Repo};
+use crate::monitor::Monitor;
 use crate::names::safe_component;
-use crate::rotation::Rotation;
 use crate::source::Source;
 use crate::store::{Collection, MAX_INTERVAL, Mode, Settings, State, Store};
 use crate::sync::{self, Event, Job, LocalImage, Report};
@@ -16,7 +15,10 @@ use crate::{Error, Result, files};
 
 /// What the app needs from Windows.
 pub trait System: Sync {
-    fn set_wallpaper(&self, image: &Path, mode: Mode) -> Result<()>;
+    /// The monitors that are on, from left to right. Empty if there is no way to know.
+    fn monitors(&self) -> Vec<Monitor>;
+    /// Shows an image on all monitors or on only one of them.
+    fn set_wallpaper(&self, image: &Path, mode: Mode, only: Option<&Monitor>) -> Result<()>;
     /// Tells the tray and the window that something changed.
     fn announce(&self);
     fn background_running(&self) -> bool;
@@ -131,13 +133,17 @@ impl App<'_> {
         on_event: OnEvent,
         cancel: &AtomicBool,
     ) -> Result<Report> {
-        let (settings, state) = self.store.load()?;
+        let settings = self.store.load()?.0;
         // Don't leave people waiting for the whole download, or for half an hour after it, to see
         // their first wallpaper.
-        let waiting = AtomicBool::new(settings.slideshow && self.current_file(&settings, &state).is_none());
+        let waiting = AtomicBool::new(settings.slideshow && self.has_gaps());
+        let next_look = AtomicU64::new(0);
         let show_first = || {
-            if waiting.load(Ordering::Relaxed) && self.advance().is_ok() {
-                waiting.store(false, Ordering::Relaxed);
+            let now = self.system.now();
+            if waiting.load(Ordering::Relaxed) && now >= next_look.load(Ordering::Relaxed) {
+                next_look.store(now + 2, Ordering::Relaxed);
+                self.begin_to_fill_gaps();
+                waiting.store(self.has_gaps(), Ordering::Relaxed);
             }
         };
         let report = Job {
@@ -154,7 +160,9 @@ impl App<'_> {
             cancel,
         }
         .run(listing)?;
-        show_first();
+        if waiting.load(Ordering::Relaxed) {
+            self.fill_gaps();
+        }
         self.change_collection(collection, |collection| collection.total = report.total)?;
         Ok(report)
     }
@@ -164,8 +172,8 @@ impl App<'_> {
         sync::remove(&self.folder(&self.store.load()?.0).join(&collection.dir))?;
         let on_screen = self.store.update(|settings, state| {
             settings.collections.retain(|other| other.dir != collection.dir);
-            let current = state.rotation.current().unwrap_or_default();
-            Ok(settings.slideshow && current.starts_with(&format!("{}/", collection.dir)))
+            let (current, folder) = (state.rotation.current(), format!("{}/", collection.dir));
+            Ok(settings.slideshow && current.iter().any(|(_, image)| image.starts_with(&folder)))
         })?;
         self.system.announce();
         if on_screen {
@@ -202,16 +210,6 @@ impl App<'_> {
             return Err(Error::new("The interval can be anything from 1 minute to 7 days."));
         }
         self.change_settings(|settings| settings.interval_minutes = minutes)
-    }
-
-    /// Applies to the current wallpaper at once and to every later one.
-    pub fn set_mode(&self, mode: Mode) -> Result<()> {
-        let result = self.store.update(|settings, state| {
-            settings.mode = mode;
-            self.current_file(settings, state).map_or(Ok(()), |file| self.system.set_wallpaper(&file, mode))
-        });
-        self.system.announce();
-        result
     }
 
     /// Takes effect with the next refresh. None means no limit.
@@ -261,16 +259,16 @@ impl App<'_> {
 
     /// Turns the slideshow on. Its countdown starts afresh if it was paused.
     pub fn start(&self) -> Result<()> {
-        let nothing_shown = self.store.update(|settings, state| {
+        self.store.update(|settings, state| {
             if !settings.slideshow {
                 settings.slideshow = true;
                 state.changed = self.system.now();
             }
-            Ok(self.current_file(settings, state).is_none())
+            Ok(())
         })?;
-        if nothing_shown {
-            // Fails if there are no wallpapers yet; adding a collection will show the first one.
-            let _ = self.advance();
+        if self.has_gaps() {
+            // If there are no wallpapers yet, adding a collection will show the first ones.
+            self.fill_gaps();
         }
         self.system.announce();
         if self.system.background_running() { Ok(()) } else { self.system.start_background() }
@@ -298,7 +296,7 @@ impl App<'_> {
         Some(state.changed + u64::from(settings.interval_minutes) * 60)
     }
 
-    /// Changes the wallpaper if it is time. Returns for how many seconds the tray can rest before
+    /// Changes the wallpaper if it is time, or if the monitors have changed. Returns for how many seconds the tray can rest before
     /// it should ask again, or None if nothing will happen until the user does something.
     pub fn keep_time(&self, last_attempt: &Cell<u64>) -> Option<u64> {
         // Someone may be about to correct the settings, so keep looking.
@@ -317,6 +315,7 @@ impl App<'_> {
             let _ = self.advance();
             due = self.due();
         }
+        self.arrange();
         // Without any wallpapers: they may be on a drive that isn't connected yet.
         let Some(due) = due else { return Some(LONGEST_REST) };
         let rest = due.saturating_sub(now);
@@ -324,71 +323,15 @@ impl App<'_> {
         Some(rest.clamp(1, LONGEST_REST))
     }
 
-    /// The scheduled change to another wallpaper. Returns the image now showing.
-    pub fn advance(&self) -> Result<String> {
-        self.change_wallpaper(|rotation, images| rotation.advance(images, &mut random))
-    }
-
-    pub fn next(&self) -> Result<String> {
-        self.change_wallpaper(|rotation, images| rotation.next(images, &mut random))
-    }
-
-    pub fn previous(&self) -> Result<String> {
-        self.change_wallpaper(Rotation::previous)
-    }
-
-    /// Shows one particular image, named as in the slideshow: collection folder, slash, file.
-    pub fn show(&self, image: &str) -> Result<()> {
-        let result = self.store.update(|settings, state| {
-            self.apply(settings, state, image)?;
-            state.rotation.show(image);
-            Ok(())
-        });
-        self.system.announce();
-        result
-    }
-
-    fn change_wallpaper(&self, pick: impl Fn(&mut Rotation, &[String]) -> Option<String>) -> Result<String> {
-        let result = self.store.update(|settings, state| {
-            let images = self.enabled_images(settings);
-            if images.is_empty() {
-                return Err(Error::new("There are no wallpapers to show. Add a collection or enable one."));
-            }
-            // One image that Windows can't show shouldn't end the slideshow.
-            let mut problem = Error::new("There is no earlier wallpaper.");
-            for _ in 0..(images.len() * 2).min(20) {
-                let Some(image) = pick(&mut state.rotation, &images) else { break };
-                match self.apply(settings, state, &image) {
-                    Ok(()) => return Ok(image),
-                    Err(error) => {
-                        state.problem = Some(error.to_string());
-                        // Makes the next attempt due in a few minutes.
-                        let interval = u64::from(settings.interval_minutes) * 60;
-                        state.changed = self.system.now().saturating_sub(interval.saturating_sub(RETRY_AFTER));
-                        problem = error;
-                    }
-                }
-            }
-            Err(problem)
-        });
-        self.system.announce();
-        result
-    }
-
-    fn apply(&self, settings: &Settings, state: &mut State, image: &str) -> Result<()> {
-        self.system.set_wallpaper(&self.file(settings, image), settings.mode)?;
-        state.changed = self.system.now();
-        state.problem = None;
-        Ok(())
-    }
-
-    /// The images the slideshow chooses from, as `collection folder/path`.
-    fn enabled_images(&self, settings: &Settings) -> Vec<String> {
+    /// The images the slideshow chooses from, with the names they have there: the folder of the
+    /// collection, a slash, and the path.
+    pub(crate) fn enabled_images(&self, settings: &Settings) -> Vec<(String, LocalImage)> {
         let enabled = settings.collections.iter().filter(|collection| collection.enabled);
+        let with_name =
+            |collection: &Collection, image: LocalImage| (format!("{}/{}", collection.dir, image.path), image);
         enabled
             .flat_map(|collection| {
-                let images = self.images(settings, collection);
-                images.into_iter().map(|image| format!("{}/{}", collection.dir, image.path))
+                self.images(settings, collection).into_iter().map(|image| with_name(collection, image))
             })
             .collect()
     }
@@ -407,11 +350,6 @@ impl App<'_> {
         }
     }
 
-    /// The file of the current wallpaper, if it still exists.
-    pub fn current_file(&self, settings: &Settings, state: &State) -> Option<PathBuf> {
-        state.rotation.current().map(|image| self.file(settings, image)).filter(|file| file.is_file())
-    }
-
     /// Finds public wallpaper repositories on GitHub.
     pub fn search(&self, words: &str) -> Result<Vec<Repo>> {
         self.github.search(words)
@@ -425,13 +363,6 @@ const LONGEST_REST: u64 = 10 * 60;
 /// How long the tray rests after changing the wallpaper, whatever happens. If the change can't be
 /// saved, because the disk is full for example, it would seem due again at once.
 const SHORTEST_REST: u64 = 60;
-
-/// Seconds to wait after no wallpaper could be shown, unless the interval is shorter.
-const RETRY_AFTER: u64 = 5 * 60;
-
-fn random() -> u64 {
-    RandomState::new().hash_one(0)
-}
 
 /// A folder name for a new collection that no other collection uses.
 fn new_dir(source: &Source, collections: &[Collection]) -> String {
@@ -615,11 +546,11 @@ mod tests {
     fn a_wallpaper_can_be_picked() {
         let world = World::new();
         world.add("octo/walls", 5);
-        world.app().show("octo__walls/octo-walls-3.png").unwrap();
+        world.app().show("octo__walls/octo-walls-3.png", None, (0, 0)).unwrap();
         assert_eq!(world.desktop().unwrap().0, "octo-walls-3.png");
-        assert_eq!(world.app().state().rotation.current(), Some("octo__walls/octo-walls-3.png"));
-        assert!(world.app().show("octo__walls/missing.png").is_err());
-        assert_eq!(world.app().state().rotation.current(), Some("octo__walls/octo-walls-3.png"));
+        assert_eq!(world.current(), ["octo__walls/octo-walls-3.png"]);
+        assert!(world.app().show("octo__walls/missing.png", None, (0, 0)).is_err());
+        assert_eq!(world.current(), ["octo__walls/octo-walls-3.png"]);
     }
 
     #[test]
@@ -685,7 +616,7 @@ mod tests {
         let (settings, state) = (world.app().settings(), world.app().state());
         // `World::app` builds a new App from the files on disk each time.
         assert_eq!((settings.interval_minutes, settings.mode, settings.slideshow), (90, Mode::Fit, true));
-        assert_eq!(state.rotation.current().unwrap().rsplit('/').next().unwrap(), world.desktop().unwrap().0);
+        assert_eq!(state.rotation.current()[0].1.rsplit('/').next().unwrap(), world.desktop().unwrap().0);
         assert_eq!(world.app().images(&settings, &settings.collections[0]).len(), 5);
     }
 
@@ -883,7 +814,7 @@ mod tests {
         edit_settings(&world, |text| text.replace(r#""folder": null"#, r#""folder": "D:\Wallpapers""#));
         let broken = std::fs::read_to_string(world.dir.path().join("settings/settings.json")).unwrap();
         let app = world.app();
-        for result in [app.set_interval(5), app.stop(), app.advance().map(drop), app.find("octo").map(drop)] {
+        for result in [app.set_interval(5), app.stop(), app.advance(), app.find("octo").map(drop)] {
             let message = result.unwrap_err().to_string();
             assert!(message.contains("settings.json") && message.contains("line"), "{message}");
         }
@@ -899,14 +830,14 @@ mod tests {
         let world = World::new();
         world.add("octo/walls", 3);
         world.add("cat/pics", 2);
-        let current = world.app().state().rotation.current().map(String::from);
+        let current = world.current();
         let elsewhere = world.dir.path().join("else/where");
         world.app().set_folder(&elsewhere).unwrap();
         let settings = world.app().settings();
         assert_eq!(world.app().folder(&settings), elsewhere);
         assert_eq!(settings.collections.iter().map(|c| world.app().images(&settings, c).len()).sum::<usize>(), 5);
         assert!(!world.dir.path().join("wallpapers/octo__walls").exists());
-        assert_eq!(world.app().state().rotation.current().map(String::from), current);
+        assert_eq!(world.current(), current);
         world.app().next().unwrap();
         assert!(world.system.shown.lock().unwrap().last().unwrap().0.starts_with(&elsewhere));
         world.app().set_folder(&elsewhere).unwrap();

@@ -346,12 +346,17 @@ impl Main {
         unsafe { GetDlgItem(Some(self.window), id) }.unwrap_or_default()
     }
 
-    /// The part of the screen that the taskbar leaves free.
-    fn work_area(&self) -> RECT {
-        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    /// The monitor that the window is on.
+    fn monitor(&self) -> MONITORINFO {
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: the struct has the size it claims.
-        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut screen) };
-        screen.rcWork
+        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut monitor) };
+        monitor
+    }
+
+    /// The part of it that the taskbar leaves free.
+    fn work_area(&self) -> RECT {
+        self.monitor().rcWork
     }
 
     fn scaled(&self, length: i32) -> i32 {
@@ -477,8 +482,8 @@ impl Main {
 
         let running = settings.slideshow && self.app.system.background_running();
         set_text(self.item(TOGGLE), if running { "&Pause" } else { "Res&ume" });
-        let next = match (state.problem, self.app.due()) {
-            (Some(problem), _) => problem,
+        let next = match (&state.problem, self.app.due()) {
+            (Some(problem), _) => problem.clone(),
             (None, _) if settings.slideshow && !running => "The tray icon is closed".into(),
             (None, Some(due)) => format!("Next change: {}", self.app.system.time_text(due)),
             (None, None) if settings.slideshow => "Waiting for wallpapers".into(),
@@ -494,8 +499,10 @@ impl Main {
         send(self.item(STARTUP), BM_SETCHECK, checked.0 as usize, 0);
         set_text(self.item(FOLDER), &self.app.folder(&settings).display().to_string());
         if self.pending.get() == 0 {
-            let current = state.rotation.current().map(|image| self.app.describe(&settings, image));
-            set_text(self.item(STATUS), &current.map(|name| format!("Now showing {name}")).unwrap_or_default());
+            let shown = self.app.shown(&settings, &state);
+            let names: Vec<_> = shown.iter().map(|shown| self.app.describe(&settings, &shown.image)).collect();
+            let text = if names.is_empty() { String::new() } else { format!("Now showing {}", names.join(" and ")) };
+            set_text(self.item(STATUS), &text);
         }
     }
 
@@ -636,7 +643,8 @@ impl Main {
                 // SAFETY: plain query.
                 let on_list = unsafe { GetFocus() } == self.item(WALLPAPERS);
                 if let Some(image) = self.selected_image().filter(|_| id == SHOW || on_list) {
-                    self.attempt(app.show(&image));
+                    let RECT { left, top, .. } = self.monitor().rcMonitor;
+                    self.attempt(app.show(&image, None, (left, top)));
                 }
             }
             (PREVIEW, BN_CLICKED) => {
@@ -653,8 +661,8 @@ impl Main {
                 let running = app.settings().slideshow && app.system.background_running();
                 self.attempt(if running { app.stop() } else { app.start() });
             }
-            (PREVIOUS, BN_CLICKED) => self.attempt(app.previous().map(drop)),
-            (NEXT, BN_CLICKED) => self.attempt(app.next().map(drop)),
+            (PREVIOUS, BN_CLICKED) => self.attempt(app.previous()),
+            (NEXT, BN_CLICKED) => self.attempt(app.next()),
             (INTERVAL, CBN_SELCHANGE) => {
                 if let Some(minutes) = self.chosen(INTERVAL) {
                     self.attempt(app.set_interval(minutes));

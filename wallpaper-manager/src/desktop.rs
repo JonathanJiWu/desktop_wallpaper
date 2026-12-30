@@ -1,0 +1,815 @@
+//! What is on the monitors, and how it changes.
+
+use std::hash::{BuildHasher, RandomState};
+
+use crate::app::App;
+use crate::monitor::{Image, Monitor};
+use crate::picture::{Size, Sizes};
+use crate::rotation::{Choice, Scene};
+use crate::store::{Mode, Settings, State};
+use crate::{Error, Result};
+
+/// Seconds to wait after no wallpaper could be shown, unless the interval is shorter.
+const RETRY_AFTER: u64 = 5 * 60;
+
+/// Images that Windows can't show shouldn't end the slideshow, but if there are this many, it is
+/// probably not because of the images.
+const MOST_FAILURES: usize = 20;
+
+/// Where one wallpaper goes: to a monitor, or to all of them.
+struct Place {
+    /// Stands for the monitor in the rotation. 0 for all of several.
+    key: u32,
+    /// None if there is no need to tell Windows which one.
+    monitor: Option<Monitor>,
+}
+
+fn places(monitors: &[Monitor], mode: Mode) -> Vec<Place> {
+    match monitors {
+        [only] => vec![Place { key: only.key(), monitor: None }],
+        [_, _, ..] if mode != Mode::Span => {
+            monitors.iter().map(|monitor| Place { key: monitor.key(), monitor: Some(monitor.clone()) }).collect()
+        }
+        _ => vec![Place { key: 0, monitor: None }],
+    }
+}
+
+/// What a scene has for a place. If there is only one place, anything will do.
+fn find_in<'a>(scene: &'a [(u32, String)], place: &Place) -> Option<&'a str> {
+    let own = scene.iter().find(|(key, _)| *key == place.key);
+    own.or_else(|| scene.first().filter(|_| place.monitor.is_none())).map(|(_, image)| image.as_str())
+}
+
+/// A wallpaper that is on the desktop.
+pub struct Shown {
+    /// The monitor and its number, counted from the left. None if there is no need to say which.
+    pub monitor: Option<(usize, Monitor)>,
+    /// Named as in the slideshow.
+    pub image: String,
+}
+
+/// Which wallpapers may be used for monitors that have none.
+#[derive(Clone, Copy, PartialEq)]
+enum New {
+    None,
+    /// Those that suit the monitor and aren't on another one.
+    Suitable,
+    Any,
+}
+
+impl App<'_> {
+    /// The scheduled change to other wallpapers.
+    pub fn advance(&self) -> Result<()> {
+        self.change_and_tell(|change| change.renew())
+    }
+
+    /// Retraces the steps after going back, or else shows something new.
+    pub fn next(&self) -> Result<()> {
+        self.change_and_tell(|change| if change.retrace(false).is_ok() { Ok(()) } else { change.renew() })
+    }
+
+    pub fn previous(&self) -> Result<()> {
+        self.change_and_tell(|change| change.retrace(true))
+    }
+
+    /// Shows one particular image, named as in the slideshow, on the monitor with this number.
+    /// Otherwise on the one at this point of the desktop, unless it suits another one better.
+    pub fn show(&self, image: &str, on: Option<usize>, near: (i32, i32)) -> Result<()> {
+        self.change_and_tell(|change| change.show(image, on, near))
+    }
+
+    /// Applies to the current wallpapers at once and to every later one.
+    pub fn set_mode(&self, mode: Mode) -> Result<()> {
+        self.change_and_tell(|change| {
+            change.settings.mode = mode;
+            change.places = places(&change.monitors, mode);
+            if change.state.rotation.current().is_empty() {
+                return Ok(());
+            }
+            change.settle(true, if change.settings.slideshow { New::Any } else { New::None })
+        })
+    }
+
+    /// Gives monitors wallpapers of their own that have been plugged in or turned.
+    pub fn arrange(&self) {
+        let Ok((settings, state)) = self.store.load() else { return };
+        let current = state.rotation.current();
+        let places = places(&self.system.monitors(), settings.mode);
+        // An only monitor may well have what was meant for all.
+        let is_for = |key: u32, place: &Place| key == place.key || (key == 0 && place.monitor.is_none());
+        let has_own = |place: &Place| current.iter().any(|(key, _)| is_for(*key, place));
+        let arranged = places.len() == current.len() && places.iter().all(has_own);
+        // Without knowing the monitors, better leave everything as it is.
+        if settings.slideshow && !current.is_empty() && !arranged && places[0].key != 0 {
+            self.settle(New::Any);
+        }
+    }
+
+    /// Whether a monitor has no wallpaper of ours, or one that no longer exists.
+    pub(crate) fn has_gaps(&self) -> bool {
+        let Ok((settings, state)) = self.store.load() else { return false };
+        let exists = |image: &str| self.file(&settings, image).is_file();
+        let current = state.rotation.current();
+        places(&self.system.monitors(), settings.mode).iter().any(|place| !find_in(current, place).is_some_and(exists))
+    }
+
+    /// Fills those gaps with whatever there is.
+    pub(crate) fn fill_gaps(&self) {
+        self.settle(New::Any);
+    }
+
+    /// Fills them only with what suits the monitors, while more is still being downloaded.
+    pub(crate) fn begin_to_fill_gaps(&self) {
+        self.settle(New::Suitable);
+    }
+
+    fn settle(&self, new: New) {
+        let before = self.state().rotation.current().to_vec();
+        // If this fails, nothing has changed, and there will be another opportunity.
+        let _ = self.change(|change| change.settle(false, new));
+        // To announce something every time would make the tray try again at once, and forever.
+        if self.state().rotation.current() != before {
+            self.system.announce();
+        }
+    }
+
+    fn change_and_tell(&self, action: impl FnOnce(&mut Change) -> Result<()>) -> Result<()> {
+        let result = self.change(action);
+        self.system.announce();
+        result
+    }
+
+    fn change(&self, action: impl FnOnce(&mut Change) -> Result<()>) -> Result<()> {
+        let monitors = self.system.monitors();
+        // With one monitor, it doesn't matter how large the images are.
+        let mut sizes = (monitors.len() > 1).then(|| self.store.sizes());
+        if sizes.is_some() {
+            // The first time, thousands of files may have to be opened. The others shouldn't have
+            // to wait for the settings during that time.
+            self.images_with_sizes(&self.settings(), &mut sizes);
+        }
+        self.store.update(|settings, state| {
+            let images = self.images_with_sizes(settings, &mut sizes);
+            if let Some(sizes) = &mut sizes {
+                self.store.save_sizes(sizes, &images);
+            }
+            let places = places(&monitors, settings.mode);
+            action(&mut Change { app: self, settings, state, monitors, places, images })
+        })
+    }
+
+    /// The images the slideshow chooses from.
+    fn images_with_sizes(&self, settings: &Settings, sizes: &mut Option<Sizes>) -> Vec<Image> {
+        let mut images = Vec::new();
+        for (name, image) in self.enabled_images(settings) {
+            let file = || self.file(settings, &name);
+            let size = sizes.as_mut().and_then(|sizes| sizes.of(&name, &file(), image.size, image.modified));
+            images.push(Image { name, size });
+        }
+        images
+    }
+
+    /// What is on the desktop, monitor by monitor.
+    pub fn shown(&self, settings: &Settings, state: &State) -> Vec<Shown> {
+        let current = state.rotation.current();
+        let place_of = |(number, place): (usize, Place)| {
+            let image = find_in(current, &place)?.to_string();
+            Some(Shown { monitor: place.monitor.map(|monitor| (number, monitor)), image })
+        };
+        let shown: Vec<_> = (1..).zip(places(&self.system.monitors(), settings.mode)).filter_map(place_of).collect();
+        // After an update or while the slideshow is paused, all of them may still have the same.
+        let same = || current.first().map(|(_, image)| Shown { monitor: None, image: image.clone() });
+        if shown.is_empty() { same().into_iter().collect() } else { shown }
+    }
+}
+
+/// One change of what is on the desktop, during which no other process can interfere.
+struct Change<'a> {
+    app: &'a App<'a>,
+    settings: &'a mut Settings,
+    state: &'a mut State,
+    monitors: Vec<Monitor>,
+    places: Vec<Place>,
+    images: Vec<Image>,
+}
+
+impl Change<'_> {
+    /// Shows something new everywhere.
+    fn renew(&mut self) -> Result<()> {
+        self.need_images()?;
+        let mut images = vec![None; self.places.len()];
+        let problem = self.fill(&mut images, New::Any);
+        let scene = self.to_scene(images);
+        if scene.is_empty() {
+            let problem = problem.unwrap_or_else(|| Error::new("No wallpaper could be shown."));
+            self.state.problem = Some(problem.to_string());
+            // Makes the next attempt due in a few minutes.
+            let interval = u64::from(self.settings.interval_minutes) * 60;
+            self.state.changed = self.app.system.now().saturating_sub(interval.saturating_sub(RETRY_AFTER));
+            return Err(problem);
+        }
+        self.state.rotation.push(scene);
+        self.state.away.clear();
+        self.restart_countdown();
+        Ok(())
+    }
+
+    /// Goes one step back in the history, or forward again.
+    fn retrace(&mut self, back: bool) -> Result<()> {
+        self.need_images()?;
+        let mut problem = Error::new("There is no earlier wallpaper.");
+        let mut rotation = self.state.rotation.clone();
+        let exists = |image: &str| self.images.iter().any(|other| other.name == image);
+        let usable = |scene: &Scene| -> Option<Vec<String>> {
+            let images = self.places.iter().map(|place| find_in(scene, place).filter(|image| exists(image)));
+            images.map(|image| image.map(String::from)).collect()
+        };
+        while let Some(images) = if back { rotation.earlier(usable) } else { rotation.later(usable) } {
+            let result = images.iter().enumerate().try_for_each(|(index, image)| self.put(index, image));
+            match result {
+                Ok(()) => {
+                    self.state.rotation = rotation;
+                    self.state.away.clear();
+                    self.restart_countdown();
+                    return Ok(());
+                }
+                Err(error) => problem = error,
+            }
+        }
+        Err(problem)
+    }
+
+    fn show(&mut self, image: &str, on: Option<usize>, near: (i32, i32)) -> Result<()> {
+        let index = match on {
+            Some(number) => self.index_of(number)?,
+            None => {
+                let is_near = |place: &Place| place.monitor.as_ref().is_some_and(|monitor| monitor.contains(near));
+                let near = self.places.iter().position(is_near).unwrap_or(0);
+                let mut indexes = [near].into_iter().chain(0..self.places.len());
+                indexes.find(|index| self.suits(*index, image)).unwrap_or(near)
+            }
+        };
+        self.put(index, image)?;
+        let current = self.state.rotation.current();
+        let of_place = |(other, place): (usize, &Place)| {
+            // What was on all monitors is still on this one.
+            let mut old =
+                current.iter().filter(|(key, _)| [place.key, 0].contains(key)).map(|(_, image)| image.as_str());
+            Some((place.key, if other == index { image } else { old.next()? }.to_string()))
+        };
+        let scene = self.places.iter().enumerate().filter_map(of_place).collect();
+        self.state.rotation.show(scene);
+        self.restart_countdown();
+        Ok(())
+    }
+
+    /// The place of the monitor with this number.
+    fn index_of(&self, number: usize) -> Result<usize> {
+        if (1..=self.places.len()).contains(&number) {
+            return Ok(number - 1);
+        }
+        Err(Error::new(match self.monitors.len() {
+            0 | 1 => format!("There is no monitor {number}, there is only one."),
+            count if count > self.places.len() => {
+                "In the display mode Span, one wallpaper covers all monitors.".to_string()
+            }
+            count => format!("There is no monitor {number}. There are {count}, counted from the left."),
+        }))
+    }
+
+    /// Makes sure that every place has a wallpaper. Those that have one keep it, and monitors that
+    /// come back get back what they had. `again` shows even what is there already.
+    fn settle(&mut self, again: bool, new: New) -> Result<()> {
+        let before = self.state.rotation.current().to_vec();
+        let mut images = vec![None; self.places.len()];
+        // One that was on all monitors goes to the first one that it suits.
+        let mut spare = before.first().filter(|(key, _)| *key == 0 || self.places[0].monitor.is_none());
+        let mut problem = None;
+        for (index, found) in images.iter_mut().enumerate() {
+            let key = self.places[index].key;
+            let own = |scene: &'_ Scene| scene.iter().find(|(other, _)| *other == key).map(|(_, image)| image.clone());
+            let is_there = |image: &String| self.app.file(self.settings, image).is_file();
+            let there = own(&before);
+            let image = there.clone().or_else(|| own(&self.state.away));
+            let image =
+                image.or_else(|| spare.take_if(|(_, image)| self.suits(index, image)).map(|(_, image)| image.clone()));
+            let Some(image) = image.filter(is_there) else { continue };
+            let result = if there.is_none() || again { self.put(index, &image) } else { Ok(()) };
+            match result {
+                Ok(()) => *found = Some(image),
+                Err(error) => problem = Some(error),
+            }
+        }
+        let anything_kept = images.iter().any(Option::is_some);
+        if new != New::None {
+            problem = self.fill(&mut images, new).or(problem);
+        }
+        let scene = self.to_scene(images);
+        if scene.is_empty() {
+            return problem.map_or(Ok(()), Err);
+        }
+        let is_gone = |(key, _): &(u32, String)| *key != 0 && scene.iter().all(|(other, _)| other != key);
+        self.state.away.extend(before);
+        self.state.away.retain(is_gone);
+        if anything_kept {
+            self.state.rotation.replace(scene);
+        } else {
+            self.state.rotation.push(scene);
+            self.restart_countdown();
+        }
+        Ok(())
+    }
+
+    /// Finds wallpapers for the places that have none. Returns the last thing that went wrong.
+    fn fill(&mut self, images: &mut [Option<String>], new: New) -> Option<Error> {
+        let mut problem = None;
+        let mut failures = 0;
+        while failures < MOST_FAILURES {
+            let of_place = |place: &Place| {
+                let is_free = |image: &&Image| !images.iter().flatten().any(|taken| *taken == image.name);
+                let choice = match &place.monitor {
+                    None => self.images.iter().map(|image| image.name.as_str()).collect(),
+                    Some(monitor) if new == New::Suitable => {
+                        let suits = |image: &&Image| image.size.is_some_and(|size| monitor.suits(size));
+                        let suitable = self.images.iter().filter(suits).filter(is_free);
+                        suitable.map(|image| image.name.as_str()).collect()
+                    }
+                    Some(monitor) => monitor.choose_from(&self.images),
+                };
+                Choice { monitor: place.key, images: choice }
+            };
+            let choices: Vec<_> = self.places.iter().map(of_place).collect();
+            let picked = self.state.rotation.pick(&choices, images, &mut || RandomState::new().hash_one(0));
+            let Some((index, image)) = picked else { break };
+            match self.put(index, &image) {
+                Ok(()) => images[index] = Some(image),
+                Err(error) => {
+                    problem = Some(error);
+                    failures += 1;
+                    self.images.retain(|other| other.name != image);
+                }
+            }
+        }
+        problem
+    }
+
+    fn put(&self, index: usize, image: &str) -> Result<()> {
+        let file = self.app.file(self.settings, image);
+        self.app.system.set_wallpaper(&file, self.settings.mode, self.places[index].monitor.as_ref())
+    }
+
+    fn suits(&self, index: usize, image: &str) -> bool {
+        let size = || Size::of(&self.app.file(self.settings, image)).ok().flatten();
+        self.places[index].monitor.as_ref().is_none_or(|monitor| size().is_none_or(|size| monitor.suits(size)))
+    }
+
+    fn to_scene(&self, images: Vec<Option<String>>) -> Scene {
+        self.places.iter().zip(images).filter_map(|(place, image)| Some((place.key, image?))).collect()
+    }
+
+    fn need_images(&self) -> Result<()> {
+        if self.images.is_empty() {
+            return Err(Error::new("There are no wallpapers to show. Add a collection or enable one."));
+        }
+        Ok(())
+    }
+
+    fn restart_countdown(&mut self) {
+        self.state.changed = self.app.system.now();
+        self.state.problem = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::testing::World;
+
+    const WIDE: (&str, u32, u32) = ("first", 1920, 1080);
+    const WIDE_TOO: (&str, u32, u32) = ("second", 1920, 1080);
+    const UPRIGHT: (&str, u32, u32) = ("second", 1080, 1920);
+
+    /// As many wide and as many tall pictures as told, large enough for the monitors above.
+    fn world(monitors: &[(&str, u32, u32)], wide: usize, tall: usize) -> World {
+        let world = World::new();
+        world.connect(monitors);
+        world.add_pictures("octo/walls", &[(wide, "wide", 3840, 2160), (tall, "tall", 2160, 3840)]);
+        world
+    }
+
+    fn change_count(world: &World) -> usize {
+        world.system.shown.lock().unwrap().len()
+    }
+
+    #[test]
+    fn two_monitors_get_two_different_wallpapers_and_share_the_round() {
+        let world = world(&[WIDE, WIDE_TOO], 10, 0);
+        for _ in 0..3 {
+            let mut round: HashSet<_> = world.screens().into_iter().collect();
+            for _ in 0..4 {
+                world.app().advance().unwrap();
+                assert_ne!(world.screens()[0], world.screens()[1]);
+                round.extend(world.screens());
+            }
+            assert_eq!(round.len(), 10, "each of them once before any comes again");
+            world.app().advance().unwrap();
+        }
+        assert_eq!(world.current().len(), 2);
+    }
+
+    #[test]
+    fn wallpapers_suit_the_way_a_monitor_is_turned() {
+        for monitors in [[WIDE, UPRIGHT], [UPRIGHT, WIDE]] {
+            let world = world(&monitors, 6, 4);
+            for _ in 0..20 {
+                for ((_, width, height), image) in monitors.iter().zip(world.screens()) {
+                    assert_eq!(image.starts_with("tall"), width < height, "{image} on {width} x {height}");
+                }
+                world.app().advance().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_suitable_wallpaper_a_monitor_shows_what_there_is() {
+        let world = world(&[WIDE, UPRIGHT], 5, 0);
+        for _ in 0..10 {
+            let screens = world.screens();
+            assert!(screens.iter().all(|image| image.starts_with("wide")) && screens[0] != screens[1], "{screens:?}");
+            world.app().advance().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_large_monitor_gets_large_wallpapers_and_a_small_one_all_of_them() {
+        let world = World::new();
+        world.connect(&[("large", 3840, 2160), ("small", 1280, 720)]);
+        world.add_pictures("octo/walls", &[(12, "large", 3840, 2160), (12, "small", 1920, 1080)]);
+        let mut on_the_small_one = HashSet::new();
+        for _ in 0..60 {
+            // The very first ones are just the first that were downloaded.
+            world.app().advance().unwrap();
+            let screens = world.screens();
+            assert!(screens[0].starts_with("large"), "{screens:?}");
+            on_the_small_one.insert(screens[1].clone());
+        }
+        assert!((0..12).all(|n| on_the_small_one.contains(&format!("small-{n}.png"))), "{on_the_small_one:?}");
+    }
+
+    #[test]
+    fn with_a_single_wallpaper_both_monitors_show_it() {
+        let world = world(&[WIDE, WIDE_TOO], 1, 0);
+        for _ in 0..3 {
+            assert_eq!(world.screens(), ["wide-0.png", "wide-0.png"]);
+            world.app().advance().unwrap();
+        }
+    }
+
+    #[test]
+    fn span_shows_one_wallpaper_on_all_monitors() {
+        let world = world(&[WIDE, UPRIGHT], 6, 6);
+        let before = world.screens();
+        world.app().set_mode(Mode::Span).unwrap();
+        assert_eq!(world.screens(), [before[0].clone(), before[0].clone()]);
+        assert_eq!(world.app().shown(&world.app().settings(), &world.app().state()).len(), 1);
+        world.app().set_mode(Mode::Fit).unwrap();
+        assert_eq!(world.screens(), before, "as if nothing had happened");
+        world.app().set_mode(Mode::Span).unwrap();
+        world.app().advance().unwrap();
+        let spanned = world.screens();
+        assert_eq!(spanned[0], spanned[1]);
+        world.app().set_mode(Mode::Fill).unwrap();
+        let screens = world.screens();
+        assert!(screens[0].starts_with("wide") && screens[1].starts_with("tall"), "{screens:?}");
+        assert!(screens.contains(&spanned[0]), "it stays on the monitor it suits: {spanned:?}, then {screens:?}");
+        assert!(world.system.shown.lock().unwrap().iter().rev().take(2).all(|(_, mode)| *mode == Mode::Fill));
+    }
+
+    #[test]
+    fn a_monitor_that_is_plugged_in_gets_a_wallpaper_of_its_own() {
+        let world = world(&[WIDE], 6, 6);
+        let before = world.screens();
+        world.pass_time(100);
+        world.connect(&[UPRIGHT, WIDE]);
+        world.app().arrange();
+        let screens = world.screens();
+        assert_eq!(screens[1], before[0], "the first one keeps what it has, although it is the right one now");
+        assert!(screens[0].starts_with("tall"), "{screens:?}");
+        assert_eq!(world.app().state().changed, 1_000_000, "the next change is due at the same time as before");
+        assert!(world.app().previous().unwrap_err().to_string().contains("earlier"), "that wasn't another change");
+
+        let count = change_count(&world);
+        world.app().arrange();
+        assert_eq!((world.screens(), change_count(&world)), (screens, count), "once is enough");
+    }
+
+    #[test]
+    fn a_monitor_that_comes_back_gets_its_wallpaper_back() {
+        let world = world(&[WIDE, WIDE_TOO], 20, 0);
+        let before = world.screens();
+        world.connect(&[WIDE]);
+        world.app().arrange();
+        assert_eq!((world.screens(), world.current().len()), (vec![before[0].clone()], 1));
+        world.connect(&[WIDE, WIDE_TOO]);
+        assert_ne!(world.screens(), before, "this Windows has forgotten it");
+        world.app().arrange();
+        assert_eq!(world.screens(), before);
+
+        // But not after the wallpaper has changed.
+        world.connect(&[WIDE_TOO]);
+        world.app().arrange();
+        assert_eq!(world.screens(), [before[1].clone()]);
+        world.app().advance().unwrap();
+        let alone = world.screens();
+        world.connect(&[WIDE, WIDE_TOO]);
+        world.app().arrange();
+        let screens = world.screens();
+        assert_eq!(screens[1], alone[0]);
+        assert!(screens[0] != before[0] && screens[0] != screens[1], "{before:?}, then {screens:?}");
+    }
+
+    #[test]
+    fn a_monitor_that_is_turned_gets_a_wallpaper_that_suits_it() {
+        let world = world(&[WIDE, WIDE_TOO], 6, 6);
+        let before = world.screens();
+        world.connect(&[WIDE, UPRIGHT]);
+        world.app().arrange();
+        let screens = world.screens();
+        assert_eq!(screens[0], before[0]);
+        assert!(screens[1].starts_with("tall"), "{screens:?}");
+        world.connect(&[WIDE, WIDE_TOO]);
+        world.app().arrange();
+        assert_eq!(world.screens(), before);
+    }
+
+    #[test]
+    fn while_paused_new_monitors_are_left_alone() {
+        let world = world(&[WIDE], 6, 6);
+        world.app().stop().unwrap();
+        world.connect(&[WIDE, UPRIGHT]);
+        let count = change_count(&world);
+        world.app().arrange();
+        world.app().set_mode(Mode::Fit).unwrap();
+        assert_eq!(change_count(&world), count + 1, "only what is there gets the new mode");
+        world.app().start().unwrap();
+        assert!(world.screens()[1].starts_with("tall"));
+    }
+
+    #[test]
+    fn previous_and_next_go_through_what_was_on_all_monitors() {
+        let world = world(&[WIDE, UPRIGHT], 10, 10);
+        let mut seen = vec![world.screens()];
+        for _ in 0..2 {
+            world.app().next().unwrap();
+            seen.push(world.screens());
+        }
+        for index in [1, 0] {
+            world.app().previous().unwrap();
+            assert_eq!(world.screens(), seen[index]);
+        }
+        assert!(world.app().previous().is_err());
+        for index in [1, 2] {
+            world.app().next().unwrap();
+            assert_eq!(world.screens(), seen[index]);
+        }
+    }
+
+    #[test]
+    fn previous_skips_what_was_there_before_a_monitor_was_plugged_in() {
+        let world = world(&[WIDE], 10, 0);
+        let first = world.screens();
+        world.app().advance().unwrap();
+        world.connect(&[WIDE, WIDE_TOO]);
+        world.app().arrange();
+        assert!(world.app().previous().is_err());
+        world.app().advance().unwrap();
+        world.app().previous().unwrap();
+        world.connect(&[WIDE]);
+        world.app().arrange();
+        world.app().previous().unwrap();
+        assert_eq!(world.screens(), first, "without the monitor, it is of use again");
+    }
+
+    #[test]
+    fn a_picked_wallpaper_goes_to_one_monitor() {
+        let world = world(&[WIDE, UPRIGHT], 10, 10);
+        let before = world.screens();
+        let new = (0..).map(|n| format!("octo__walls/wide-{n}.png")).find(|name| !name.ends_with(&before[0])).unwrap();
+        let file = new.rsplit('/').next().unwrap();
+        world.pass_time(100);
+        world.app().show(&new, Some(2), (0, 0)).unwrap();
+        assert_eq!(world.screens(), [before[0].as_str(), file]);
+        assert_eq!(world.app().state().changed, 1_000_100);
+        world.app().previous().unwrap();
+        assert_eq!(world.screens(), before);
+        for (number, part) in [(0, "There are 2"), (3, "There are 2")] {
+            let error = world.app().show(&new, Some(number), (0, 0)).unwrap_err().to_string();
+            assert!(error.contains(part), "{error}");
+        }
+        world.app().set_mode(Mode::Span).unwrap();
+        assert!(world.app().show(&new, Some(2), (0, 0)).unwrap_err().to_string().contains("Span"));
+        world.connect(&[WIDE]);
+        assert!(world.app().show(&new, Some(2), (0, 0)).unwrap_err().to_string().contains("only one"));
+        world.app().show(&new, Some(1), (0, 0)).unwrap();
+        assert_eq!(world.screens(), [file]);
+    }
+
+    #[test]
+    fn without_saying_where_a_picked_wallpaper_goes_where_it_suits() {
+        let world = world(&[WIDE, UPRIGHT, ("third", 1920, 1080)], 10, 10);
+        let show = |kind: &str, near: (i32, i32)| {
+            let before = world.screens();
+            let new = (0..).map(|n| format!("{kind}-{n}.png")).find(|name| !before.contains(name)).unwrap();
+            world.app().show(&format!("octo__walls/{new}"), None, near).unwrap();
+            let changed: Vec<_> = (1..).zip(before.iter().zip(world.screens())).filter(|(_, (a, b))| *a != b).collect();
+            assert_eq!((changed.len(), changed[0].1.1.clone()), (1, new));
+            changed[0].0
+        };
+        assert_eq!(show("wide", (0, 0)), 1);
+        assert_eq!(show("wide", (3100, 500)), 3, "where the window is");
+        assert_eq!(show("wide", (2000, 500)), 1, "the window is on the upright one");
+        assert_eq!(show("tall", (0, 0)), 2);
+        assert_eq!(show("wide", (-5000, 0)), 1, "nowhere");
+    }
+
+    #[test]
+    fn a_picked_wallpaper_leaves_the_users_own_on_the_other_monitor() {
+        let world = World::new();
+        world.connect(&[WIDE, UPRIGHT]);
+        world.app().stop().unwrap();
+        world.add_pictures("octo/walls", &[(5, "wide", 3840, 2160), (5, "tall", 2160, 3840)]);
+        world.app().show("octo__walls/wide-1.png", None, (0, 0)).unwrap();
+        assert_eq!(world.screens(), ["wide-1.png", "none"]);
+        assert_eq!(world.current(), ["octo__walls/wide-1.png"]);
+        world.app().start().unwrap();
+        assert_eq!(world.screens()[0], "wide-1.png");
+        assert!(world.screens()[1].starts_with("tall"));
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_shown_is_replaced_on_its_monitor_only() {
+        let world = world(&[WIDE, UPRIGHT], 6, 6);
+        *world.system.broken.lock().unwrap() = (0..5).map(|n| format!("tall-{n}.")).collect();
+        for _ in 0..12 {
+            let count = change_count(&world);
+            world.app().advance().unwrap();
+            assert_eq!(change_count(&world), count + 2, "nothing changes twice");
+            assert_eq!(world.screens()[1], "tall-5.png");
+        }
+        *world.system.broken.lock().unwrap() = vec!["tall".into()];
+        world.app().advance().unwrap();
+        assert!(world.screens()[1].starts_with("wide"), "better than nothing");
+        assert_eq!(world.app().state().problem, None);
+    }
+
+    #[test]
+    fn after_an_update_the_wallpaper_stays_on_the_monitor_it_suits() {
+        for monitors in [[WIDE, UPRIGHT], [UPRIGHT, WIDE], [WIDE, WIDE_TOO]] {
+            let world = world(&[], 6, 6);
+            let state = r#"{ "rotation": { "seed": 5, "position": 7, "history": ["octo__walls/wide-3.png"], "cursor": 0 }, "changed": 999000 }"#;
+            std::fs::write(world.dir.path().join("settings/state.json"), state).unwrap();
+            world.connect(&monitors);
+            let shown = world.app().shown(&world.app().settings(), &world.app().state());
+            assert!(shown.len() == 1 && shown[0].monitor.is_none() && shown[0].image.ends_with("wide-3.png"));
+            world.app().arrange();
+            let screens = world.screens();
+            let keeps = monitors.iter().position(|monitor| monitor.1 > monitor.2).unwrap();
+            assert_eq!(screens[keeps], "wide-3.png");
+            assert_eq!(screens[1 - keeps].starts_with("tall"), monitors[1 - keeps] == UPRIGHT, "{screens:?}");
+            assert_ne!(screens[0], screens[1]);
+            assert_eq!(world.app().state().changed, 999_000);
+        }
+    }
+
+    #[test]
+    fn after_an_update_an_only_monitor_is_left_alone() {
+        let world = world(&[], 6, 0);
+        let count = change_count(&world);
+        assert_eq!(world.app().state().rotation.current()[0].0, 0);
+        world.connect(&[WIDE]);
+        world.app().arrange();
+        assert_eq!(change_count(&world), count);
+    }
+
+    #[test]
+    fn during_the_first_download_each_monitor_waits_for_something_that_suits_it() {
+        let world = World::new();
+        world.connect(&[WIDE, WIDE_TOO, ("third", 1080, 1920)]);
+        world.publish_pictures("octo/walls", &[(5, "tall", 2160, 3840), (5, "wide", 3840, 2160)]);
+        let seen = Mutex::new(Vec::new());
+        let watch = |_| {
+            world.pass_time(2);
+            seen.lock().unwrap().push(world.screens());
+        };
+        world.app().add("octo/walls", &watch, &AtomicBool::new(false)).unwrap();
+        for screens in seen.into_inner().unwrap() {
+            assert!(screens[..2].iter().all(|image| image == "none" || image.starts_with("wide")), "{screens:?}");
+            assert!(screens[2] == "none" || screens[2].starts_with("tall"), "{screens:?}");
+        }
+        let screens: HashSet<_> = world.screens().into_iter().collect();
+        assert!(screens.len() == 3 && !screens.contains("none"), "{screens:?}");
+        assert!(change_count(&world) <= 3, "and nothing changes twice");
+    }
+
+    #[test]
+    fn after_the_first_download_nobody_is_left_without_a_wallpaper() {
+        let world = world(&[WIDE, UPRIGHT], 5, 0);
+        assert!(world.screens().iter().all(|image| image.starts_with("wide")), "{:?}", world.screens());
+        assert_eq!(change_count(&world), 2);
+    }
+
+    #[test]
+    fn a_wallpaper_that_is_removed_makes_room_on_either_monitor() {
+        for removed in [0, 1] {
+            let world = World::new();
+            world.connect(&[WIDE, UPRIGHT]);
+            world.add_pictures("wide/walls", &[(3, "wide", 3840, 2160)]);
+            world.add_pictures("tall/walls", &[(3, "tall", 2160, 3840)]);
+            world.app().advance().unwrap();
+            let name = ["wide/walls", "tall/walls"][removed];
+            world.app().remove(&world.app().find(name).unwrap()).unwrap();
+            let left = ["tall", "wide"][removed];
+            assert!(world.screens().iter().all(|image| image.starts_with(left)), "{name}: {:?}", world.screens());
+        }
+    }
+
+    #[test]
+    fn the_tray_arranges_wallpapers_without_running_wild() {
+        let (world, last_attempt) = (world(&[WIDE], 6, 6), Cell::new(0));
+        assert_eq!(world.app().keep_time(&last_attempt), Some(600));
+        world.connect(&[WIDE, UPRIGHT]);
+        let announcements = || world.system.announcements.load(Ordering::Relaxed);
+        let before = announcements();
+        world.app().keep_time(&last_attempt);
+        assert!(world.screens()[1].starts_with("tall"));
+        assert_eq!(announcements(), before + 1, "the window has to know");
+
+        // Nothing can be shown on the next monitor. That must not lead to another attempt at once.
+        *world.system.broken.lock().unwrap() = vec!["octo".into(), "wide".into(), "tall".into()];
+        world.connect(&[WIDE, UPRIGHT, ("third", 1920, 1080)]);
+        let before = announcements();
+        world.app().keep_time(&last_attempt);
+        assert_eq!(announcements(), before);
+        world.system.broken.lock().unwrap().clear();
+        world.app().keep_time(&last_attempt);
+        assert!(world.screens()[2].starts_with("wide"));
+    }
+
+    #[test]
+    fn while_the_wallpapers_are_out_of_reach_everything_stays_as_it_is() {
+        let world = world(&[WIDE, UPRIGHT], 6, 6);
+        let (folder, away) = (world.dir.path().join("wallpapers"), world.dir.path().join("away"));
+        std::fs::rename(&folder, &away).unwrap();
+        world.connect(&[WIDE, UPRIGHT, ("third", 1920, 1080)]);
+        let (before, count) = (world.current(), change_count(&world));
+        world.app().arrange();
+        world.app().set_mode(Mode::Fit).unwrap();
+        assert_eq!((world.current(), change_count(&world)), (before.clone(), count));
+        std::fs::rename(&away, &folder).unwrap();
+        world.app().arrange();
+        assert_eq!(world.current()[..2], before);
+        assert!(world.screens()[2].starts_with("wide"));
+    }
+
+    #[test]
+    fn monitors_that_cannot_be_seen_at_the_moment_change_nothing() {
+        let world = world(&[WIDE, UPRIGHT], 6, 6);
+        let before = world.current();
+        world.connect(&[]);
+        world.app().arrange();
+        assert_eq!(world.current(), before);
+        world.connect(&[WIDE, UPRIGHT]);
+        world.app().arrange();
+        assert_eq!(world.current(), before);
+    }
+
+    #[test]
+    fn files_are_measured_once_and_only_if_there_are_several_monitors() {
+        let world = world(&[WIDE], 5, 5);
+        let sizes = world.dir.path().join("settings/sizes.json");
+        world.app().advance().unwrap();
+        assert!(!sizes.exists());
+        world.connect(&[WIDE, UPRIGHT]);
+        world.app().advance().unwrap();
+        let saved = std::fs::read_to_string(&sizes).unwrap();
+        assert_eq!(saved.matches("\"width\": 3840").count(), 5, "{saved}");
+        // Only a mark shows whether the file is written again.
+        std::fs::write(&sizes, saved.clone() + " ").unwrap();
+        world.app().advance().unwrap();
+        assert_eq!(std::fs::read_to_string(&sizes).unwrap(), saved.clone() + " ");
+        world.add_pictures("cat/pics", &[(2, "more", 3840, 2160)]);
+        world.app().remove(&world.app().find("octo/walls").unwrap()).unwrap();
+        world.add_pictures("dog/art", &[(1, "last", 3840, 2160)]);
+        world.app().advance().unwrap();
+        let saved = std::fs::read_to_string(&sizes).unwrap();
+        assert!(
+            saved.contains("cat__pics/") && saved.contains("dog__art/") && !saved.contains("octo__walls/"),
+            "{saved}"
+        );
+    }
+}

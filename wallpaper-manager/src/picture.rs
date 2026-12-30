@@ -1,7 +1,8 @@
-//! How large an image is, read from the first bytes of its file without decoding it.
+//! How large images are, read from the first bytes of their files without decoding them.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -15,8 +16,45 @@ pub struct Size {
 
 impl Size {
     /// None if the file isn't an image or is damaged.
-    pub fn of(file: &Path) -> Option<Size> {
-        read(&mut BufReader::new(File::open(file).ok()?))
+    pub fn of(file: &Path) -> io::Result<Option<Size>> {
+        Ok(read(&mut BufReader::new(File::open(file)?)))
+    }
+}
+
+/// Remembers the sizes of images, so that not every file has to be opened every time.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Sizes {
+    known: BTreeMap<String, Known>,
+    /// Whether there is anything to save.
+    #[serde(skip)]
+    pub news: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Known {
+    bytes: u64,
+    modified: u64,
+    size: Option<Size>,
+}
+
+impl Sizes {
+    /// The size of an image. Its file is opened only if it is new or isn't what it was before,
+    /// judging by its length and the time of the last change.
+    pub fn of(&mut self, name: &str, file: &Path, bytes: u64, modified: u64) -> Option<Size> {
+        if let Some(known) = self.known.get(name).filter(|known| (known.bytes, known.modified) == (bytes, modified)) {
+            return known.size;
+        }
+        // If another program has the file at the moment, there will be another opportunity.
+        let size = Size::of(file).ok()?;
+        self.known.insert(name.into(), Known { bytes, modified, size });
+        self.news = true;
+        size
+    }
+
+    /// Forgets all other images.
+    pub fn keep_only(&mut self, names: &HashSet<&str>) {
+        self.known.retain(|name, _| names.contains(name.as_str()));
     }
 }
 
@@ -173,5 +211,30 @@ mod tests {
             assert_eq!(size(&[file]), None, "{file:?}");
         }
         assert_eq!(size(&[b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", &0u32.to_be_bytes(), &5u32.to_be_bytes()]), None);
+    }
+
+    #[test]
+    fn sizes_are_remembered_until_the_file_changes() {
+        let dir = crate::testing::TempDir::new();
+        let file = dir.path().join("a.png");
+        let write = |width, height| std::fs::write(&file, crate::testing::picture(1, width, height)).unwrap();
+        let expect = |width, height| Some(Size { width, height });
+        let mut sizes = Sizes::default();
+        assert_eq!(sizes.of("a", &file, 2000, 1), None);
+        assert!(!sizes.news, "a file that can't be opened now may be fine later");
+        write(1920, 1080);
+        assert_eq!((sizes.of("a", &file, 2000, 1), sizes.news), (expect(1920, 1080), true));
+        write(1080, 1920);
+        let mut sizes: Sizes = serde_json::from_str(&serde_json::to_string(&sizes).unwrap()).unwrap();
+        assert_eq!((sizes.of("a", &file, 2000, 1), sizes.news), (expect(1920, 1080), false));
+        assert_eq!((sizes.of("a", &file, 2000, 2), sizes.news), (expect(1080, 1920), true));
+        write(3840, 2160);
+        assert_eq!(sizes.of("a", &file, 2001, 2), expect(3840, 2160));
+        std::fs::write(&file, "damaged").unwrap();
+        assert_eq!(sizes.of("b", &file, 7, 1), None);
+        write(1920, 1080);
+        assert_eq!(sizes.of("b", &file, 7, 1), None, "that, too, is remembered");
+        sizes.keep_only(&["b"].into());
+        assert_eq!(sizes.of("a", &file, 2001, 2), expect(1920, 1080), "forgotten, so it was measured again");
     }
 }

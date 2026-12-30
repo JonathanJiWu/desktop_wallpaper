@@ -10,6 +10,8 @@ use serde_json::json;
 
 use crate::app::{App, System};
 use crate::github::{GitHub, Http, Response};
+use crate::monitor::Monitor;
+use crate::picture::Size;
 use crate::store::{Mode, Store};
 use crate::{Error, Result, url};
 
@@ -137,6 +139,15 @@ pub fn image(n: usize, size: usize) -> Vec<u8> {
     bytes
 }
 
+/// The beginning of a real image of this size, different for every `n`.
+pub fn picture(n: usize, width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(format!("picture {n} ").bytes().cycle().take(2000 - bytes.len()));
+    bytes
+}
+
 /// A folder that disappears when the test ends.
 pub struct TempDir(PathBuf);
 
@@ -183,7 +194,12 @@ impl Drop for TempDir {
 /// A desktop that only remembers what it was asked to do.
 #[derive(Default)]
 pub struct FakeSystem {
+    /// Everything that was ever shown, on whatever monitor.
     pub shown: Mutex<Vec<(PathBuf, Mode)>>,
+    /// The monitors that are on.
+    pub monitors: Mutex<Vec<Monitor>>,
+    /// What is on the monitors, by their ids.
+    pub screens: Mutex<HashMap<String, PathBuf>>,
     pub clock: AtomicU64,
     /// Images whose name contains one of these can't be displayed.
     pub broken: Mutex<Vec<String>>,
@@ -193,7 +209,10 @@ pub struct FakeSystem {
 }
 
 impl System for FakeSystem {
-    fn set_wallpaper(&self, image: &Path, mode: Mode) -> Result<()> {
+    fn monitors(&self) -> Vec<Monitor> {
+        self.monitors.lock().unwrap().clone()
+    }
+    fn set_wallpaper(&self, image: &Path, mode: Mode, only: Option<&Monitor>) -> Result<()> {
         assert!(
             !cfg!(windows) || !image.to_string_lossy().contains('/'),
             "Windows needs backslashes: {}",
@@ -201,6 +220,10 @@ impl System for FakeSystem {
         );
         if !image.is_file() || self.broken.lock().unwrap().iter().any(|text| image.to_string_lossy().contains(text)) {
             return Err(Error::new("Windows can't show this image."));
+        }
+        assert!(only.is_none() || mode != Mode::Span, "Windows would show it on all of them");
+        for monitor in self.monitors().iter().filter(|monitor| only.is_none_or(|only| only.id == monitor.id)) {
+            self.screens.lock().unwrap().insert(monitor.id.clone(), image.into());
         }
         self.shown.lock().unwrap().push((image.into(), mode));
         Ok(())
@@ -273,6 +296,46 @@ impl World {
         self.app().add(name, &|_| {}, &AtomicBool::new(false)).unwrap();
     }
 
+    /// Publishes a repository with images of certain sizes: how many, what they are called, their
+    /// width and their height.
+    pub fn publish_pictures(&self, name: &str, kinds: &[(usize, &str, u32, u32)]) {
+        let salt = name.len() * 1000;
+        let of_kind = |(number, (count, kind, width, height)): (usize, &(usize, &str, u32, u32))| {
+            let file = |n| (format!("{kind}-{n}.png"), picture(salt + number * 100 + n, *width, *height));
+            (0..*count).map(file).collect::<Vec<_>>()
+        };
+        let files: Vec<_> = kinds.iter().enumerate().flat_map(of_kind).collect();
+        self.http.repo(name, &files.iter().map(|(path, body)| (path.as_str(), body.as_slice())).collect::<Vec<_>>());
+    }
+
+    pub fn add_pictures(&self, name: &str, kinds: &[(usize, &str, u32, u32)]) {
+        self.publish_pictures(name, kinds);
+        self.app().add(name, &|_| {}, &AtomicBool::new(false)).unwrap();
+    }
+
+    /// Plugs in monitors, from left to right, and unplugs all others. Like Windows Server, this
+    /// one doesn't remember what was on a monitor that comes back.
+    pub fn connect(&self, monitors: &[(&str, u32, u32)]) {
+        let (mut list, mut left) = (Vec::new(), 0);
+        for (id, width, height) in monitors {
+            list.push(Monitor { id: id.to_string(), left, top: 0, size: Size { width: *width, height: *height } });
+            left += width.cast_signed();
+        }
+        let before = std::mem::replace(&mut *self.system.monitors.lock().unwrap(), list.clone());
+        let mut screens = self.system.screens.lock().unwrap();
+        let usual = before.iter().chain(&list).find_map(|monitor| screens.get(&monitor.id).cloned());
+        for new in list.iter().filter(|monitor| before.iter().all(|other| other.id != monitor.id)) {
+            screens.insert(new.id.clone(), usual.clone().unwrap_or_else(|| "none".into()));
+        }
+    }
+
+    /// File names of what is on the monitors, from left to right.
+    pub fn screens(&self) -> Vec<String> {
+        let screens = self.system.screens.lock().unwrap();
+        let name = |monitor: &Monitor| screens.get(&monitor.id)?.file_name()?.to_str().map(String::from);
+        self.system.monitors.lock().unwrap().iter().map(|monitor| name(monitor).unwrap_or_default()).collect()
+    }
+
     /// Publishes a repository with images in folders, at its default branch and at `main`.
     pub fn publish_folders(&self, name: &str) {
         let files: Vec<_> = ["nature/a.png", "nature/b.png", "city/c.png", "d.png"]
@@ -290,7 +353,12 @@ impl World {
         self.system.clock.fetch_add(seconds, Ordering::Relaxed);
     }
 
-    /// File name and mode of the wallpaper on the desktop.
+    /// What the slideshow believes to be on the monitors.
+    pub fn current(&self) -> Vec<String> {
+        self.app().state().rotation.current().iter().map(|(_, image)| image.clone()).collect()
+    }
+
+    /// File name and mode of the wallpaper that was shown last.
     pub fn desktop(&self) -> Option<(String, Mode)> {
         let shown = self.system.shown.lock().unwrap();
         shown.last().map(|(path, mode)| (path.file_name().unwrap().to_string_lossy().into_owned(), *mode))
