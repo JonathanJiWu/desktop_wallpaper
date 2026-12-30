@@ -1,0 +1,74 @@
+# Builds Wallpaper Manager and tries it out on real Windows desktops.
+name: Wallpaper Manager
+
+on:
+  push:
+    paths: ['wallpaper-manager/**', '.github/workflows/wallpaper-manager.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wallpaper-manager-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: wallpaper-manager
+    steps:
+      # Without the wallpapers in the root of the repository.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/
+          sparse-checkout-cone-mode: false
+      - name: Unit tests
+        run: cargo test --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
+      - name: Build
+        run: cargo build --release --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
+      - name: Show what went wrong
+        if: failure()
+        run: Write-Host "::error title=Build::$((Get-Content build.log -Tail 60) -join '%0A')"
+      - name: Package
+        run: |
+          New-Item package -ItemType Directory
+          Copy-Item target/release/WallpaperManager.exe, target/release/wallpaper.exe, install.ps1, install.cmd, README.md package -ErrorAction Continue
+          Get-ChildItem package | Format-Table Name, Length
+      - uses: actions/upload-artifact@v6
+        with:
+          name: WallpaperManager-windows-x64
+          path: wallpaper-manager/package
+
+  try-out:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first is Windows 11. The second is Windows Server 2025, which shares its desktop
+        # with Windows 11 24H2 and runs the programs without emulating their processor.
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/tests/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: WallpaperManager-windows-x64
+          path: package
+      - name: Install, use and uninstall
+        shell: powershell
+        run: wallpaper-manager/tests/e2e.ps1 -Package package -Output output
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: |
+            output/*.png
+            output/results.txt
