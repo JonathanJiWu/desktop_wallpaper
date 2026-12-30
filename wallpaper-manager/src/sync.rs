@@ -255,20 +255,21 @@ impl Job<'_> {
         let mut download = Vec::new();
         for image in missing {
             let within = image.path.strip_prefix(&self.source.folder).unwrap_or(&image.path).trim_start_matches('/');
-            let mut file = unique_local_path(within, &image.sha, &mut taken);
-            if !own.contains_key(&file.to_lowercase())
-                && let Some(size) = size_of(self.dir, &file)
-            {
+            loop {
+                let file = unique_local_path(within, &image.sha, &mut taken);
+                let own_file = own.contains_key(&file.to_lowercase());
+                let Some(size) = size_of(self.dir, &file).filter(|_| !own_file) else {
+                    download.push((image, file));
+                    break;
+                };
                 // Downloaded by a run that was interrupted before it could take note?
                 let same = || fs::read(self.dir.join(&file)).is_ok_and(|content| git_id(&content) == image.sha);
                 if size == image.size && same() {
                     keep.images.insert(image.sha, Entry { file, size });
-                    continue;
+                    break;
                 }
-                // No, it is the user's own.
-                file = unique_local_path(within, &image.sha, &mut taken);
+                // No, it is the user's own, so try another name.
             }
-            download.push((image, file));
         }
 
         let stale =
@@ -795,6 +796,14 @@ mod tests {
         assert_eq!(fixture.read("Sky.png"), b"my own picture");
         assert_eq!(fixture.images().len(), 2);
         assert_eq!(fixture.sync().unwrap().downloaded, 0, "and the other one is remembered");
+        let theirs = fixture.images().into_iter().find(|name| name != "Sky.png").unwrap();
+        std::fs::write(fixture.dir.path().join(&theirs), "also mine now").unwrap();
+        fixture.publish(&[("sky.png", image(3, 2000))]);
+        fixture.sync().unwrap();
+        assert_eq!(
+            (fixture.read("Sky.png"), fixture.read(&theirs)),
+            (b"my own picture".into(), b"also mine now".into())
+        );
 
         // Not even if it has the same size, which is common among uncompressed images.
         let fixture = Fixture::new();

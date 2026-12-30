@@ -364,7 +364,7 @@ impl App<'_> {
                         state.problem = Some(error.to_string());
                         // Makes the next attempt due in a few minutes.
                         let interval = u64::from(settings.interval_minutes) * 60;
-                        state.changed = self.system.now() - interval.saturating_sub(RETRY_AFTER);
+                        state.changed = self.system.now().saturating_sub(interval.saturating_sub(RETRY_AFTER));
                         problem = error;
                     }
                 }
