@@ -59,9 +59,11 @@ function New-Picture([string] $Path, [string] $Color, [int] $Width = 1600, [int]
 }
 
 $ids = @{
-    Collections = 101; Add = 102; Refresh = 103; WallpapersHeading = 110; Wallpapers = 111; Toggle = 122; Next = 124; NextChange = 127
-    Startup = 141; Status = 150; Link = 201; Results = 204; Ok = 1
+    Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; Preview = 113
+    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150; Link = 201; Results = 204
+    Ok = 1; Yes = 6
 }
+$keys = @{ Enter = 0x0D; Space = 0x20; End = 0x23; Home = 0x24; Up = 0x26; Down = 0x28 }
 
 Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
@@ -173,7 +175,7 @@ try {
     $dialog = Wait-Window WallpaperManagerAdd
     Check '2. The dialog lists public repositories' (Wait-Until { [Ui]::Rows($dialog, $ids.Results) -eq 3 }) "$([Ui]::Rows($dialog, $ids.Results)) found"
     [Ui]::Type($dialog, $ids.Link, 'only words')
-    [Ui]::Enter($dialog, $ids.Link)
+    [Ui]::Press($dialog, $ids.Link, $keys.Enter)
     Check '2. Enter searches for words' (Wait-Until { Select-String 'q=only%20words' "$Output\requests.txt" -Quiet })
     [Ui]::Type($dialog, $ids.Link, 'https://github.com/octo/nested/tree/main')
     Save-Screen "$Output\add-dialog.png"
@@ -398,7 +400,48 @@ try {
     Check 'Window: startup can be switched off' (Wait-Until { -not (Status).starts_with_windows })
     [Ui]::Click($window, $ids.Startup)
     Check 'Window: startup can be switched on' (Wait-Until { (Status).starts_with_windows })
-    # What a screen reader has to work with.
+    wallpaper set green.jpg | Out-Null
+    [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
+    Start-Sleep -Milliseconds 300
+    [Ui]::Click($window, $ids.Show)
+    Check 'Window: Set as wallpaper shows the selected image' (Wait-Until { (Current) -eq 'blue.bmp' }) (Current)
+    [Ui]::Press($window, $ids.Mode, $keys.Down)
+    Check 'Window: the display mode can be chosen' (Wait-Until { (Status).mode -eq 'Fit' }) (Status).mode
+    [Ui]::Press($window, $ids.Mode, $keys.Up)
+    [Ui]::Press($window, $ids.Interval, $keys.Down)
+    Check 'Window: the interval can be chosen' (Wait-Until { (Status).interval_minutes -gt 30 -and (Status).mode -eq 'Fill' }) "$((Status).interval_minutes) minutes"
+    [Ui]::Press($window, $ids.Interval, $keys.Up)
+    [Ui]::Press($window, $ids.Collections, $keys.Space)
+    Check 'Window: a collection can be left out' (Wait-Until { (Status).enabled_collections -eq 1 -and (Status).interval_minutes -eq 30 })
+    [Ui]::Press($window, $ids.Collections, $keys.Space)
+    Check 'Window: and used again' (Wait-Until { (Status).enabled_collections -eq 2 })
+    New-Picture "$repositories\octo\colors\red.png" Red
+    [Ui]::Click($window, $ids.Refresh)
+    Check 'Window: Refresh downloads what is new' (Wait-Until { (Status).wallpapers -eq 7 }) "$([Ui]::Text($window, $ids.Status))"
+    wallpaper add octo/webp | Out-Null
+    Wait-Until { [Ui]::Rows($window, $ids.Collections) -eq 3 } | Out-Null
+    [Ui]::Press($window, $ids.Collections, $keys.End)
+    Wait-Until { [Ui]::Text($window, $ids.WallpapersHeading) -like '*octo/webp*' } | Out-Null
+    [Ui]::Click($window, $ids.Remove)
+    $asked = Wait-Until { [Ui]::Dialog('Wallpaper Manager') -ne 0 }
+    $kept = (Status).collections -eq 3
+    [Ui]::Click([Ui]::Dialog('Wallpaper Manager'), $ids.Yes)
+    $gone = Wait-Until { (Status).collections -eq 2 -and -not (Test-Path "$data\Wallpapers\octo__webp") }
+    Check 'Window: Remove asks, then deletes the wallpapers' ($asked -and $kept -and $gone) "asked: $asked, kept until then: $kept, gone: $gone"
+    # Which program shows the preview depends on the computer, so only take note of it.
+    [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
+    Start-Sleep -Milliseconds 300
+    $known = @(Get-Process | Where-Object MainWindowTitle | ForEach-Object Id)
+    $opened = { Get-Process | Where-Object { $_.MainWindowTitle -and $_.Id -notin $known } }
+    [Ui]::Click($window, $ids.Preview)
+    Wait-Until $opened | Out-Null
+    Start-Sleep 3
+    Save-Screen "$Output\preview.png"
+    Note "Preview opens: $((& $opened | ForEach-Object { "$($_.Name) '$($_.MainWindowTitle)'" }) -join ', ')"
+    & $opened | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+
+    # What a screen reader has to work with. Without the first line, every control is a "Pane".
+    try { [System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly('UIAutomationClientsideProviders, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35') } catch { Note "$_" }
     $elements = [System.Windows.Automation.AutomationElement]::FromHandle($window).FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
     $names = $elements | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') '$($_.Current.Name)'" }
     Note "Accessibility: $($names -join ', ')"
@@ -462,12 +505,40 @@ try {
     Remove-Item "$Output\unpacked" -Recurse -Force -ErrorAction Ignore
     Check 'The unpacked download can be deleted while it is running' (-not (Test-Path "$Output\unpacked"))
 
-    # Remove everything again
+    # 11. Uninstalling, first while a command waits for a server that never answers
+    $silent = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 8097)
+    $silent.Start()
+    $github = $env:WALLPAPER_GITHUB_SERVER
+    $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:8097'
+    $busy = Start-Process "$programs\wallpaper.exe" 'search colors' -PassThru -WindowStyle Hidden
+    $env:WALLPAPER_GITHUB_SERVER = $github
+    Start-Sleep 1
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet
-    $left = @($programs, $data, "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Wallpaper Manager.lnk") | Where-Object { Test-Path $_ }
-    $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').WallpaperManager
-    $onPath = [Environment]::GetEnvironmentVariable('Path', 'User') -like '*WallpaperManager*'
-    Check 'Uninstalling leaves nothing behind' (-not $left -and -not $run -and -not $onPath -and -not (Tray)) ($left -join ', ')
+    Check 'Uninstalling waits for a busy command and until then changes nothing' ($LASTEXITCODE -ne 0 -and -not $busy.HasExited -and (Status).running -and (Status).starts_with_windows -and (Status).collections -eq 2)
+    Stop-Process $busy
+    $silent.Stop()
+
+    # Then keeping the wallpapers, which are in a folder with something else in it
+    $chosen = "$Output\chosen"
+    wallpaper folder $chosen | Out-Null
+    'Mine' | Set-Content "$chosen\mine.txt"
+    $wallpapers = (Status).wallpapers
+    function Get-Traces {
+        @($programs, "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Wallpaper Manager.lnk") | Where-Object { Test-Path $_ }
+        (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').WallpaperManager
+        [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' -like '*WallpaperManager*'
+        (Tray).Path
+    }
+    $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -Quiet) -join ' '
+    $traces = @(Get-Traces | Where-Object { $_ })
+    Check 'Uninstalling removes the program and says where the wallpapers are' (-not $traces -and $said -like "*$data*" -and $said -like "*$chosen*") "$traces$said"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Quiet
+    Check 'Installing again finds the wallpapers and settings' ((Status).collections -eq 2 -and (Status).wallpapers -eq $wallpapers -and (Status).folder -eq $chosen) "$wallpapers wallpapers"
+
+    # And finally everything
+    $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet) -join ' '
+    $traces = @(Get-Traces | Where-Object { $_ }) + @(Get-ChildItem $data, $chosen -Recurse -Force -ErrorAction Ignore | ForEach-Object FullName)
+    Check 'Uninstalling can remove everything except what is not ours' ("$traces" -eq "$chosen\mine.txt" -and -not (Test-Path $data) -and $said -notlike '*still in*') "$traces $said"
 }
 catch {
     Check 'The test itself' $false "$_ $($_.ScriptStackTrace)"

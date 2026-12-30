@@ -21,6 +21,9 @@ param(
     [string] $Screenshot
 )
 
+# A repository copied from another one, which GitHub finds only when it is asked to.
+$fork = 'https://github.com/octocat/linguist'
+
 # Not Stop: Windows PowerShell would end the script when a command prints an error.
 $ErrorActionPreference = 'Continue'
 $lines = New-Object System.Collections.Generic.List[string]
@@ -68,11 +71,13 @@ $env:WALLPAPER_GITHUB_TOKEN = ''
 Test-Repository $Public
 $env:WALLPAPER_GITHUB_TOKEN = $token
 
-foreach ($words in '', 'gruvbox', $Public) {
+foreach ($words in '', 'gruvbox', $Public, $fork) {
     $found = & $Program search $words --json | ConvertFrom-Json
     $names = ($found | Select-Object -First 8).name -join ', '
     Check "Search '$words': $names" ($LASTEXITCODE -eq 0 -and $names)
 }
+$answer = & $Program search 'octocat/there-is-no-such-repository' 2>&1 | ForEach-Object { "$_" }
+Check "Search for a repository that doesn't exist: $answer" ($LASTEXITCODE -eq 0 -and "$answer" -like 'Nothing was found*')
 
 if ($env:GITHUB_ACTIONS) { Write-Host "::notice title=Real GitHub::$($lines -join '%0A')" }
 exit @($lines | Where-Object { $_ -like 'FAIL*' }).Count

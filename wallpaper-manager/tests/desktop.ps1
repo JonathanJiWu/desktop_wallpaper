@@ -63,9 +63,10 @@ public static class Ui {
     public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
 
     public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }
+    public static IntPtr Dialog(string title) { return FindWindow("#32770", title); }
     public static void Click(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0xF5, IntPtr.Zero, IntPtr.Zero); }
     public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
-    public static void Enter(IntPtr window, int id) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) 13, IntPtr.Zero); }
+    public static void Press(IntPtr window, int id, int key) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) key, IntPtr.Zero); }
     public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
     public static string Text(IntPtr window, int id) {
         StringBuilder text = new StringBuilder(1000);
