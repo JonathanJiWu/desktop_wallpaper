@@ -22,19 +22,10 @@ param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\desktop.ps1"
 $Output = (New-Item $Output -ItemType Directory -Force).FullName
-$results = New-Object System.Collections.Generic.List[string]
 $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
 $data = "$env:LOCALAPPDATA\WallpaperManager"
 
 # --- Helpers ---
-
-function Check([string] $What, $Ok, [string] $Detail) {
-    $line = "$(if ($Ok) { 'PASS' } else { 'FAIL' })  $What$(if ($Detail) { "  [$Detail]" })"
-    Write-Host $line
-    $results.Add($line)
-}
-
-function Note([string] $Text) { Write-Host $Text; $results.Add("      $Text") }
 
 # Runs a command that may fail and returns everything it says. Windows PowerShell would otherwise
 # end the script at the first line of an error message.
@@ -46,47 +37,6 @@ function Try-Wallpaper {
 function Status { wallpaper status --json | ConvertFrom-Json }
 function Current { Split-Path (Status).current -Leaf }
 function Tray { Get-Process WallpaperManager -ErrorAction Ignore | Where-Object { $_.MainWindowHandle -eq 0 } | Select-Object -First 1 }
-
-function New-Picture([string] $Path, [string] $Color, [int] $Width = 1600, [int] $Height = 900) {
-    New-Item (Split-Path $Path) -ItemType Directory -Force | Out-Null
-    $bitmap = New-Object System.Drawing.Bitmap $Width, $Height
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromName($Color))
-    $format = @{ '.png' = 'Png'; '.jpg' = 'Jpeg'; '.bmp' = 'Bmp' }[[IO.Path]::GetExtension($Path)]
-    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::$format)
-    $graphics.Dispose(); $bitmap.Dispose()
-}
-
-$ids = @{
-    Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; Preview = 113
-    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150; Link = 201; Results = 204
-    Ok = 1; Yes = 6
-}
-$keys = @{ Enter = 0x0D; Space = 0x20; End = 0x23; Home = 0x24; Up = 0x26; Down = 0x28 }
-
-Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
-[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-'@
-function Press-Keys([byte[]] $Keys) {
-    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
-    [array]::Reverse($Keys)
-    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
-    Start-Sleep 2
-}
-
-# Clicks through the pages that greet the user of a new computer, as a person would.
-function Complete-Welcome {
-    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) {
-        # Next and Accept are in the same place.
-        [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false)
-        Start-Sleep 4
-    }
-    if ($page) {
-        Press-Keys 0x1B # Escape, because the Start menu opens afterwards.
-        Note "$page pages to welcome the user, completed: $(-not [Ui]::IsNew())"
-    }
-}
 
 # What Windows says about the background. Type 0 is a picture, 2 its own slideshow and 3 Spotlight.
 function Get-Background {
@@ -617,17 +567,4 @@ finally {
     Stop-Process $server -ErrorAction Ignore
 }
 
-$failed = @($results | Where-Object { $_ -like 'FAIL*' })
-$summary = "$($results.Count - $failed.Count) lines without problems, $($failed.Count) failures"
-$results + $summary | Set-Content "$Output\results.txt" -Encoding UTF8
-if ($env:GITHUB_ACTIONS) {
-    # Shown on the page of the workflow run, which cuts off long texts.
-    $part = ''
-    foreach ($line in @($results) + $summary) {
-        if (($part + $line).Length -gt 3500) { Write-Host "::notice title=End-to-end test::$part"; $part = '' }
-        $part += "$line%0A"
-    }
-    Write-Host "::notice title=End-to-end test::$part"
-}
-Write-Host $summary
-exit $failed.Count
+exit (Publish-Results 'End-to-end test' "$Output\results.txt")

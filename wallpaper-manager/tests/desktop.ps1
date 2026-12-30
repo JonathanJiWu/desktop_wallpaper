@@ -1,7 +1,45 @@
-# What the tests need to look at the desktop and to operate the window. Uses a function called Note
-# of the script that includes it.
+# What the tests have in common: results, pictures, and ways to look at the desktop and to operate
+# the window.
 
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+
+$results = New-Object System.Collections.Generic.List[string]
+
+function Check([string] $What, $Ok, [string] $Detail) {
+    $line = "$(if ($Ok) { 'PASS' } else { 'FAIL' })  $What$(if ($Detail) { "  [$Detail]" })"
+    Write-Host $line
+    $results.Add($line)
+}
+
+function Note([string] $Text) { Write-Host $Text; $results.Add("      $Text") }
+
+# Saves the results, shows them on the page of the workflow run, and returns how many are bad.
+function Publish-Results([string] $Title, [string] $File) {
+    $failed = @($results | Where-Object { $_ -like 'FAIL*' }).Count
+    $lines = @($results) + "$($results.Count - $failed) lines without problems, $failed failures"
+    if ($File) { $lines | Set-Content $File -Encoding UTF8 }
+    if ($env:GITHUB_ACTIONS) {
+        # The page cuts off long texts.
+        $part = ''
+        foreach ($line in $lines) {
+            if (($part + $line).Length -gt 3500) { Write-Host "::notice title=$Title::$part"; $part = '' }
+            $part += "$line%0A"
+        }
+        Write-Host "::notice title=$Title::$part"
+    }
+    Write-Host $lines[-1]
+    $failed
+}
+
+function New-Picture([string] $Path, [string] $Color, [int] $Width = 1600, [int] $Height = 900) {
+    New-Item (Split-Path $Path) -ItemType Directory -Force | Out-Null
+    $bitmap = New-Object System.Drawing.Bitmap $Width, $Height
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.Clear([System.Drawing.Color]::FromName($Color))
+    $format = @{ '.png' = 'Png'; '.jpg' = 'Jpeg'; '.bmp' = 'Bmp' }[[IO.Path]::GetExtension($Path)]
+    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::$format)
+    $graphics.Dispose(); $bitmap.Dispose()
+}
 
 # The names of the parameters are visible to the script block, so they must not hide its own.
 function Wait-Until([scriptblock] $WaitFor, [double] $Seconds = 10) {
@@ -10,8 +48,7 @@ function Wait-Until([scriptblock] $WaitFor, [double] $Seconds = 10) {
     return [bool] (& $WaitFor)
 }
 
-function Get-Screen {
-    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+function Get-Screen([System.Drawing.Rectangle] $Area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds) {
     $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
@@ -21,7 +58,14 @@ function Get-Screen {
 
 function Save-Screen([string] $File) { $screen = Get-Screen; $screen.Save($File); $screen.Dispose() }
 
-# Operates the controls of a window by their numbers in src/bin/WallpaperManager.
+# The numbers of the controls in src/bin/WallpaperManager.
+$ids = @{
+    Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; Preview = 113
+    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150; Link = 201; Results = 204
+    Ok = 1; Yes = 6
+}
+$keys = @{ Enter = 0x0D; Space = 0x20; End = 0x23; Home = 0x24; Up = 0x26; Down = 0x28 }
+
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -64,6 +108,8 @@ public static class Ui {
     public static string InFront { get { return Name(GetForegroundWindow()); } }
     public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
     public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static void Move(IntPtr window, int x, int y) { SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, 0x15); }
     // What Windows sends when a person wakes the computer: two messages in quick succession.
     [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
     public static void WakeUp(IntPtr window) {
@@ -132,6 +178,30 @@ public static class Ui {
 function Wait-Window([string] $Class) {
     Wait-Until { [Ui]::Window($Class) -ne 0 } | Out-Null
     [Ui]::Window($Class)
+}
+
+Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
+[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+'@
+function Press-Keys([byte[]] $Keys) {
+    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
+    [array]::Reverse($Keys)
+    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
+    Start-Sleep 2
+}
+
+# Clicks through the pages that greet the user of a new computer, as a person would.
+function Complete-Welcome {
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) {
+        # Next and Accept are in the same place.
+        [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false)
+        Start-Sleep 4
+    }
+    if ($page) {
+        Press-Keys 0x1B # Escape, because the Start menu opens afterwards.
+        Note "$page pages to welcome the user, completed: $(-not [Ui]::IsNew())"
+    }
 }
 
 # Gets everything out of the way that would hide the desktop.

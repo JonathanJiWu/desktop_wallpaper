@@ -4,7 +4,7 @@ name: Wallpaper Manager
 on:
   push:
     # Not for tags: a release is what has already passed on its branch.
-    branches: ['**']
+    branches: [main] # TEMPORARY, was '**'
     paths: ['wallpaper-manager/**', '.github/workflows/wallpaper-manager.yml']
   workflow_dispatch:
 

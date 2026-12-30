@@ -26,14 +26,6 @@ $fork = 'https://github.com/octocat/linguist'
 
 # Not Stop: Windows PowerShell would end the script when a command prints an error.
 $ErrorActionPreference = 'Continue'
-$lines = New-Object System.Collections.Generic.List[string]
-function Check([string] $What, $Ok) {
-    $line = "$(if ($Ok) { 'PASS' } else { 'FAIL' })  $What"
-    Write-Host $line
-    $lines.Add($line)
-}
-
-function Note([string] $Text) { Write-Host $Text }
 . "$PSScriptRoot\desktop.ps1"
 
 function Test-Repository([string] $Link, [string] $Picture) {
@@ -41,7 +33,7 @@ function Test-Repository([string] $Link, [string] $Picture) {
     $answer = (& $Program add $Link 2>&1 | ForEach-Object { "$_" }) -join ' '
     if ($answer -like '*hourly limit*') {
         # Computers in a data center share addresses, and the quota that comes with them.
-        $lines.Add("SKIP  $Link`: $answer")
+        Note "SKIP  $Link`: $answer"
         return
     }
     Check "Add $Link in $([int] $watch.Elapsed.TotalSeconds) s: $answer" ($LASTEXITCODE -eq 0)
@@ -80,5 +72,4 @@ foreach ($words in '', 'gruvbox', $Public, $fork) {
 $answer = & $Program search 'octocat/there-is-no-such-repository' 2>&1 | ForEach-Object { "$_" }
 Check "Search for a repository that doesn't exist: $answer" ($LASTEXITCODE -eq 0 -and "$answer" -like 'Nothing was found*')
 
-if ($env:GITHUB_ACTIONS) { Write-Host "::notice title=Real GitHub::$($lines -join '%0A')" }
-exit @($lines | Where-Object { $_ -like 'FAIL*' }).Count
+exit (Publish-Results 'Real GitHub')
