@@ -100,10 +100,71 @@ jobs:
             output/*.png
             output/results.txt
 
+  # GitHub's machines have only one monitor. This builds Microsoft's sample of a virtual one.
+  second-monitor:
+    runs-on: windows-2022 # It comes with the tools to build drivers.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: microsoft/Windows-driver-samples
+          ref: bc620750290b6bd463a8168ade5e54255ab9cac7
+          sparse-checkout: video/IndirectDisplay
+      - name: Build
+        shell: pwsh
+        run: |
+          # One is enough.
+          $source = 'video/IndirectDisplay/IddSampleDriver/Driver.cpp'
+          (Get-Content $source -Raw) -replace '(IDD_SAMPLE_MONITOR_COUNT\s*=\s*)3', '${1}1' | Set-Content $source
+          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          foreach ($platform in 'x64', 'ARM64') {
+              & "$studio\MSBuild\Current\Bin\amd64\MSBuild.exe" video/IndirectDisplay/IddSampleDriver.sln /p:Configuration=Release /p:Platform=$platform /m /v:minimal
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              New-Item driver/$platform -ItemType Directory | Out-Null
+              Get-ChildItem video/IndirectDisplay -Recurse -File -Include *.dll, *.exe, *.cat, *.cer, *.inf |
+                  Where-Object FullName -match "\\$platform\\" | Copy-Item -Destination driver/$platform -Force
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: second-monitor
+          path: driver
+
+  two-monitors:
+    needs: [build, second-monitor]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/tests/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: WallpaperManager-windows-x64
+          path: package
+      - uses: actions/download-artifact@v7
+        with:
+          name: second-monitor
+          path: driver
+      - name: Plug in, turn, move and unplug a second monitor
+        shell: powershell
+        run: wallpaper-manager/tests/monitors.ps1 -Package package -Driver driver -Output output
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: two-monitors-${{ matrix.os }}
+          path: |
+            output/*.png
+            output/monitors.txt
+
   # A version that isn't released yet is released as soon as it has passed everything on main, with
   # the very package that was tested.
   release:
-    needs: [unit-tests, build, try-out]
+    needs: [unit-tests, build, try-out, two-monitors]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

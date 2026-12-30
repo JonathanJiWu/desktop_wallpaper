@@ -22,19 +22,10 @@ param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\desktop.ps1"
 $Output = (New-Item $Output -ItemType Directory -Force).FullName
-$results = New-Object System.Collections.Generic.List[string]
 $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
 $data = "$env:LOCALAPPDATA\WallpaperManager"
 
 # --- Helpers ---
-
-function Check([string] $What, $Ok, [string] $Detail) {
-    $line = "$(if ($Ok) { 'PASS' } else { 'FAIL' })  $What$(if ($Detail) { "  [$Detail]" })"
-    Write-Host $line
-    $results.Add($line)
-}
-
-function Note([string] $Text) { Write-Host $Text; $results.Add("      $Text") }
 
 # Runs a command that may fail and returns everything it says. Windows PowerShell would otherwise
 # end the script at the first line of an error message.
@@ -46,47 +37,6 @@ function Try-Wallpaper {
 function Status { wallpaper status --json | ConvertFrom-Json }
 function Current { Split-Path (Status).current -Leaf }
 function Tray { Get-Process WallpaperManager -ErrorAction Ignore | Where-Object { $_.MainWindowHandle -eq 0 } | Select-Object -First 1 }
-
-function New-Picture([string] $Path, [string] $Color, [int] $Width = 1600, [int] $Height = 900) {
-    New-Item (Split-Path $Path) -ItemType Directory -Force | Out-Null
-    $bitmap = New-Object System.Drawing.Bitmap $Width, $Height
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromName($Color))
-    $format = @{ '.png' = 'Png'; '.jpg' = 'Jpeg'; '.bmp' = 'Bmp' }[[IO.Path]::GetExtension($Path)]
-    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::$format)
-    $graphics.Dispose(); $bitmap.Dispose()
-}
-
-$ids = @{
-    Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; Preview = 113
-    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150; Link = 201; Results = 204
-    Ok = 1; Yes = 6
-}
-$keys = @{ Enter = 0x0D; Space = 0x20; End = 0x23; Home = 0x24; Up = 0x26; Down = 0x28 }
-
-Add-Type -Namespace Native -Name Keyboard -MemberDefinition @'
-[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-'@
-function Press-Keys([byte[]] $Keys) {
-    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
-    [array]::Reverse($Keys)
-    foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
-    Start-Sleep 2
-}
-
-# Clicks through the pages that greet the user of a new computer, as a person would.
-function Complete-Welcome {
-    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) {
-        # Next and Accept are in the same place.
-        [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false)
-        Start-Sleep 4
-    }
-    if ($page) {
-        Press-Keys 0x1B # Escape, because the Start menu opens afterwards.
-        Note "$page pages to welcome the user, completed: $(-not [Ui]::IsNew())"
-    }
-}
 
 # What Windows says about the background. Type 0 is a picture, 2 its own slideshow and 3 Spotlight.
 function Get-Background {
@@ -175,6 +125,8 @@ New-Picture "$repositories\octo\nested\a\purple.jpg" Purple
 New-Picture "$repositories\octo\nested\small.png" Magenta 200 150
 New-Picture "$repositories\octo\nested\.github\banner.png" White
 $webp = 'UklGRnQKAABXRUJQVlA4IGgKAAAwNgGdASpABoQDPpFIoU0lpCMiIAgAsBIJaW7hd2Ee3AAAE9gHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZMQAA/v+rtv//na2GIHsf//3T1/3T1/3T1/J3imwIAA9B+wIABmQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+# As long as a picture can be, and a single pixel high.
+New-Picture "$repositories\octo\strip\strip.png" Red 60000 1
 New-Item "$repositories\octo\webp" -ItemType Directory -Force | Out-Null
 [IO.File]::WriteAllBytes("$repositories\octo\webp\cyan.webp", [Convert]::FromBase64String($webp))
 
@@ -217,14 +169,36 @@ try {
     Check '2. A repository is added with the command line' ($LASTEXITCODE -eq 0) ($answer -join ' ')
     [Ui]::Click($window, $ids.Add)
     $dialog = Wait-Window WallpaperManagerAdd
-    Check '2. The dialog lists public repositories' (Wait-Until { [Ui]::Rows($dialog, $ids.Results) -eq 3 }) "$([Ui]::Rows($dialog, $ids.Results)) found"
+    Check '2. The dialog lists public repositories' (Wait-Until { [Ui]::Rows($dialog, $ids.Results) -eq 4 }) "$([Ui]::Rows($dialog, $ids.Results)) found"
     [Ui]::Type($dialog, $ids.Link, 'only words')
     [Ui]::Press($dialog, $ids.Link, $keys.Enter)
     Check '2. Enter searches for words' (Wait-Until { Select-String 'q=only%20words' "$Output\requests.txt" -Quiet })
+
+    # What a repository has, before it is added
+    $asked = { param($What) @(Select-String $What "$Output\requests.txt" -SimpleMatch).Count }
+    [Ui]::Press($dialog, $ids.Results, $keys.End)
+    $shown = Wait-Until { [Ui]::Text($dialog, $ids.Summary) -like 'octo/colors: 3 wallpapers, *' }
+    Check 'Preview: selecting a repository shows what it has' ($shown -and [Ui]::Text($dialog, $ids.Link) -eq 'octo/colors') "$([Ui]::Text($dialog, $ids.Summary)) ($([Ui]::Text($dialog, $ids.About)))"
+    [Ui]::Type($dialog, $ids.Link, 'octo/strip')
+    $shown = Wait-Until { [Ui]::Text($dialog, $ids.Summary) -like 'octo/strip: 1 wallpaper*' -and (& $asked '/raw/octo/strip/') -eq 1 }
+    Start-Sleep 2
+    Check 'Preview: even an extremely long picture does no harm' ($shown -and [Ui]::Responds($dialog)) "$([Ui]::Text($dialog, $ids.Summary))"
+    [Ui]::Type($dialog, $ids.Link, 'octo/missing')
+    $explained = Wait-Until { [Ui]::Text($dialog, $ids.About) -like "octo/missing wasn't found*" }
+    Check 'Preview: a repository that does not exist is explained' ($explained -and [Ui]::Rows($dialog, $ids.Previews) -eq 0) "$([Ui]::Text($dialog, $ids.Summary)): $([Ui]::Text($dialog, $ids.About))"
     [Ui]::Type($dialog, $ids.Link, 'https://github.com/octo/nested/tree/main')
+    $colors = 'Orange', 'Purple', 'Magenta'
+    $shown = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -eq 3 -and @(Find-Colors $dialog $ids.Previews $colors).Count -eq 3 }
+    Check 'Preview: a link shows the wallpapers themselves' $shown "$([Ui]::Text($dialog, $ids.Summary)): $(Find-Colors $dialog $ids.Previews $colors)"
     Save-Screen "$Output\add-dialog.png"
+    $loaded = & $asked '/raw/octo/nested/'
+    $saved = (Test-Path "$data\Wallpapers\octo__nested") -or (wallpaper list --json | ConvertFrom-Json).Count -ne 1
+    Check 'Preview: each of them is loaded once, and nothing is saved' ($loaded -eq 3 -and -not $saved) "$loaded loaded, saved: $saved"
+    $spoken = foreach ($name in 'Link', 'Results', 'Previews') { "$name '$([Ui]::SpokenName($dialog, $ids[$name]))'" }
+    Check 'Preview: the lists have names for screen readers' (-not ($spoken -like "* ''")) ($spoken -join ', ')
     [Ui]::Click($dialog, $ids.Ok)
     Check '2. A repository is added with the window' (Wait-Until { (wallpaper list --json | ConvertFrom-Json).Count -eq 2 })
+    Check '2. GitHub is not asked again for what the preview knew' ((& $asked '/octo/nested/git/trees/main') -eq 1) "$(& $asked '/octo/nested/git/trees/main') times"
     Check '3. All images are downloaded' (Wait-Until { (Status).wallpapers -eq 6 }) "$((Status).wallpapers) wallpapers"
     $files = Get-ChildItem "$data\Wallpapers" -Recurse -File | Where-Object Name -notlike '.*' | ForEach-Object Name | Sort-Object
     Check '3. Only images are downloaded' (($files -join ' ') -eq 'blue.bmp green.jpg orange.png purple.jpg red.png small.png') ($files -join ' ')
@@ -531,13 +505,15 @@ try {
         Check 'Icon: its menu ends the program' ($opened -and (Wait-Until { -not (Tray) })) "menu: $opened"
     }
 
-    # 10. Resources: a minute of waiting, then a few changes
+    # 10. Resources: waiting for the next change
     wallpaper exit | Out-Null
     Start-Process "$programs\WallpaperManager.exe" '--tray'
     Wait-Until { (Status).running } | Out-Null
-    Start-Sleep 5
+    # The tray icon looks at the monitors when it starts and again 15 seconds later.
+    Start-Sleep 20
     $tray = Tray
     $cpu = $tray.TotalProcessorTime.TotalMilliseconds
+    Note ('CPU time for the start and two looks at the monitors: {0:n0} ms' -f $cpu)
     Start-Sleep 45
     $tray.Refresh()
     $used = $tray.TotalProcessorTime.TotalMilliseconds - $cpu
@@ -617,17 +593,4 @@ finally {
     Stop-Process $server -ErrorAction Ignore
 }
 
-$failed = @($results | Where-Object { $_ -like 'FAIL*' })
-$summary = "$($results.Count - $failed.Count) lines without problems, $($failed.Count) failures"
-$results + $summary | Set-Content "$Output\results.txt" -Encoding UTF8
-if ($env:GITHUB_ACTIONS) {
-    # Shown on the page of the workflow run, which cuts off long texts.
-    $part = ''
-    foreach ($line in @($results) + $summary) {
-        if (($part + $line).Length -gt 3500) { Write-Host "::notice title=End-to-end test::$part"; $part = '' }
-        $part += "$line%0A"
-    }
-    Write-Host "::notice title=End-to-end test::$part"
-}
-Write-Host $summary
-exit $failed.Count
+exit (Publish-Results 'End-to-end test' "$Output\results.txt")

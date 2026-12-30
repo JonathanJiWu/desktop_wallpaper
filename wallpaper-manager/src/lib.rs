@@ -2,11 +2,15 @@
 
 pub mod app;
 pub mod cli;
+pub mod desktop;
 pub mod error;
 mod files;
 pub mod github;
 mod hash;
+pub mod monitor;
 pub mod names;
+pub mod picture;
+pub mod preview;
 pub mod rotation;
 pub mod source;
 pub mod store;

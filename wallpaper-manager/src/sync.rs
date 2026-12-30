@@ -1,13 +1,13 @@
 //! Brings a collection's folder in line with its repository.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,8 @@ pub struct LocalImage {
     /// Relative to the collection's folder, with forward slashes.
     pub path: String,
     pub size: u64,
+    /// When the content was last changed, in seconds since 1970.
+    pub modified: u64,
 }
 
 /// What is known about a collection's files, by the id of their content, so that an image that
@@ -134,8 +136,7 @@ impl Entry {
         if metadata.is_file() && metadata.len() == 0 {
             return None;
         }
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        Some(Entry { file: file.into(), size: metadata.len(), modified })
+        Some(Entry { file: file.into(), size: metadata.len(), modified: last_change(&metadata)? })
     }
 
     /// Whether the file is still the one that was downloaded, or has the same content.
@@ -457,6 +458,11 @@ impl Job<'_> {
     }
 }
 
+/// In seconds since 1970.
+fn last_change(file: &Metadata) -> Option<u64> {
+    Some(file.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
+}
+
 /// The images in a collection's folder, sorted by name.
 pub fn scan(dir: &Path) -> Vec<LocalImage> {
     let mut images = Vec::new();
@@ -470,7 +476,9 @@ pub fn scan(dir: &Path) -> Vec<LocalImage> {
             } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 folders.push((entry.path(), format!("{path}/")));
             } else if is_wallpaper(&name) {
-                images.push(LocalImage { path, size: entry.metadata().map_or(0, |metadata| metadata.len()) });
+                let metadata = entry.metadata().ok();
+                let size = metadata.as_ref().map_or(0, Metadata::len);
+                images.push(LocalImage { path, size, modified: metadata.as_ref().and_then(last_change).unwrap_or(0) });
             }
         }
     }
@@ -503,12 +511,20 @@ pub fn remove(dir: &Path) -> Result<()> {
 
 /// Fails if the collection is being updated right now.
 pub fn check_idle(dir: &Path) -> Result<()> {
-    if dir.exists() { lock(dir).map(drop) } else { Ok(()) }
+    if !dir.exists() || files::try_lock(&dir.join(LOCK)).is_some() { Ok(()) } else { Err(busy()) }
 }
 
 fn lock(dir: &Path) -> Result<File> {
-    files::try_lock(&dir.join(LOCK))
-        .ok_or_else(|| Error::new("This collection is already being updated. Try again when that is done."))
+    // Someone may have it only for a moment, to find out whether it is free.
+    let attempts = (0..10).map(|attempt| {
+        thread::sleep(Duration::from_millis(attempt * 5));
+        files::try_lock(&dir.join(LOCK))
+    });
+    attempts.flatten().next().ok_or_else(busy)
+}
+
+fn busy() -> Error {
+    Error::new("This collection is already being updated. Try again when that is done.")
 }
 
 /// Whether git would give this file that id.
@@ -1240,6 +1256,22 @@ mod tests {
     }
 
     #[test]
+    fn someone_who_only_looks_whether_it_is_idle_disturbs_nobody() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000))]);
+        fixture.sync().unwrap();
+        let look = lock(fixture.dir.path()).unwrap();
+        assert!(check_idle(fixture.dir.path()).is_err());
+        let ends = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(look);
+        });
+        assert_eq!(fixture.sync().unwrap().total, 1);
+        ends.join().unwrap();
+        assert!(check_idle(fixture.dir.path()).is_ok());
+    }
+
+    #[test]
     fn scanning_ignores_what_is_not_a_wallpaper() {
         let dir = TempDir::new();
         for file in ["b.JPG", "a.png", ".hidden.png", "notes.txt", "Thumbs.db", "z/c.webp"] {
@@ -1247,8 +1279,10 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "12345").unwrap();
         }
-        let expected = ["a.png", "b.JPG", "z/c.webp"].map(|path| LocalImage { path: path.into(), size: 5 });
-        assert_eq!(scan(dir.path()), expected);
+        let (found, now) =
+            (scan(dir.path()), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+        assert_eq!(found.iter().map(|image| image.path.as_str()).collect::<Vec<_>>(), ["a.png", "b.JPG", "z/c.webp"]);
+        assert!(found.iter().all(|image| image.size == 5 && image.modified.abs_diff(now) < 60), "{found:?}");
         assert_eq!(scan(&dir.path().join("missing")), []);
     }
 }

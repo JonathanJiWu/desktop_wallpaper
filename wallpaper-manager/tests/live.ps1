@@ -12,7 +12,8 @@
     A small public repository, which is read without a token, the way most people do it.
 
 .PARAMETER Screenshot
-    Where to save a picture of the window with the wallpapers of the first repository.
+    Where to save a picture of the window with the wallpapers of the first repository. Next to it,
+    there will be one of the preview.
 #>
 param(
     [Parameter(Mandatory)] [string] $Program,
@@ -26,14 +27,6 @@ $fork = 'https://github.com/octocat/linguist'
 
 # Not Stop: Windows PowerShell would end the script when a command prints an error.
 $ErrorActionPreference = 'Continue'
-$lines = New-Object System.Collections.Generic.List[string]
-function Check([string] $What, $Ok) {
-    $line = "$(if ($Ok) { 'PASS' } else { 'FAIL' })  $What"
-    Write-Host $line
-    $lines.Add($line)
-}
-
-function Note([string] $Text) { Write-Host $Text }
 . "$PSScriptRoot\desktop.ps1"
 
 function Test-Repository([string] $Link, [string] $Picture) {
@@ -41,7 +34,7 @@ function Test-Repository([string] $Link, [string] $Picture) {
     $answer = (& $Program add $Link 2>&1 | ForEach-Object { "$_" }) -join ' '
     if ($answer -like '*hourly limit*') {
         # Computers in a data center share addresses, and the quota that comes with them.
-        $lines.Add("SKIP  $Link`: $answer")
+        Note "SKIP  $Link`: $answer"
         return
     }
     Check "Add $Link in $([int] $watch.Elapsed.TotalSeconds) s: $answer" ($LASTEXITCODE -eq 0)
@@ -59,6 +52,24 @@ function Test-Repository([string] $Link, [string] $Picture) {
         $window = Wait-Window WallpaperManagerWindow
         Start-Sleep 8 # For the thumbnails.
         Save-Screen (Join-Path $PWD $Picture)
+        [Ui]::Click($window, $ids.Add)
+        $dialog = Wait-Window WallpaperManagerAdd
+        [Ui]::Type($dialog, $ids.Link, $Link)
+        $watch.Restart()
+        $listed = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -gt 0 } 20
+        # The middles of the first six pictures. Until they are loaded, there is a certain gray.
+        $loaded = Wait-Until {
+            $area = [Ui]::Area($dialog, $ids.Previews)
+            $list = Get-Screen (New-Object System.Drawing.Rectangle $area[0], $area[1], $area[2], $area[3])
+            $missing = foreach ($x in 90, 274, 458) { foreach ($y in 50, 157) { if ($list.GetPixel($x, $y).ToArgb() -eq 0xFFE4E4E4) { $x } } }
+            $list.Dispose()
+            -not $missing
+        } 60
+        Check "Preview in $([int] $watch.Elapsed.TotalSeconds) s: $([Ui]::Text($dialog, $ids.Summary))" ($listed -and $loaded)
+        Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
+        $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        Note ('Memory of the window after the preview: {0:n1} MB private, at most {1:n1} MB' -f ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
+        [Ui]::Close($dialog)
         [Ui]::Close($window)
         & $Program exit | Out-Null
     }
@@ -80,5 +91,4 @@ foreach ($words in '', 'gruvbox', $Public, $fork) {
 $answer = & $Program search 'octocat/there-is-no-such-repository' 2>&1 | ForEach-Object { "$_" }
 Check "Search for a repository that doesn't exist: $answer" ($LASTEXITCODE -eq 0 -and "$answer" -like 'Nothing was found*')
 
-if ($env:GITHUB_ACTIONS) { Write-Host "::notice title=Real GitHub::$($lines -join '%0A')" }
-exit @($lines | Where-Object { $_ -like 'FAIL*' }).Count
+exit (Publish-Results 'Real GitHub')

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::rotation::Rotation;
+use crate::monitor::Image;
+use crate::picture::Sizes;
+use crate::rotation::{Rotation, Scene};
 use crate::source::Source;
 use crate::{Result, files};
 
@@ -85,11 +87,15 @@ impl Collection {
 #[serde(default)]
 pub struct State {
     pub rotation: Rotation,
+    /// Monitors that have gone since the last change and what was on them, in case they come back.
+    pub away: Scene,
     /// When the wallpaper last changed, in seconds since 1970.
     pub changed: u64,
     /// Why the last change failed, if it did.
     pub problem: Option<String>,
 }
+
+const SIZES: &str = "sizes.json";
 
 pub struct Store {
     dir: PathBuf,
@@ -128,6 +134,19 @@ impl Store {
             files::write_json(&self.state(), &state)?;
         }
         result
+    }
+
+    /// What is known about the sizes of images. If that can't be read, they are measured again.
+    pub fn sizes(&self) -> Sizes {
+        files::read_json_or_default(&self.dir.join(SIZES)).unwrap_or_default()
+    }
+
+    /// Only to be called during an update. Of images that no longer exist, nothing is kept.
+    pub fn save_sizes(&self, sizes: &mut Sizes, images: &[Image]) {
+        if std::mem::take(&mut sizes.news) {
+            sizes.keep_only(&images.iter().map(|image| image.name.as_str()).collect());
+            let _ = files::write_json(&self.dir.join(SIZES), sizes);
+        }
     }
 
     fn settings(&self) -> PathBuf {

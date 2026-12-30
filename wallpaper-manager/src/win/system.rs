@@ -4,18 +4,20 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, FILETIME, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::app::System;
+use crate::monitor::Monitor;
+use crate::picture::Size;
 use crate::store::Mode;
 use crate::{Error, Result};
 
@@ -34,7 +36,21 @@ const RUN_VALUE: PCWSTR = w!("WallpaperManager");
 pub struct WinSystem;
 
 impl System for WinSystem {
-    fn set_wallpaper(&self, image: &Path, mode: Mode) -> Result<()> {
+    fn monitors(&self) -> Vec<Monitor> {
+        let _com = Com::new();
+        // SAFETY: COM is initialised on this thread.
+        let mut monitors = unsafe {
+            CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+                .and_then(|desktop| find_monitors(&desktop))
+                .unwrap_or_default()
+        };
+        monitors.sort_by_key(|monitor| (monitor.left, monitor.top));
+        // Monitors that show the same are at the same place and need the same wallpaper.
+        monitors.dedup_by_key(|monitor| place_of(monitor));
+        monitors
+    }
+
+    fn set_wallpaper(&self, image: &Path, mode: Mode, only: Option<&Monitor>) -> Result<()> {
         if !image.is_file() {
             return Err(Error::new(format!("{} no longer exists.", image.display())));
         }
@@ -42,7 +58,7 @@ impl System for WinSystem {
         // SAFETY: COM is initialised on this thread and every argument outlives its call.
         let result = unsafe {
             match CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
-                Ok(desktop) => show(&desktop, image, mode),
+                Ok(desktop) => show(&desktop, image, mode, only),
                 Err(_) => show_without_shell(image, mode),
             }
         };
@@ -129,7 +145,47 @@ impl System for WinSystem {
     }
 }
 
-unsafe fn show(desktop: &IDesktopWallpaper, image: &Path, mode: Mode) -> windows::core::Result<()> {
+/// The monitors that are on. Windows also knows some that have been unplugged.
+unsafe fn find_monitors(desktop: &IDesktopWallpaper) -> windows::core::Result<Vec<Monitor>> {
+    let mut monitors = Vec::new();
+    // SAFETY: the caller has initialised COM; every id is a string that is ours to free.
+    unsafe {
+        for index in 0..desktop.GetMonitorDevicePathCount()? {
+            let id = take_string(desktop.GetMonitorDevicePathAt(index)?);
+            let Ok(RECT { left, top, right, bottom }) = desktop.GetMonitorRECT(&HSTRING::from(&id)) else { continue };
+            let size = Size { width: (right - left).max(0) as u32, height: (bottom - top).max(0) as u32 };
+            if size.width > 0 && size.height > 0 {
+                let shows = desktop.GetWallpaper(&HSTRING::from(&id)).map(|path| take_string(path));
+                monitors.push(Monitor { id, left, top, size, shows: shows.unwrap_or_default().into() });
+            }
+        }
+    }
+    Ok(monitors)
+}
+
+/// Copies a string that COM has given us and frees it.
+///
+/// # Safety
+/// It must be such a string.
+unsafe fn take_string(text: PWSTR) -> String {
+    // SAFETY: promised by the caller.
+    unsafe {
+        let copy = String::from_utf16_lossy(text.as_wide());
+        CoTaskMemFree(Some(text.0.cast()));
+        copy
+    }
+}
+
+fn place_of(monitor: &Monitor) -> (i32, i32, u32, u32) {
+    (monitor.left, monitor.top, monitor.size.width, monitor.size.height)
+}
+
+unsafe fn show(
+    desktop: &IDesktopWallpaper,
+    image: &Path,
+    mode: Mode,
+    only: Option<&Monitor>,
+) -> windows::core::Result<()> {
     let position = match mode {
         Mode::Fill => DWPOS_FILL,
         Mode::Fit => DWPOS_FIT,
@@ -143,7 +199,13 @@ unsafe fn show(desktop: &IDesktopWallpaper, image: &Path, mode: Mode) -> windows
         if desktop.GetPosition()? != position {
             desktop.SetPosition(position)?;
         }
-        desktop.SetWallpaper(PCWSTR::null(), &HSTRING::from(image.as_os_str()))
+        let image = HSTRING::from(image.as_os_str());
+        let Some(only) = only else { return desktop.SetWallpaper(PCWSTR::null(), &image) };
+        let mut result = Err(E_FAIL.into());
+        for monitor in find_monitors(desktop)?.iter().filter(|monitor| place_of(monitor) == place_of(only)) {
+            result = desktop.SetWallpaper(&HSTRING::from(&monitor.id), &image);
+        }
+        result
     }
 }
 

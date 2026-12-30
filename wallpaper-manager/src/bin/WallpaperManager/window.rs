@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use wallpaper_manager::app::App;
 use wallpaper_manager::source::Source;
@@ -15,7 +15,6 @@ use wallpaper_manager::sync::{Event, Report};
 use wallpaper_manager::win::{CHANGED, WINDOW_CLASS};
 use wallpaper_manager::{Error, text};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::SystemServices::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -24,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 use crate::add_dialog;
-use crate::thumbnails::{Thumbnail, Thumbnails};
+use crate::thumbnails::{Reader, Thumbnail, Thumbnails};
 use crate::ui::{self, Claim, Fonts, Handler, send, set_text};
 
 /// Another thread has sent an update.
@@ -116,7 +115,7 @@ impl Row {
 
 /// What takes too long for the window to wait. One is done after the other.
 enum Job {
-    Add(String),
+    Add(add_dialog::Answer),
     Refresh(Collection),
     Move(PathBuf),
 }
@@ -130,6 +129,8 @@ enum Update {
         important: bool,
         /// Whether images have been downloaded, possibly in place of others.
         news: bool,
+        /// The link that has been added, if that was it.
+        added: Option<String>,
     },
 }
 
@@ -174,7 +175,8 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         rows: RefCell::default(),
         open: RefCell::default(),
         images: RefCell::default(),
-        thumbnails: Thumbnails::new(move |thumbnail| tell(Update::Thumbnail(thumbnail))),
+        // Two are enough to fill the window quickly without slowing down anything else.
+        thumbnails: Thumbnails::new(2, move |thumbnail| tell(Update::Thumbnail(thumbnail))),
         thumbnails_wanted: Cell::new(false),
         jobs: RefCell::new(Some(jobs)),
         pending: Cell::new(0),
@@ -196,7 +198,7 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
 fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Update) + Sync) {
     for job in queue {
         let name = match &job {
-            Job::Add(link) => Source::parse(link).map_or(link.clone(), |source| source.name()),
+            Job::Add((link, _)) => Source::parse(link).map_or(link.clone(), |source| source.name()),
             Job::Refresh(collection) => collection.name(),
             Job::Move(folder) => folder.display().to_string(),
         };
@@ -213,17 +215,22 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
             let text = format!("{name}: {}", text::report(&report, app.settings().limit_mb));
             if report.error.is_some() { Err(Error::new(text)) } else { Ok(text) }
         };
+        let mut added = None;
         let result = if cancel.load(Ordering::Relaxed) {
             Err(Error::Cancelled)
         } else {
             tell(Update::Progress(format!("Looking at {name}...")));
-            match &job {
-                Job::Add(link) => app.add(link, &on_event, cancel).and_then(|(_, result)| report(result)),
-                Job::Refresh(collection) => app.refresh(collection, &on_event, cancel).and_then(report),
-                Job::Move(folder) => app.set_folder(folder).map(|()| format!("Wallpapers are now kept in {name}")),
+            match job {
+                Job::Add((link, known)) => {
+                    let result = app.add(&link, known, &on_event, cancel);
+                    added = result.is_ok().then_some(link);
+                    result.and_then(|(_, result)| report(result))
+                }
+                Job::Refresh(collection) => app.refresh(&collection, &on_event, cancel).and_then(report),
+                Job::Move(folder) => app.set_folder(&folder).map(|()| format!("Wallpapers are now kept in {name}")),
             }
         };
-        tell(Update::Done { result, important, news: news.get() });
+        tell(Update::Done { result, important, news: news.get(), added });
     }
 }
 
@@ -348,10 +355,7 @@ impl Main {
 
     /// The part of the screen that the taskbar leaves free.
     fn work_area(&self) -> RECT {
-        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: the struct has the size it claims.
-        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut screen) };
-        screen.rcWork
+        ui::monitor_of(self.window).rcWork
     }
 
     fn scaled(&self, length: i32) -> i32 {
@@ -477,8 +481,8 @@ impl Main {
 
         let running = settings.slideshow && self.app.system.background_running();
         set_text(self.item(TOGGLE), if running { "&Pause" } else { "Res&ume" });
-        let next = match (state.problem, self.app.due()) {
-            (Some(problem), _) => problem,
+        let next = match (&state.problem, self.app.due()) {
+            (Some(problem), _) => problem.clone(),
             (None, _) if settings.slideshow && !running => "The tray icon is closed".into(),
             (None, Some(due)) => format!("Next change: {}", self.app.system.time_text(due)),
             (None, None) if settings.slideshow => "Waiting for wallpapers".into(),
@@ -494,8 +498,10 @@ impl Main {
         send(self.item(STARTUP), BM_SETCHECK, checked.0 as usize, 0);
         set_text(self.item(FOLDER), &self.app.folder(&settings).display().to_string());
         if self.pending.get() == 0 {
-            let current = state.rotation.current().map(|image| self.app.describe(&settings, image));
-            set_text(self.item(STATUS), &current.map(|name| format!("Now showing {name}")).unwrap_or_default());
+            let shown = self.app.shown(&settings, &state);
+            let names: Vec<_> = shown.iter().map(|shown| self.app.describe(&settings, &shown.image)).collect();
+            let text = if names.is_empty() { String::new() } else { format!("Now showing {}", names.join(" and ")) };
+            set_text(self.item(STATUS), &text);
         }
     }
 
@@ -614,9 +620,9 @@ impl Main {
         match (id, code) {
             (ADD, BN_CLICKED) => {
                 let last_link = self.last_link.borrow().clone();
-                if let Some(link) = add_dialog::ask(self.window, app, &last_link) {
-                    *self.last_link.borrow_mut() = link.clone();
-                    self.begin(Job::Add(link));
+                if let Some(answer) = add_dialog::ask(self.window, app, &last_link) {
+                    *self.last_link.borrow_mut() = answer.0.clone();
+                    self.begin(Job::Add(answer));
                 }
             }
             (REFRESH, BN_CLICKED) => {
@@ -636,7 +642,8 @@ impl Main {
                 // SAFETY: plain query.
                 let on_list = unsafe { GetFocus() } == self.item(WALLPAPERS);
                 if let Some(image) = self.selected_image().filter(|_| id == SHOW || on_list) {
-                    self.attempt(app.show(&image));
+                    let RECT { left, top, .. } = ui::monitor_of(self.window).rcMonitor;
+                    self.attempt(app.show(&image, None, (left, top)));
                 }
             }
             (PREVIEW, BN_CLICKED) => {
@@ -653,8 +660,8 @@ impl Main {
                 let running = app.settings().slideshow && app.system.background_running();
                 self.attempt(if running { app.stop() } else { app.start() });
             }
-            (PREVIOUS, BN_CLICKED) => self.attempt(app.previous().map(drop)),
-            (NEXT, BN_CLICKED) => self.attempt(app.next().map(drop)),
+            (PREVIOUS, BN_CLICKED) => self.attempt(app.previous()),
+            (NEXT, BN_CLICKED) => self.attempt(app.next()),
             (INTERVAL, CBN_SELCHANGE) => {
                 if let Some(minutes) = self.chosen(INTERVAL) {
                     self.attempt(app.set_interval(minutes));
@@ -785,23 +792,15 @@ impl Main {
 
     fn load_thumbnails(&self) {
         self.thumbnails_wanted.set(false);
-        let list = self.item(WALLPAPERS);
-        let mut area = RECT::default();
-        // SAFETY: plain query.
-        let _ = unsafe { GetClientRect(list, &mut area) };
         let images = self.images.borrow().clone();
-        let place_of = |index: usize| {
-            let mut place = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
-            send(list, LVM_GETITEMRECT, index, &raw mut place as isize);
-            place
-        };
-        // The wallpapers are arranged in rows from top to bottom, so their order can be searched.
-        let indexes: Vec<_> = (0..images.len()).collect();
-        let first = indexes.partition_point(|index| place_of(*index).bottom <= 0);
-        let end = indexes.partition_point(|index| place_of(*index).top < area.bottom);
+        let visible = ui::list_visible(self.item(WALLPAPERS), images.len());
         let settings = self.app.settings();
-        let visible = images[first.min(end)..end].iter().map(|image| (image.clone(), self.app.file(&settings, image)));
-        self.thumbnails.show(visible.collect());
+        let reader = |image: &String| -> Reader {
+            let file = self.app.file(&settings, image);
+            // Windows itself would keep the file open meanwhile, and then nobody could delete it.
+            Box::new(move || fs::read(file).map_err(|error| Error::new(error.to_string())))
+        };
+        self.thumbnails.show(images[visible].iter().map(|image| (image.clone(), reader(image))).collect());
     }
 
     fn begin(&self, job: Job) {
@@ -833,7 +832,11 @@ impl Main {
                     }
                 }
                 Update::Progress(text) => progress = Some(text),
-                Update::Done { result, important, news } => {
+                Update::Done { result, important, news, added } => {
+                    // There is no need to offer it again.
+                    if added.is_some_and(|link| link == *self.last_link.borrow()) {
+                        self.last_link.borrow_mut().clear();
+                    }
                     self.pending.set(self.pending.get() - 1);
                     if self.pending.get() == 0 {
                         self.cancel.store(false, Ordering::Relaxed);

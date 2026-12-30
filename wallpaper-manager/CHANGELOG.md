@@ -2,6 +2,28 @@
 
 The text below a version number becomes the description of its release.
 
+## 0.2.0
+
+See what is in a repository before you add it, and give every monitor its own wallpaper.
+
+### New
+
+- **Previews:** select a search result or paste a link in the Add window, and you see how many wallpapers the repository has, how much there is to download, and the pictures themselves. Nothing is saved until you add it.
+- **Several monitors:** each one gets a different wallpaper. Upright monitors get upright pictures and wide ones get wide pictures whenever your collections have any, preferably with enough pixels for the monitor. One that you plug in or turn gets a wallpaper that suits it after a few seconds, and one that comes back gets back what it had. Span still shows one picture across all of them.
+- **On a particular monitor:** `wallpaper set mountain.jpg on 2` puts a wallpaper on the second monitor from the left, and `wallpaper status` lists what is on each of them. In the window, **Set as wallpaper** is for the monitor that the window is on, or for another one if the picture suits that better.
+- Upright pictures are no longer cropped to a wide strip in the window, and photos are shown the way the camera was held.
+
+With one monitor, the slideshow works as before.
+
+### Install or update
+
+1. Download `WallpaperManager-windows-x64.zip` below and unpack the whole file.
+2. Double-click `install.cmd`. It needs no administrator rights. An older version is replaced; your collections, wallpapers and settings stay.
+
+The programs aren't signed, so Windows may warn you the first time: choose **More info > Run anyway**.
+
+The [README](https://github.com/JonathanJiWu/desktop_wallpaper/blob/v0.2.0/wallpaper-manager/README.md) explains all commands and settings, and lists the limitations.
+
 ## 0.1.0
 
 The first version of Wallpaper Manager, a tiny native Windows 11 program that turns public GitHub repositories into wallpaper collections and changes the wallpaper every 30 minutes.

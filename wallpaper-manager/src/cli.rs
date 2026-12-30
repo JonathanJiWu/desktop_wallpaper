@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use crate::app::App;
+use crate::desktop::Shown;
+use crate::monitor::Monitor;
+use crate::picture::Size;
 use crate::source::Source;
 use crate::store::{Collection, Mode};
 use crate::sync::{Event, LocalImage, Report};
@@ -27,7 +30,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("stop", "", "Pause the slideshow"),
     ("next", "", "Change to the next wallpaper now"),
     ("previous", "", "Go back to the previous wallpaper"),
-    ("set", "<file name>", "Show one particular wallpaper"),
+    ("set", "<file> [on <monitor>]", "Show one particular wallpaper, for example on monitor 2"),
     ("interval", "[time]", "How often to change: 10m, 2h, 1d (at first 30m)"),
     ("mode", "[mode]", "fill, fit, stretch, center, tile or span (at first fill)"),
     ("", "", ""),
@@ -155,13 +158,17 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
             writeln!(out, "The slideshow is paused. Continue with: wallpaper start")?;
         }
         "next" | "previous" => {
-            let image = if command == "next" { app.next()? } else { app.previous()? };
-            writeln!(out, "Now showing {}", app.describe(&app.settings(), &image))?;
+            if command == "next" {
+                app.next()?
+            } else {
+                app.previous()?
+            };
+            now_showing(app, out)?;
         }
         "set" => {
-            let image = find_wallpaper(app, &given)?;
-            app.show(&image)?;
-            writeln!(out, "Now showing {}", app.describe(&app.settings(), &image))?;
+            let (name, monitor) = split_monitor(&args);
+            app.show(&find_wallpaper(app, &name)?, monitor, MAIN_MONITOR)?;
+            now_showing(app, out)?;
         }
         "interval" => {
             if !given.is_empty() {
@@ -223,11 +230,12 @@ fn help(out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "Wallpaper Manager {}: wallpapers from public GitHub repositories\n", env!("CARGO_PKG_VERSION"))?;
     for (name, syntax, purpose) in COMMANDS {
         let command = format!("wallpaper {name} {syntax}");
-        if name.is_empty() { writeln!(out)? } else { writeln!(out, "  {command:<33} {purpose}")? }
+        if name.is_empty() { writeln!(out)? } else { writeln!(out, "  {command:<35} {purpose}")? }
     }
     writeln!(
         out,
         "\nA collection can be given by its number in the list, its name, or part of its name.\n\
+         Monitors are counted from the left.\n\
          list, search and status can answer in JSON for use in scripts:\n\n  \
          wallpaper list --json | ConvertFrom-Json\n\n\
          To begin:\n\n  wallpaper add https://github.com/owner/repository\n  wallpaper start"
@@ -236,7 +244,7 @@ fn help(out: &mut dyn Write) -> io::Result<()> {
 
 fn add(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Failure> {
     let name = Source::parse(link)?.name();
-    let (_, report) = with_progress(&name, true, terminal, |on_event, cancel| app.add(link, on_event, cancel))?;
+    let (_, report) = with_progress(&name, true, terminal, |on_event, cancel| app.add(link, None, on_event, cancel))?;
     finish_download(app, "", &report, terminal)?;
     if !app.settings().slideshow || !app.system.background_running() {
         writeln!(terminal.out, "The slideshow isn't running. Start it with: wallpaper start")?;
@@ -375,20 +383,56 @@ fn search(app: &App, words: &str, json: bool, out: &mut dyn Write) -> Result<(),
     Ok(())
 }
 
+/// A point on the main monitor, wherever the others are.
+const MAIN_MONITOR: (i32, i32) = (0, 0);
+
+/// Understands `mountain.jpg on 2`, where the last two words say which monitor is meant.
+fn split_monitor(args: &[&str]) -> (String, Option<usize>) {
+    if let [name @ .., "on", number] = args
+        && let (false, Ok(number)) = (name.is_empty(), number.parse())
+    {
+        return (name.join(" "), Some(number));
+    }
+    (args.join(" "), None)
+}
+
+fn now_showing(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
+    let (settings, state) = app.store.load()?;
+    for Shown { monitor, image } in app.shown(&settings, &state) {
+        let place = monitor.map(|(number, _)| format!(" on monitor {number}")).unwrap_or_default();
+        writeln!(out, "Now showing {}{place}", app.describe(&settings, &image))?;
+    }
+    Ok(())
+}
+
 fn status(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
     let (settings, state) = app.store.load()?;
     let enabled: Vec<_> = settings.collections.iter().filter(|collection| collection.enabled).collect();
     let wallpapers: usize = enabled.iter().map(|collection| app.images(&settings, collection).len()).sum();
     let (running, due) = (app.system.background_running(), app.due());
-    let current = state.rotation.current();
+    let shown = app.shown(&settings, &state);
     if json {
+        let file = |image: &str| Some(app.file(&settings, image)).filter(|file| file.is_file());
+        let current = shown.first().map(|shown| shown.image.as_str());
+        let describe_monitor = |(number, monitor): (usize, Monitor)| {
+            let is_there = |shown: &&Shown| shown.monitor.as_ref().is_none_or(|(other, _)| *other == number);
+            let current = shown.iter().find(is_there).map(|shown| shown.image.as_str());
+            json!({
+                "number": number,
+                "width": monitor.size.width,
+                "height": monitor.size.height,
+                "current": current,
+                "current_file": current.and_then(file),
+            })
+        };
         let status = json!({
             "slideshow": settings.slideshow,
             "running": running,
             "interval_minutes": settings.interval_minutes,
             "mode": settings.mode.name(),
             "current": current,
-            "current_file": app.current_file(&settings, &state),
+            "current_file": current.and_then(file),
+            "monitors": (1..).zip(app.system.monitors()).map(describe_monitor).collect::<Vec<_>>(),
             "last_change": state.changed,
             "next_change": due,
             "collections": settings.collections.len(),
@@ -411,8 +455,14 @@ fn status(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
     if let Some(due) = due.filter(|_| running) {
         writeln!(out, "Next change    {}", app.system.time_text(due.max(app.system.now())))?;
     }
-    if let Some(current) = current {
-        writeln!(out, "Wallpaper      {}", app.describe(&settings, current))?;
+    for Shown { monitor, image } in shown {
+        let image = app.describe(&settings, &image);
+        match monitor {
+            None => writeln!(out, "Wallpaper      {image}")?,
+            Some((number, Monitor { size: Size { width, height }, .. })) => {
+                writeln!(out, "Monitor {number}      {image} on {width} x {height}")?;
+            }
+        }
     }
     if let Some(problem) = state.problem {
         writeln!(out, "Problem        {problem}")?;
@@ -826,5 +876,63 @@ mod tests {
             }
         }
         assert!(ok(&world, "--version").contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn with_several_monitors_the_answers_say_which_one_is_meant() {
+        let world = World::new();
+        world.connect(&[("left", 2560, 1440), ("right", 1080, 1920)]);
+        world.system.background.store(true, Ordering::Relaxed);
+        world.add_pictures("octo/walls", &[(4, "wide", 3840, 2160), (4, "tall", 2160, 3840)]);
+        for line in ["next", "previous", "next"] {
+            let out = ok(&world, line);
+            let [wide, tall] = &world.screens()[..] else { panic!("{out}") };
+            let expected =
+                format!("Now showing {wide} (octo/walls) on monitor 1\nNow showing {tall} (octo/walls) on monitor 2\n");
+            assert_eq!(out, expected);
+            assert!(wide.starts_with("wide") && tall.starts_with("tall"), "{out}");
+        }
+        let [wide, tall] = &world.screens()[..] else { panic!() };
+        let out = ok(&world, "status");
+        for line in [
+            format!("Monitor 1      {wide} (octo/walls) on 2560 x 1440"),
+            format!("Monitor 2      {tall} (octo/walls) on 1080 x 1920"),
+        ] {
+            assert!(out.lines().any(|other| other == line), "{line} is missing in {out}");
+        }
+        let status: serde_json::Value = serde_json::from_str(&ok(&world, "status --json")).unwrap();
+        let monitor = &status["monitors"][1];
+        assert_eq!(
+            (&monitor["number"], &monitor["width"], &monitor["height"]),
+            (&2.into(), &1080.into(), &1920.into())
+        );
+        assert_eq!(monitor["current"], format!("octo__walls/{tall}"));
+        assert!(Path::new(monitor["current_file"].as_str().unwrap()).is_file());
+        assert_eq!(status["current"], format!("octo__walls/{wide}"), "the first one, as before");
+        assert_eq!(status["current_file"], status["monitors"][0]["current_file"]);
+
+        ok(&world, "mode span");
+        assert!(ok(&world, "status").contains(&format!("Wallpaper      {wide} (octo/walls)\n")));
+        let status: serde_json::Value = serde_json::from_str(&ok(&world, "status --json")).unwrap();
+        assert_eq!(status["monitors"][1]["current"], format!("octo__walls/{wide}"), "the same on all");
+    }
+
+    #[test]
+    fn a_wallpaper_can_be_set_on_a_particular_monitor() {
+        let world = World::new();
+        world.connect(&[("left", 1920, 1080), ("right", 1080, 1920)]);
+        world.add_pictures("octo/walls", &[(4, "wide", 3840, 2160), (4, "tall", 2160, 3840)]);
+        ok(&world, "set tall-1");
+        ok(&world, "set wide-1");
+        assert_eq!(world.screens(), ["wide-1.png", "tall-1.png"], "each where it suits");
+        assert!(ok(&world, "set tall-3 on 1").contains("tall-3.png (octo/walls) on monitor 1"));
+        assert_eq!(world.screens(), ["tall-3.png", "tall-1.png"]);
+        assert!(run(&world, "set wide-2 on 3").err.contains("There are 2"));
+        assert_eq!(run(&world, "set on 2").code, 1);
+
+        assert_eq!(split_monitor(&["a", "b.jpg", "on", "2"]), ("a b.jpg".into(), Some(2)));
+        for args in [&["sun on 2"][..], &["cat", "on", "roof.jpg"], &["on", "2"], &["2"]] {
+            assert_eq!(split_monitor(args), (args.join(" "), None));
+        }
     }
 }
