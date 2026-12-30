@@ -1,5 +1,6 @@
 //! Everything the app can do. The command line, the tray and the window all go through here.
 
+use std::cell::Cell;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use crate::github::{GitHub, Listing, Repo};
 use crate::names::safe_component;
 use crate::rotation::Rotation;
 use crate::source::Source;
-use crate::store::{Collection, Mode, Settings, State, Store};
+use crate::store::{Collection, MAX_INTERVAL, Mode, Settings, State, Store};
 use crate::sync::{self, Event, Job, LocalImage, Report};
 use crate::{Error, Result, files};
 
@@ -41,12 +42,14 @@ pub struct App<'a> {
 type OnEvent<'a> = &'a (dyn Fn(Event) + Sync);
 
 impl App<'_> {
+    /// For showing them. What changes something must not go on without the real settings and uses
+    /// `store` instead.
     pub fn settings(&self) -> Settings {
-        self.store.load().0
+        self.store.load().map(|(settings, _)| settings).unwrap_or_default()
     }
 
     pub fn state(&self) -> State {
-        self.store.load().1
+        self.store.load().map(|(_, state)| state).unwrap_or_default()
     }
 
     pub fn folder(&self, settings: &Settings) -> PathBuf {
@@ -60,18 +63,21 @@ impl App<'_> {
 
     /// Finds a collection by its number in the list, its name, its link, or a part of its name.
     pub fn find(&self, text: &str) -> Result<Collection> {
-        let collections = self.settings().collections;
+        let collections = self.store.load()?.0.collections;
         if let Ok(number) = text.parse::<usize>() {
             let found = number.checked_sub(1).and_then(|index| collections.into_iter().nth(index));
             return found.ok_or_else(|| Error::new(format!("There is no collection number {number}.")));
         }
-        let wanted = Source::parse(text).map_or(text.trim().to_string(), |source| source.name()).to_lowercase();
         let matches = |test: &dyn Fn(&str) -> bool| {
             collections.iter().filter(|collection| test(&collection.name().to_lowercase())).cloned().collect::<Vec<_>>()
         };
-        let mut found = matches(&|name| name == wanted);
-        if found.is_empty() && !wanted.is_empty() {
-            found = matches(&|name| name.contains(&wanted));
+        let typed = text.trim().to_lowercase();
+        let mut found = matches(&|name| name == typed);
+        if let (true, Ok(source)) = (found.is_empty(), Source::parse(text)) {
+            found = matches(&|name| name == source.name().to_lowercase());
+        }
+        if found.is_empty() && !typed.is_empty() {
+            found = matches(&|name| name.contains(&typed));
         }
         match found.len() {
             0 => Err(Error::new(format!("There is no collection called \"{text}\"."))),
@@ -95,8 +101,11 @@ impl App<'_> {
             }
             Ok(())
         };
-        check_new(&self.settings())?;
+        check_new(&self.store.load()?.0)?;
         let listing = self.github.list_images(&source)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         let mut collection = self.store.update(|settings, _| {
             check_new(settings)?;
             let dir = new_dir(&source, &settings.collections);
@@ -122,7 +131,7 @@ impl App<'_> {
         on_event: OnEvent,
         cancel: &AtomicBool,
     ) -> Result<Report> {
-        let (settings, state) = self.store.load();
+        let (settings, state) = self.store.load()?;
         // Don't leave people waiting for the whole download, or for half an hour after it, to see
         // their first wallpaper.
         let waiting = AtomicBool::new(settings.slideshow && self.current_file(&settings, &state).is_none());
@@ -152,7 +161,7 @@ impl App<'_> {
 
     /// Removes a collection together with its downloaded images.
     pub fn remove(&self, collection: &Collection) -> Result<()> {
-        sync::remove(&self.folder(&self.settings()).join(&collection.dir))?;
+        sync::remove(&self.folder(&self.store.load()?.0).join(&collection.dir))?;
         let on_screen = self.store.update(|settings, state| {
             settings.collections.retain(|other| other.dir != collection.dir);
             let current = state.rotation.current().unwrap_or_default();
@@ -220,7 +229,7 @@ impl App<'_> {
         }
         // Among other things, this gives a path like D:/Wallpapers the slashes Windows expects.
         let folder = &std::path::absolute(folder).map_err(|error| files::cannot_save(folder, error))?;
-        let settings = self.settings();
+        let settings = self.store.load()?.0;
         let old = self.folder(&settings);
         let inside = |dir: PathBuf| {
             let existing = folder.ancestors().find_map(|part| fs::canonicalize(part).ok());
@@ -273,7 +282,7 @@ impl App<'_> {
 
     /// When the wallpaper should change next. None while paused or without wallpapers.
     pub fn due(&self) -> Option<u64> {
-        let (settings, mut state) = self.store.load();
+        let (settings, mut state) = self.store.load().ok()?;
         if !settings.slideshow || self.enabled_images(&settings).is_empty() {
             return None;
         }
@@ -287,6 +296,32 @@ impl App<'_> {
             });
         }
         Some(state.changed + u64::from(settings.interval_minutes) * 60)
+    }
+
+    /// Changes the wallpaper if it is time. Returns for how many seconds the tray can rest before
+    /// it should ask again, or None if nothing will happen until the user does something.
+    pub fn keep_time(&self, last_attempt: &Cell<u64>) -> Option<u64> {
+        // Someone may be about to correct the settings, so keep looking.
+        let Ok((settings, _)) = self.store.load() else { return Some(SHORTEST_REST) };
+        if !settings.slideshow || settings.collections.is_empty() {
+            return None;
+        }
+        let now = self.system.now();
+        // If the clock was set back, the last attempt seems to be in the future.
+        let mut rested = now.checked_sub(last_attempt.get()).unwrap_or(SHORTEST_REST);
+        let mut due = self.due();
+        if due.is_some_and(|due| due <= now) && rested >= SHORTEST_REST {
+            last_attempt.set(now);
+            rested = 0;
+            // If Windows can't show it, the next attempt is due in a few minutes.
+            let _ = self.advance();
+            due = self.due();
+        }
+        // Without any wallpapers: they may be on a drive that isn't connected yet.
+        let Some(due) = due else { return Some(LONGEST_REST) };
+        let rest = due.saturating_sub(now);
+        let rest = if rest == 0 { SHORTEST_REST.saturating_sub(rested) } else { rest };
+        Some(rest.clamp(1, LONGEST_REST))
     }
 
     /// The scheduled change to another wallpaper. Returns the image now showing.
@@ -383,8 +418,13 @@ impl App<'_> {
     }
 }
 
-/// A week, in minutes.
-const MAX_INTERVAL: u32 = 7 * 24 * 60;
+/// The computer may sleep through the end of a timer, so the tray looks at the clock at least
+/// this often, in seconds.
+const LONGEST_REST: u64 = 10 * 60;
+
+/// How long the tray rests after changing the wallpaper, whatever happens. If the change can't be
+/// saved, because the disk is full for example, it would seem due again at once.
+const SHORTEST_REST: u64 = 60;
 
 /// Seconds to wait after no wallpaper could be shown, unless the interval is shorter.
 const RETRY_AFTER: u64 = 5 * 60;
@@ -735,6 +775,123 @@ mod tests {
         for missing in ["4", "0", "dogs", ""] {
             assert!(found(missing).is_err(), "{missing}");
         }
+    }
+
+    #[test]
+    fn collections_of_folders_go_by_the_names_they_are_listed_with() {
+        let world = World::new();
+        world.publish_folders("octo/walls");
+        for link in ["octo/walls", "https://github.com/octo/walls/tree/main/nature", "octo/walls/city"] {
+            add(&world, link).unwrap();
+        }
+        for name in ["octo/walls/nature", "octo/walls/city", "octo/walls"] {
+            assert_eq!(world.app().find(name).unwrap().name(), name);
+        }
+        world.app().remove(&world.app().find("octo/walls/nature").unwrap()).unwrap();
+        let left: Vec<_> = world.app().settings().collections.iter().map(Collection::name).collect();
+        assert_eq!(left, ["octo/walls", "octo/walls/city"]);
+        let settings = world.app().settings();
+        assert_eq!(world.app().images(&settings, &settings.collections[1]).len(), 1, "only what is in the folder");
+    }
+
+    /// Does what the tray does: every announcement makes it look at the clock again. Returns how
+    /// often it changed the wallpaper.
+    fn run_tray(world: &World, last_attempt: &Cell<u64>) -> usize {
+        let before = world.system.shown.lock().unwrap().len();
+        let mut looks = 1;
+        for _ in 0..1000 {
+            if looks == 0 {
+                break;
+            }
+            looks -= 1;
+            let announced = world.system.announcements.load(Ordering::Relaxed);
+            world.app().keep_time(last_attempt);
+            looks += world.system.announcements.load(Ordering::Relaxed) - announced;
+        }
+        world.system.shown.lock().unwrap().len() - before
+    }
+
+    #[test]
+    fn the_tray_changes_the_wallpaper_when_it_is_time_and_rests_in_between() {
+        let (world, last_attempt) = (World::new(), Cell::new(0));
+        assert_eq!(world.app().keep_time(&last_attempt), None, "nothing to do without collections");
+        world.add("octo/walls", 10);
+        assert_eq!(world.app().keep_time(&last_attempt), Some(600), "looks at the clock every now and then");
+        world.pass_time(HALF_HOUR - 100);
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (0, Some(100)));
+        world.pass_time(100);
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (1, Some(600)));
+        world.app().set_interval(1).unwrap();
+        for _ in 0..5 {
+            world.pass_time(60);
+            assert_eq!(run_tray(&world, &last_attempt), 1, "every minute");
+        }
+        world.app().stop().unwrap();
+        assert_eq!(world.app().keep_time(&last_attempt), None);
+    }
+
+    #[test]
+    fn the_tray_waits_for_wallpapers_on_a_drive_that_is_not_connected() {
+        let (world, last_attempt) = (World::new(), Cell::new(0));
+        world.add("octo/walls", 3);
+        let (folder, away) = (world.dir.path().join("wallpapers"), world.dir.path().join("away"));
+        std::fs::rename(&folder, &away).unwrap();
+        world.pass_time(HALF_HOUR);
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (0, Some(600)));
+        std::fs::rename(&away, &folder).unwrap();
+        assert_eq!(run_tray(&world, &last_attempt), 1);
+    }
+
+    #[test]
+    fn the_tray_does_not_run_wild_when_the_state_cannot_be_saved() {
+        let (world, last_attempt) = (World::new(), Cell::new(0));
+        world.add("octo/walls", 10);
+        world.pass_time(HALF_HOUR);
+        // Like a full disk: the temporary file can't be written.
+        let obstacle = world.dir.path().join("settings/state.tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        assert_eq!(run_tray(&world, &last_attempt), 1);
+        assert_eq!(world.app().keep_time(&last_attempt), Some(60));
+        world.pass_time(60);
+        std::fs::remove_dir(&obstacle).unwrap();
+        assert_eq!((run_tray(&world, &last_attempt), world.app().keep_time(&last_attempt)), (1, Some(600)));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stop_the_tray() {
+        let (world, last_attempt) = (World::new(), Cell::new(0));
+        world.add("octo/walls", 10);
+        world.pass_time(HALF_HOUR);
+        assert_eq!(run_tray(&world, &last_attempt), 1);
+        world.system.clock.store(500_000, Ordering::Relaxed);
+        assert_eq!(run_tray(&world, &last_attempt), 0);
+        world.pass_time(HALF_HOUR);
+        assert_eq!(run_tray(&world, &last_attempt), 1);
+    }
+
+    fn edit_settings(world: &World, edit: impl Fn(String) -> String) {
+        let path = world.dir.path().join("settings/settings.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, edit(text)).unwrap();
+    }
+
+    #[test]
+    fn a_mistake_in_the_settings_stops_every_change_but_not_the_tray() {
+        let (world, last_attempt) = (World::new(), Cell::new(0));
+        world.add("octo/walls", 3);
+        // What people write who don't know about JSON.
+        edit_settings(&world, |text| text.replace(r#""folder": null"#, r#""folder": "D:\Wallpapers""#));
+        let broken = std::fs::read_to_string(world.dir.path().join("settings/settings.json")).unwrap();
+        let app = world.app();
+        for result in [app.set_interval(5), app.stop(), app.advance().map(drop), app.find("octo").map(drop)] {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("settings.json") && message.contains("line"), "{message}");
+        }
+        assert!(add(&world, "octo/walls").is_err());
+        assert_eq!(std::fs::read_to_string(world.dir.path().join("settings/settings.json")).unwrap(), broken);
+        assert_eq!(world.app().keep_time(&last_attempt), Some(60), "it looks again, for it may be corrected");
+        edit_settings(&world, |text| text.replace(r#""D:\Wallpapers""#, "null"));
+        assert_eq!(world.app().settings().collections.len(), 1);
     }
 
     #[test]

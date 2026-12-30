@@ -1,7 +1,7 @@
 //! Stand-ins for the network and the disk, used by the unit tests.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,8 +15,23 @@ use crate::{Error, Result, url};
 
 #[derive(Clone)]
 enum Reply {
-    Answer { status: u16, headers: Vec<(String, String)>, body: Vec<u8> },
+    Answer {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    /// The connection breaks after this much.
+    Broken(Vec<u8>),
     Offline,
+}
+
+/// Fails where the end of the data should be.
+struct BreaksAtTheEnd;
+
+impl Read for BreaksAtTheEnd {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("the connection broke"))
+    }
 }
 
 /// Serves canned replies and remembers what was requested. Unknown addresses are a 404.
@@ -36,6 +51,11 @@ impl FakeHttp {
     pub fn reply(&self, address: &str, status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) {
         let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         self.push(address, Reply::Answer { status, headers, body: body.into() });
+    }
+
+    /// Lets the connection break once before the reply that was already prepared.
+    pub fn break_once(&self, address: &str, start: &[u8]) {
+        self.replies.lock().unwrap().get_mut(address).unwrap().insert(0, Reply::Broken(start.into()));
     }
 
     pub fn offline(&self, address: &str) {
@@ -73,6 +93,10 @@ impl Http for FakeHttp {
             Some(queue) => queue[0].clone(),
         };
         match reply {
+            Reply::Broken(start) => {
+                let body = Box::new(Cursor::new(start).chain(BreaksAtTheEnd));
+                Ok(Response { status: 200, headers: vec![], body })
+            }
             Reply::Offline => Err(Error::Offline("test".into())),
             Reply::Answer { status, headers, body } => {
                 Ok(Response { status, headers, body: Box::new(Cursor::new(body)) })
@@ -92,9 +116,9 @@ pub fn node(path: &str, sha: &str, size: usize) -> serde_json::Value {
     json!({ "path": path, "mode": "100644", "type": "blob", "sha": sha, "size": size })
 }
 
-/// Any stable function of the content will do as its id.
+/// The id that git gives a file with this content.
 pub fn sha(body: &[u8]) -> String {
-    format!("{:016x}{:024x}", crate::hash::hash(1, &String::from_utf8_lossy(body)), body.len())
+    crate::hash::git_id(body)
 }
 
 /// Bytes that pass for an image, different for every `n`.
@@ -238,6 +262,19 @@ impl World {
     pub fn add(&self, name: &str, count: usize) {
         self.publish(name, count);
         self.app().add(name, &|_| {}, &AtomicBool::new(false)).unwrap();
+    }
+
+    /// Publishes a repository with images in folders, at its default branch and at `main`.
+    pub fn publish_folders(&self, name: &str) {
+        let files: Vec<_> = ["nature/a.png", "nature/b.png", "city/c.png", "d.png"]
+            .iter()
+            .enumerate()
+            .map(|(n, path)| (*path, image(n, 2000)))
+            .collect();
+        self.http.repo(name, &files.iter().map(|(path, body)| (*path, body.as_slice())).collect::<Vec<_>>());
+        let tree: Vec<_> = files.iter().map(|(path, body)| node(path, &sha(body), body.len())).collect();
+        let list = json!({ "sha": "c0ffee", "tree": tree }).to_string();
+        self.http.reply(&format!("api/repos/{name}/git/trees/main?recursive=1"), 200, &[], list);
     }
 
     pub fn pass_time(&self, seconds: u64) {

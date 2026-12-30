@@ -99,7 +99,8 @@ wallpaper set ($wallpapers | Get-Random).file
   skipped, because that is where projects keep banners and screenshots. Identical images are stored once, and files
   that only pretend to be images are skipped.
 - **A refresh mirrors the repository.** It downloads what is new or changed and deletes what is gone. Your own files
-  in a collection's folder become part of the slideshow and are never deleted.
+  in a collection's folder become part of the slideshow. They are never deleted, and neither are images you have
+  edited.
 - **Each collection may take up to 2 GB.** From larger repositories you get a random selection that stays the same
   from one refresh to the next. Change this with `wallpaper limit` or in the window.
 - **No repeats.** Every wallpaper of the enabled collections is shown once, in random order, before any is shown
@@ -113,7 +114,7 @@ Everything is in `%LOCALAPPDATA%\WallpaperManager`. That isn't in a folder that 
 
 | File | |
 | --- | --- |
-| `settings.json` | Your settings and collections. You can edit it while the tray icon is closed (`wallpaper exit`). |
+| `settings.json` | Your settings and collections. You can edit it; a mistake is reported and nothing is overwritten. |
 | `state.json` | The current wallpaper, the latest ones, and the place in the shuffled order |
 | `Wallpapers\` | One folder per collection, unless you chose another place |
 

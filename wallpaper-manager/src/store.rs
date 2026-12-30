@@ -9,6 +9,9 @@ use crate::rotation::Rotation;
 use crate::source::Source;
 use crate::{Result, files};
 
+/// A week, in minutes.
+pub const MAX_INTERVAL: u32 = 7 * 24 * 60;
+
 /// How Windows fits a wallpaper to the screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,8 +100,13 @@ impl Store {
         Store { dir }
     }
 
-    pub fn load(&self) -> (Settings, State) {
-        (files::read_json(&self.settings()).unwrap_or_default(), files::read_json(&self.state()).unwrap_or_default())
+    /// Fails rather than pretend that there are no collections if the settings can't be read.
+    pub fn load(&self) -> Result<(Settings, State)> {
+        let mut settings: Settings = files::read_json(&self.settings())?.unwrap_or_default();
+        settings.interval_minutes = settings.interval_minutes.clamp(1, MAX_INTERVAL);
+        // The state, on the other hand, isn't worth bothering anyone: without it, the slideshow
+        // just begins anew.
+        Ok((settings, files::read_json_or_default(&self.state())?))
     }
 
     /// Changes settings or state while no other process can, then saves what changed, even if
@@ -110,10 +118,7 @@ impl Store {
             File::options().create(true).write(true).truncate(false).open(self.dir.join(".lock")).map_err(failed)?;
         lock.lock().map_err(failed)?;
 
-        if self.settings().exists() && files::read_json::<Settings>(&self.settings()).is_none() {
-            let _ = fs::rename(self.settings(), self.dir.join("settings.bad.json"));
-        }
-        let before = self.load();
+        let before = self.load()?;
         let (mut settings, mut state) = before.clone();
         let result = change(&mut settings, &mut state);
         if settings != before.0 {
@@ -150,7 +155,7 @@ mod tests {
 
     #[test]
     fn the_defaults_are_a_running_30_minute_slideshow_in_fill_mode() {
-        let (settings, state) = store(&TempDir::new()).load();
+        let (settings, state) = store(&TempDir::new()).load().unwrap();
         assert!(settings.slideshow);
         assert_eq!(settings.interval_minutes, 30);
         assert_eq!(settings.mode, Mode::Fill);
@@ -170,7 +175,7 @@ mod tests {
             Ok(())
         };
         store(&dir).update(change).unwrap();
-        let (settings, state) = store(&dir).load();
+        let (settings, state) = store(&dir).load().unwrap();
         assert_eq!((settings.mode, settings.limit_mb, state.changed), (Mode::Span, None, 1234));
         assert_eq!(settings.collections, [collection()]);
         assert_eq!(settings.interval_minutes, 30);
@@ -198,23 +203,46 @@ mod tests {
             r#"{ "interval_minutes": 5, "from_the_future": [1] }"#,
         )
         .unwrap();
-        let (settings, _) = store(&dir).load();
+        let (settings, _) = store(&dir).load().unwrap();
         assert_eq!(settings, Settings { interval_minutes: 5, ..Settings::default() });
     }
 
-    #[test]
-    fn a_damaged_settings_file_is_kept_aside_instead_of_overwritten() {
-        let dir = TempDir::new();
+    fn write_settings(dir: &TempDir, content: &[u8]) {
         std::fs::create_dir_all(dir.path().join("settings")).unwrap();
-        std::fs::write(dir.path().join("settings/settings.json"), "{ oops").unwrap();
-        assert_eq!(store(&dir).load().0, Settings::default());
-        let change = |settings: &mut Settings, _: &mut State| {
-            settings.interval_minutes = 7;
-            Ok(())
-        };
-        store(&dir).update(change).unwrap();
-        assert_eq!(store(&dir).load().0.interval_minutes, 7);
-        assert_eq!(std::fs::read_to_string(dir.path().join("settings/settings.bad.json")).unwrap(), "{ oops");
+        std::fs::write(dir.path().join("settings/settings.json"), content).unwrap();
+    }
+
+    #[test]
+    fn a_mistake_in_the_settings_is_reported_and_nothing_is_overwritten() {
+        let dir = TempDir::new();
+        write_settings(&dir, b"{\n  oops");
+        for message in [store(&dir).load().unwrap_err(), store(&dir).update(|_, _| Ok(())).unwrap_err()] {
+            let message = message.to_string();
+            assert!(message.contains("settings.json") && message.contains("line 2"), "{message}");
+        }
+        assert_eq!(std::fs::read(dir.path().join("settings/settings.json")).unwrap(), b"{\n  oops");
+    }
+
+    #[test]
+    fn settings_saved_by_an_editor_with_a_byte_order_mark_are_fine() {
+        let dir = TempDir::new();
+        write_settings(&dir, b"\xEF\xBB\xBF{ \"interval_minutes\": 7 }");
+        assert_eq!(store(&dir).load().unwrap().0.interval_minutes, 7);
+    }
+
+    #[test]
+    fn an_impossible_interval_is_corrected() {
+        let dir = TempDir::new();
+        write_settings(&dir, b"{ \"interval_minutes\": 0 }");
+        assert_eq!(store(&dir).load().unwrap().0.interval_minutes, 1);
+    }
+
+    #[test]
+    fn a_damaged_state_only_restarts_the_slideshow() {
+        let dir = TempDir::new();
+        write_settings(&dir, b"{}");
+        std::fs::write(dir.path().join("settings/state.json"), "\0\0\0\0").unwrap();
+        assert_eq!(store(&dir).load().unwrap().1, State::default());
     }
 
     #[test]
@@ -229,7 +257,7 @@ mod tests {
                 scope.spawn(|| (0..25).for_each(|_| store(&dir).update(count_up).unwrap()));
             }
         });
-        assert_eq!(store(&dir).load().1.changed, 200);
+        assert_eq!(store(&dir).load().unwrap().1.changed, 200);
     }
 
     #[test]

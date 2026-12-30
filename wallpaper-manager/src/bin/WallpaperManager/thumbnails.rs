@@ -116,6 +116,9 @@ impl Thumbnails {
         };
         // Reuse the next place whose picture isn't visible.
         let count = cache.names.len();
+        if count < 2 {
+            return false; // There is only the placeholder yet.
+        }
         for _ in 0..count {
             cache.hand = cache.hand % (count - 1) + 1;
             let hand = cache.hand;

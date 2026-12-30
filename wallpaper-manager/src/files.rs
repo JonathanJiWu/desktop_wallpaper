@@ -16,9 +16,29 @@ pub fn join(folder: &Path, relative: &str) -> PathBuf {
     relative.split('/').fold(folder.into(), |path, part| path.join(part))
 }
 
-/// None if the file is missing or can't be understood.
-pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+/// None if there is no such file.
+pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    match patiently(|| fs::read(path)) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::new(format!("Can't read {}: {error}", path.display()))),
+    }
+}
+
+/// None if there is no such file.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let Some(content) = read(path)? else { return Ok(None) };
+    // Some editors put a mark at the beginning of a text file.
+    let content = content.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&content);
+    serde_json::from_slice(content).map(Some).map_err(|error| {
+        Error::new(format!("There is a mistake in {}: {error}. Correct it, or delete the file.", path.display()))
+    })
+}
+
+/// For files that can be done without: a damaged one counts as empty. One that can't be read at
+/// the moment is still an error.
+pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    Ok(read(path)?.and_then(|content| serde_json::from_slice(&content).ok()).unwrap_or_default())
 }
 
 /// Replaces the file in one step, so nobody ever sees half of it, not even after a power cut.
@@ -35,16 +55,24 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write().map_err(|error| cannot_save(path, error))
 }
 
-/// Moves a file over another. Virus scanners like to hold new files open for a moment, which
-/// makes Windows refuse, so this doesn't give up at once.
+/// Moves a file over another.
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    for _ in 0..10 {
-        match fs::rename(from, to) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => thread::sleep(Duration::from_millis(30)),
+    patiently(|| fs::rename(from, to))
+}
+
+/// Tries for up to a second. Virus scanners and backup programs like to hold files for a moment,
+/// during which Windows refuses to open or replace them.
+fn patiently<T>(action: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..20 {
+        match action() {
+            // Access denied, and in use by another process.
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                thread::sleep(Duration::from_millis(50));
+            }
             result => return result,
         }
     }
-    fs::rename(from, to)
+    action()
 }
 
 /// Moves a folder, also to another drive, merging it into a folder that may already be there.

@@ -278,7 +278,15 @@ try {
     # 7. Rotation across collections
     wallpaper interval 1m | Out-Null
     $changes = (Status).last_change
+    $tray = Tray
+    $cpu = $tray.TotalProcessorTime.TotalMilliseconds
     Check '7. A new interval is used at once' (Wait-Until -Seconds 75 { (Status).last_change -ne $changes }) 'after 1 minute'
+    Start-Sleep 2
+    $tray.Refresh()
+    $used = $tray.TotalProcessorTime.TotalMilliseconds - $cpu
+    $private = $tray.PrivateMemorySize64 / 1MB
+    Check '10. A change of wallpaper takes little CPU time' ($used -lt 500) ('{0:n0} ms' -f $used)
+    Check '10. Memory stays small after changing the wallpaper' ($private -lt 20) ('{0:n1} MB private, {1:n1} MB working set' -f $private, ($tray.WorkingSet64 / 1MB))
     wallpaper interval 30m | Out-Null
     $shown = foreach ($number in 1..12) { wallpaper next | Out-Null; (Status).current }
     $repeats = @(1..11 | Where-Object { $shown[$_] -eq $shown[$_ - 1] }).Count
@@ -314,6 +322,31 @@ try {
     wallpaper start | Out-Null
     wallpaper interval 30m | Out-Null
     wallpaper mode Fill | Out-Null
+
+    # The computer was asleep when a change was due. The tray only notices when it is told.
+    foreach ($number in 1..3) {
+        wallpaper exit | Out-Null
+        wallpaper next | Out-Null
+        wallpaper start | Out-Null
+        $state = Get-Content "$data\state.json" -Raw
+        $state -replace '"changed": \d+', '"changed": 1000' | Set-Content "$data\state.json" -Encoding Ascii
+        $window = [Ui]::Window('WallpaperManagerTray')
+        [Ui]::WakeUp($window)
+        $changed = Wait-Until { [long] ((Get-Content "$data\state.json" -Raw | ConvertFrom-Json).changed) -gt 1000 }
+        $responds = [Ui]::Responds($window)
+        Check "Waking up: the overdue change is made and the tray goes on" ($changed -and $responds) "changed: $changed, responds: $responds"
+        # Everything else would wait for a tray that hangs.
+        if (-not $responds) { Tray | Stop-Process -Force }
+    }
+
+    # On the runners, the working folder is on another drive.
+    wallpaper folder "$Output\moved" | Out-Null
+    $status = Status
+    wallpaper next | Out-Null
+    $moved = $LASTEXITCODE -eq 0 -and $status.folder -eq "$Output\moved" -and $status.wallpapers -eq 6 -and -not (Test-Path "$data\Wallpapers\octo__colors")
+    Check 'The wallpapers can be moved to another drive' $moved "$($status.wallpapers) in $($status.folder)"
+    wallpaper folder "$data\Wallpapers" | Out-Null
+    Check 'And back again' ((Status).wallpapers -eq 6 -and -not (Get-ChildItem "$Output\moved" -Force))
 
     # Without a connection
     $env:WALLPAPER_GITHUB_SERVER = 'http://127.0.0.1:9'
@@ -394,22 +427,6 @@ try {
     $private = $tray.PrivateMemorySize64 / 1MB
     Check '10. No CPU time is used while waiting' ($used -lt 20) ('{0:n0} ms in 45 s' -f $used)
     Check '10. Memory while waiting is small' ($private -lt 15) ('{0:n1} MB private, {1:n1} MB working set, {2} threads' -f $private, ($tray.WorkingSet64 / 1MB), $tray.Threads.Count)
-    # Let the tray itself change the wallpaper by making it overdue again and again.
-    $cpu = $tray.TotalProcessorTime.TotalMilliseconds
-    $times = 5
-    foreach ($number in 1..$times) {
-        $state = Get-Content "$data\state.json" -Raw
-        $state -replace '"changed": \d+', '"changed": 1000' | Set-Content "$data\state.json" -Encoding Ascii
-        wallpaper enable octo/colors | Out-Null
-        Wait-Until { (Status).last_change -gt 1000 } | Out-Null
-    }
-    Start-Sleep 3
-    $tray.Refresh()
-    $used = ($tray.TotalProcessorTime.TotalMilliseconds - $cpu) / $times
-    Check '10. A change of wallpaper takes little CPU time' ($used -lt 500) ('{0:n0} ms each' -f $used)
-    $private = $tray.PrivateMemorySize64 / 1MB
-    Check '10. Memory stays small after changing wallpapers' ($private -lt 20) ('{0:n1} MB private, {1:n1} MB working set' -f $private, ($tray.WorkingSet64 / 1MB))
-
     if ($HalfHour) {
         wallpaper interval 30m | Out-Null
         wallpaper next | Out-Null
@@ -429,11 +446,14 @@ try {
         Check '10. Half an hour with one change takes next to no CPU time' ($used -lt 1000) ('{0:n0} ms, {1:n1} MB private, {2:n1} MB working set' -f $used, ($tray.PrivateMemorySize64 / 1MB), ($tray.WorkingSet64 / 1MB))
     }
 
-    foreach ($from in $Package, $programs) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File "$from\install.ps1" -Quiet
+    Copy-Item $Package "$Output\unpacked" -Recurse
+    foreach ($from in "$Output\unpacked", $programs) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location '$from'; .\install.ps1 -Quiet"
         $kept = $LASTEXITCODE -eq 0 -and (Wait-Until { (Status).running }) -and (Status).starts_with_windows -and (Status).collections -eq 2
         Check 'Installing again while it is running keeps everything' $kept "from $from"
     }
+    Remove-Item "$Output\unpacked" -Recurse -Force -ErrorAction Ignore
+    Check 'The unpacked download can be deleted while it is running' (-not (Test-Path "$Output\unpacked"))
 
     # Remove everything again
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet

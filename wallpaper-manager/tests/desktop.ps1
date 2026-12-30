@@ -51,6 +51,15 @@ public static class Ui {
     }
     public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
     public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
+    // What Windows sends when a person wakes the computer: two messages in quick succession.
+    [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+    public static void WakeUp(IntPtr window) {
+        SendNotifyMessage(window, 0x218, (IntPtr) 0x12, IntPtr.Zero);
+        SendNotifyMessage(window, 0x218, (IntPtr) 0x7, IntPtr.Zero);
+    }
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr a, IntPtr b, uint flags, uint milliseconds, out IntPtr result);
+    public static bool Responds(IntPtr window) { IntPtr result; return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 0, 5000, out result) != IntPtr.Zero; }
+
     public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
 
     public static IntPtr Window(string windowClass) { return FindWindow(windowClass, null); }

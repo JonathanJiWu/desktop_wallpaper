@@ -30,33 +30,32 @@ impl From<Source> for String {
 const EXAMPLE: &str = "https://github.com/owner/repository";
 
 impl Source {
-    /// Understands what people paste: browser links (including ones to a folder), clone URLs
-    /// and plain `owner/repository`.
+    /// Understands what people paste: browser links (including ones to a folder), clone URLs,
+    /// plain `owner/repository`, and what [`Source::name`] returns.
     pub fn parse(text: &str) -> Result<Source> {
         let not_a_repo = || Error::new(format!("That isn't a GitHub repository link. Use one like {EXAMPLE}"));
 
         let text = text.trim().trim_matches(['"', '\'', '<', '>']).trim();
-        let text = text.split(['?', '#']).next().unwrap_or_default();
         let after_scheme = text.split_once("://").map(|(_, rest)| rest);
         let address = after_scheme.unwrap_or(text);
-        let (user, address) = address.split_once('@').map_or((None, address), |(user, rest)| (Some(user), rest));
-
-        // `git@github.com:owner/repo` separates the host with a colon. Owners can't contain a
-        // dot, so a first part with one is a host.
+        // As in `git@github.com:owner/repo`, where a colon follows the host.
+        let user = address.split_once('@').filter(|(user, _)| !user.contains('/'));
+        let address = user.map_or(address, |(_, rest)| rest);
         let (first, rest) = address.split_once(['/', ':']).unwrap_or((address, ""));
-        let path = if after_scheme.is_some() || user.is_some() || first.contains('.') {
-            if !["github.com", "www.github.com"].contains(&first.to_ascii_lowercase().as_str()) {
-                return Err(Error::new(format!("Only github.com repositories are supported, for example {EXAMPLE}")));
-            }
-            rest
-        } else {
-            address
-        };
+        // Owners can't contain a dot, so a first part with one is a host.
+        let is_link = after_scheme.is_some() || user.is_some() || first.contains('.');
+        if is_link && !["github.com", "www.github.com"].contains(&first.to_ascii_lowercase().as_str()) {
+            return Err(Error::new(format!("Only github.com repositories are supported, for example {EXAMPLE}")));
+        }
+        let path = if is_link { rest.split(['?', '#']).next().unwrap_or_default() } else { address };
 
-        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
         let owner = parts.next().unwrap_or_default();
         let repo = parts.next().unwrap_or_default();
-        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        let (repo, mut branch) = match repo.split_once('@') {
+            Some((repo, branch)) if !is_link => (repo, Some(branch.to_string())),
+            _ => (repo.strip_suffix(".git").unwrap_or(repo), None),
+        };
         let allowed = |text: &str, extra: &str| {
             !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
         };
@@ -64,21 +63,24 @@ impl Source {
             return Err(not_a_repo());
         }
 
-        let (mut branch, mut folder) = (None, String::new());
-        match parts.next() {
-            Some("blob" | "raw") => {
+        let folder = match parts.peek() {
+            Some(&("blob" | "raw")) => {
                 return Err(Error::new(
                     "That link is to a single file. Use the link of the repository or of a folder in it.",
                 ));
             }
-            Some("tree") => {
-                branch = parts.next().map(url::decode);
-                folder = url::decode(&parts.collect::<Vec<_>>().join("/"));
-                if folder.split('/').any(|part| part == "." || part == "..") {
-                    return Err(not_a_repo());
-                }
+            Some(&"tree") => {
+                parts.next();
+                // HEAD stands for whatever the default branch is.
+                branch = parts.next().map(url::decode).filter(|branch| branch != "HEAD");
+                url::decode(&parts.collect::<Vec<_>>().join("/"))
             }
-            _ => {}
+            // Other pages of the repository, such as its issues.
+            _ if is_link => String::new(),
+            _ => parts.collect::<Vec<_>>().join("/"),
+        };
+        if folder.split('/').any(|part| part == "." || part == "..") {
+            return Err(not_a_repo());
         }
         Ok(Source { owner: owner.into(), repo: repo.into(), branch, folder })
     }
@@ -149,6 +151,22 @@ mod tests {
     }
 
     #[test]
+    fn the_names_the_app_uses_are_understood_too() {
+        for (text, expected) in [
+            ("octo/walls/nature", source(None, "nature")),
+            ("octo/walls/sub dir/é", source(None, "sub dir/é")),
+            ("octo/walls@dev", source(Some("dev"), "")),
+            ("octo/walls@dev/a/b", source(Some("dev"), "a/b")),
+            ("octo/walls/tree/main/nature", source(Some("main"), "nature")),
+        ] {
+            assert_eq!(Source::parse(text), Ok(expected), "{text}");
+        }
+        for original in [source(Some("main"), "a/b"), source(Some("dev"), "a"), source(None, "")] {
+            assert_eq!(Source::parse(&original.name()).unwrap().name(), original.name());
+        }
+    }
+
+    #[test]
     fn rejects_what_is_not_a_repository_and_says_why() {
         for (text, hint) in [
             ("", "github.com/owner/repository"),
@@ -178,7 +196,9 @@ mod tests {
 
     #[test]
     fn url_leads_back_to_the_same_place() {
-        for original in [source(None, ""), source(Some("dev"), ""), source(Some("main"), "sub dir/é")] {
+        for original in
+            [source(None, ""), source(None, "a/b"), source(Some("dev"), ""), source(Some("my/dev"), "sub dir/é")]
+        {
             assert_eq!(Source::parse(&original.url()), Ok(original.clone()), "{}", original.url());
         }
     }

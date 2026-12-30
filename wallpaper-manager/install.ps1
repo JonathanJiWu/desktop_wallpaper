@@ -80,6 +80,10 @@ function Install-WallpaperManager {
         throw "WallpaperManager.exe isn't next to this script. Unpack the whole download first, or build it with: cargo build --release"
     }
 
+    if (Get-Process wallpaper -ErrorAction Ignore | Where-Object Path -eq $command) {
+        throw 'The wallpaper command is still busy in a terminal window. Let it finish, then try again.'
+    }
+
     Stop-Running
     New-Item $target -ItemType Directory -Force | Out-Null
     # Someone may run the installed copy of this script, and files can't be copied onto themselves.
@@ -126,7 +130,9 @@ function Uninstall-WallpaperManager {
         $script:DeleteWallpapers = Confirm-Choice 'Also delete your settings and the downloaded wallpapers?' $false
     }
     Stop-Running
+    $folder = $null
     if (Test-Path $command) {
+        $folder = (& $command status --json | ConvertFrom-Json).folder
         & $command startup off | Out-Null
         if ($DeleteWallpapers) {
             # The program knows which files it has downloaded and leaves all others alone.
@@ -142,7 +148,11 @@ function Uninstall-WallpaperManager {
         if (Test-Path $item) { Remove-Item $item -Recurse -Force }
     }
     Write-Host 'Wallpaper Manager has been removed.'
-    if (Test-Path $data) { Write-Host "Your settings and wallpapers are still in $data" }
+    foreach ($place in $data, $folder) {
+        if ($place -and (Test-Path $place) -and ($place -eq $data -or -not $place.StartsWith("$data\"))) {
+            Write-Host "Your settings or wallpapers are still in $place"
+        }
+    }
 }
 
 if ($Uninstall) { Uninstall-WallpaperManager } else { Install-WallpaperManager }

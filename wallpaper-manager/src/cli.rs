@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -115,6 +115,11 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
         return Err(usage());
     }
 
+    if !["open", "exit"].contains(&command) {
+        // Better no answer than one as if there were no collections.
+        app.store.load()?;
+    }
+
     let out = &mut *terminal.out;
     match command {
         "add" => add(app, &given, terminal)?,
@@ -184,7 +189,9 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
         }
         "folder" => {
             if !given.is_empty() {
-                let folder = std::path::absolute(Path::new(&given)).map_err(|error| Error::new(error.to_string()))?;
+                // "D:\\Wallpapers\\" arrives with the closing quote, which the backslash protects.
+                let folder = std::path::absolute(Path::new(given.trim_end_matches('"')))
+                    .map_err(|error| Error::new(error.to_string()))?;
                 app.set_folder(&folder)?;
             }
             writeln!(out, "Wallpapers are kept in {}", app.folder(&app.settings()).display())?;
@@ -201,6 +208,10 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
         "open" => app.system.open_window()?,
         "exit" => {
             app.system.stop_background();
+            if app.system.background_running() {
+                let help = "The tray icon doesn't react. Task Manager can end it: WallpaperManager.exe";
+                return Err(Error::new(help).into());
+            }
             writeln!(out, "Closed. Start again with: wallpaper start")?;
         }
         _ => unreachable!("every command in the table is handled"),
@@ -240,6 +251,9 @@ fn refresh(app: &App, wanted: &str, terminal: &mut Terminal) -> Result<(), Failu
     }
     let mut failed = false;
     for collection in collections {
+        if terminal.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled.into());
+        }
         let name = collection.name();
         let result =
             with_progress(&name, false, terminal, |on_event, cancel| app.refresh(&collection, on_event, cancel));
@@ -362,7 +376,7 @@ fn search(app: &App, words: &str, json: bool, out: &mut dyn Write) -> Result<(),
 }
 
 fn status(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
-    let (settings, state) = app.store.load();
+    let (settings, state) = app.store.load()?;
     let enabled: Vec<_> = settings.collections.iter().filter(|collection| collection.enabled).collect();
     let wallpapers: usize = enabled.iter().map(|collection| app.images(&settings, collection).len()).sum();
     let (running, due) = (app.system.background_running(), app.due());
@@ -496,8 +510,6 @@ fn print_json(out: &mut dyn Write, value: &Value) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use super::*;
     use crate::app::System;
     use crate::store::Mode;
@@ -623,6 +635,32 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_also_ends_a_refresh_of_the_other_collections() {
+        let world = world();
+        ok(&world, "add octo/walls");
+        ok(&world, "add cat/pics");
+        world.http.forget();
+        let (mut out, mut err, cancel) = (Vec::new(), Vec::new(), AtomicBool::new(true));
+        let mut terminal = Terminal { out: &mut out, err: &mut err, interactive: false, cancel: &cancel };
+        assert_eq!(super::run(&["refresh".into()], &world.app(), &mut terminal), 1);
+        assert_eq!(world.http.requests.lock().unwrap().len(), 0);
+        assert_eq!(String::from_utf8(err).unwrap(), "Cancelled.\n");
+    }
+
+    #[test]
+    fn a_mistake_in_the_settings_is_an_error_for_every_command() {
+        let world = world();
+        ok(&world, "add octo/walls");
+        std::fs::write(world.dir.path().join("settings/settings.json"), "{ oops").unwrap();
+        for line in ["list", "status", "status --json", "next", "refresh", "add cat/pics", "mode fit"] {
+            let output = run(&world, line);
+            assert_eq!((output.code, output.err.contains("settings.json")), (1, true), "{line}: {}", output.err);
+        }
+        ok(&world, "help");
+        ok(&world, "exit");
+    }
+
+    #[test]
     fn remove_deletes_the_collection() {
         let world = world();
         ok(&world, "add octo/walls");
@@ -717,6 +755,9 @@ mod tests {
         let folder = world.dir.path().join("new place");
         ok(&world, &format!("folder {}", folder.display()));
         assert!(ok(&world, "folder").contains(&folder.display().to_string()));
+        let folder = world.dir.path().join("another");
+        ok(&world, &format!("folder {}\"", folder.display()));
+        assert!(!ok(&world, "folder").contains('"'));
     }
 
     #[test]

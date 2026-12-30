@@ -1,6 +1,6 @@
 //! Brings a collection's folder in line with its repository.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::github::{GitHub, Listing, RemoteImage, is_wallpaper, looks_like_image};
-use crate::hash::hash;
+use crate::github::{Download, GitHub, Listing, RemoteImage, is_wallpaper, looks_like_image};
+use crate::hash::{git_id, hash};
 use crate::names::unique_local_path;
 use crate::source::Source;
 use crate::{Error, Result, files};
@@ -87,6 +87,13 @@ struct Entry {
     size: u64,
 }
 
+impl Entry {
+    /// Whether the file is still the one that was downloaded.
+    fn is_untouched(&self, dir: &Path) -> bool {
+        size_of(dir, &self.file) == Some(self.size)
+    }
+}
+
 struct Plan {
     keep: Manifest,
     download: Vec<(RemoteImage, String)>,
@@ -115,11 +122,14 @@ struct Progress {
 
 impl Job<'_> {
     pub fn run(&self, listing: Listing) -> Result<Report> {
+        if self.cancelled() {
+            return Err(Error::Cancelled);
+        }
         fs::create_dir_all(self.dir).map_err(|error| files::cannot_save(self.dir, error))?;
         let _lock = lock(self.dir)?;
         delete_partial_downloads(self.dir);
         let manifest_path = self.dir.join(MANIFEST);
-        let before: Manifest = files::read_json(&manifest_path).unwrap_or_default();
+        let before: Manifest = files::read_json_or_default(&manifest_path)?;
 
         let plan = self.plan(listing.images, &before);
         for file in &plan.stale {
@@ -222,42 +232,47 @@ impl Job<'_> {
         });
         images.truncate(fits.count());
 
-        let on_disk = |file: &str| fs::metadata(self.dir.join(file)).ok().map(|metadata| metadata.len());
         let not_images = before.not_images.intersection(&seen.into_iter().collect()).cloned().collect();
         let (mut keep, mut missing) = (Manifest { images: BTreeMap::new(), not_images }, Vec::new());
         for image in images {
             match before.images.get(&image.sha) {
-                Some(entry) if on_disk(&entry.file) == Some(entry.size) => {
-                    _ = keep.images.insert(image.sha, entry.clone())
+                // Even if its size has changed: then the user has edited it and wants it that way.
+                Some(entry) if size_of(self.dir, &entry.file).is_some() => {
+                    keep.images.insert(image.sha, entry.clone());
                 }
                 _ => missing.push(image),
             }
         }
 
-        let known: HashSet<_> = before.images.values().map(|entry| entry.file.to_lowercase()).collect();
+        // Files the program may replace or delete: those it has downloaded and nobody has edited.
+        let own: HashMap<_, _> = before
+            .images
+            .values()
+            .filter(|entry| entry.is_untouched(self.dir))
+            .map(|entry| (entry.file.to_lowercase(), entry))
+            .collect();
         let mut taken: HashSet<_> = keep.images.values().map(|entry| entry.file.to_lowercase()).collect();
         let mut download = Vec::new();
         for image in missing {
             let within = image.path.strip_prefix(&self.source.folder).unwrap_or(&image.path).trim_start_matches('/');
             let mut file = unique_local_path(within, &image.sha, &mut taken);
-            match on_disk(&file).filter(|_| !known.contains(&file.to_lowercase())) {
-                // Downloaded by a run that was interrupted before it could take note.
-                Some(size) if size == image.size => {
+            if !own.contains_key(&file.to_lowercase())
+                && let Some(size) = size_of(self.dir, &file)
+            {
+                // Downloaded by a run that was interrupted before it could take note?
+                let same = || fs::read(self.dir.join(&file)).is_ok_and(|content| git_id(&content) == image.sha);
+                if size == image.size && same() {
                     keep.images.insert(image.sha, Entry { file, size });
                     continue;
                 }
-                // The user's own file, which must not be replaced.
-                Some(_) => file = unique_local_path(within, &image.sha, &mut taken),
-                None => {}
+                // No, it is the user's own.
+                file = unique_local_path(within, &image.sha, &mut taken);
             }
             download.push((image, file));
         }
 
-        let stale = before
-            .images
-            .values()
-            .filter(|entry| !taken.contains(&entry.file.to_lowercase()))
-            .map(|entry| entry.file.clone());
+        let stale =
+            own.values().filter(|entry| !taken.contains(&entry.file.to_lowercase())).map(|entry| entry.file.clone());
         Plan {
             stale: stale.collect(),
             total,
@@ -274,7 +289,26 @@ impl Job<'_> {
         }
     }
 
+    /// Downloads an image. If the connection breaks, it is given a few more chances, because a
+    /// long download shouldn't end with the first hiccup.
     fn download(
+        &self,
+        commit: &str,
+        image: &RemoteImage,
+        file: &str,
+        part: &Path,
+        room: &AtomicI64,
+    ) -> Result<Outcome> {
+        for attempt in 1..3 {
+            match self.try_download(commit, image, file, part, room) {
+                Err(Error::Offline(_)) if !self.cancelled() => thread::sleep(self.github.retry_delay * attempt),
+                result => return result,
+            }
+        }
+        self.try_download(commit, image, file, part, room)
+    }
+
+    fn try_download(
         &self,
         commit: &str,
         image: &RemoteImage,
@@ -291,7 +325,16 @@ impl Job<'_> {
         if room.fetch_sub(extra, Ordering::Relaxed) < extra {
             return Ok(Outcome::NoRoom);
         }
+        let result = self.save(&mut download, image, file, part);
+        if !matches!(result, Ok(Outcome::Saved(_))) {
+            room.fetch_add(extra, Ordering::Relaxed);
+        }
+        result
+    }
 
+    /// Writes a download to its place, but only once it has proved to be complete.
+    fn save(&self, download: &mut Download, image: &RemoteImage, file: &str, part: &Path) -> Result<Outcome> {
+        let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
         let lost = |error: std::io::Error| Error::Offline(error.to_string());
         let mut start = Vec::new();
         download.body.by_ref().take(16).read_to_end(&mut start).map_err(lost)?;
@@ -348,14 +391,14 @@ pub fn scan(dir: &Path) -> Vec<LocalImage> {
     images
 }
 
-/// Deletes what was downloaded. Files that came from elsewhere stay.
+/// Deletes what was downloaded. Files that came from elsewhere or were edited stay.
 pub fn remove(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
     let lock = lock(dir)?;
-    let manifest: Manifest = files::read_json(&dir.join(MANIFEST)).unwrap_or_default();
-    for entry in manifest.images.values() {
+    let manifest: Manifest = files::read_json_or_default(&dir.join(MANIFEST))?;
+    for entry in manifest.images.values().filter(|entry| entry.is_untouched(dir)) {
         delete(dir, &entry.file);
     }
     delete_partial_downloads(dir);
@@ -372,7 +415,12 @@ pub fn check_idle(dir: &Path) -> Result<()> {
 }
 
 fn lock(dir: &Path) -> Result<File> {
-    files::try_lock(&dir.join(LOCK)).ok_or_else(|| Error::new("This collection is already being updated."))
+    files::try_lock(&dir.join(LOCK))
+        .ok_or_else(|| Error::new("This collection is already being updated. Try again when that is done."))
+}
+
+fn size_of(dir: &Path, file: &str) -> Option<u64> {
+    fs::metadata(dir.join(file)).ok().map(|metadata| metadata.len())
 }
 
 fn part_name(worker: usize) -> String {
@@ -624,6 +672,47 @@ mod tests {
     }
 
     #[test]
+    fn one_broken_connection_does_not_end_a_long_download() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(100));
+        for (path, body) in
+            [("raw/octo/walls/c0ffee/010.png", image(10, 2000)), ("raw/octo/walls/c0ffee/050.png", image(50, 2000))]
+        {
+            fixture.http.break_once(path, &body[..900]);
+        }
+        assert_eq!(fixture.sync().unwrap(), Report { total: 100, downloaded: 100, ..Report::default() });
+        assert_eq!(fixture.read("050.png"), image(50, 2000));
+    }
+
+    #[test]
+    fn cancelling_right_away_changes_nothing() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(5));
+        fixture.sync().unwrap();
+        fixture.publish(&many(2));
+        assert_eq!(fixture.sync_with(&|_| {}, &AtomicBool::new(true)), Err(Error::Cancelled));
+        assert_eq!(fixture.images().len(), 5);
+    }
+
+    #[test]
+    fn a_wallpaper_the_user_edited_is_left_alone() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000)), ("b.png", image(2, 2000))]);
+        fixture.sync().unwrap();
+        std::fs::write(fixture.dir.path().join("a.png"), "cropped").unwrap();
+        assert_eq!(fixture.sync().unwrap(), Report { total: 2, ..Report::default() });
+        assert_eq!(fixture.read("a.png"), b"cropped");
+
+        // The repository has a new version: both are kept.
+        fixture.publish(&[("a.png", image(3, 2000)), ("b.png", image(2, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 2, downloaded: 1, ..Report::default() });
+        assert_eq!((fixture.read("a.png").as_slice(), fixture.images().len()), (&b"cropped"[..], 3));
+
+        remove(fixture.dir.path()).unwrap();
+        assert_eq!(fixture.dir.files(), ["a.png".to_string()].into());
+    }
+
+    #[test]
     fn cancelling_keeps_what_is_already_there() {
         let fixture = Fixture::new();
         fixture.publish(&many(200));
@@ -706,6 +795,14 @@ mod tests {
         assert_eq!(fixture.read("Sky.png"), b"my own picture");
         assert_eq!(fixture.images().len(), 2);
         assert_eq!(fixture.sync().unwrap().downloaded, 0, "and the other one is remembered");
+
+        // Not even if it has the same size, which is common among uncompressed images.
+        let fixture = Fixture::new();
+        std::fs::write(fixture.dir.path().join("sky.png"), image(2, 2000)).unwrap();
+        fixture.publish(&[("sky.png", image(1, 2000))]);
+        assert_eq!(fixture.sync().unwrap().downloaded, 1);
+        remove(fixture.dir.path()).unwrap();
+        assert_eq!(fixture.read("sky.png"), image(2, 2000));
     }
 
     #[test]

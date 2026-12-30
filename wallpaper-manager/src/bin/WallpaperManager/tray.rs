@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 
 use wallpaper_manager::app::App;
+use wallpaper_manager::store::State;
 use wallpaper_manager::win::{CHANGED, TRAY_CLASS};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -26,15 +27,16 @@ const PREVIOUS: usize = 3;
 const TOGGLE: usize = 4;
 const EXIT: usize = 5;
 
-/// The computer may sleep through the end of the timer, so look at the clock at least this often.
-const LONGEST_WAIT: u64 = 10 * 60;
-
 struct Tray {
     app: &'static App<'static>,
     window: HWND,
     /// Sent to everyone when Explorer has been restarted and lost all icons.
     taskbar_created: u32,
     tip: RefCell<String>,
+    /// Whether the icon is there, and how many more attempts to make if it isn't.
+    shown: Cell<bool>,
+    tries: Cell<u32>,
+    last_attempt: Cell<u64>,
     /// Set while something is done that changes the wallpaper. Windows may deliver messages in the
     /// middle of that. Acting on them would mean waiting for a lock that this thread holds itself.
     busy: Cell<bool>,
@@ -47,7 +49,16 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
     let window = ui::create_window::<Tray>(TRAY_CLASS, ui::TITLE, WS_OVERLAPPED, None)?;
     // SAFETY: registers a name.
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let tray = Tray { app, window, taskbar_created, tip: RefCell::default(), busy: Cell::new(false) };
+    let tray = Tray {
+        app,
+        window,
+        taskbar_created,
+        tip: RefCell::default(),
+        shown: Cell::new(false),
+        tries: Cell::new(12),
+        last_attempt: Cell::new(0),
+        busy: Cell::new(false),
+    };
     ui::set_handler(window, &tray);
     tray.update_icon(NIM_ADD);
     tray.alone(|| tray.keep_time());
@@ -90,33 +101,29 @@ impl Tray {
 
     /// Changes the wallpaper if it is time, and sets the timer for the next look at the clock.
     fn keep_time(&self) {
-        let system = self.app.system;
-        let mut due = self.app.due();
-        if due.is_some_and(|due| due <= system.now()) {
-            // If this fails, the next attempt is due in a few minutes.
-            let _ = self.app.advance();
-            due = self.app.due();
+        let mut rest = self.app.keep_time(&self.last_attempt);
+        if !self.shown.get() && self.tries.get() > 0 {
+            // The taskbar can be too busy for new icons just after the user has signed in.
+            self.tries.set(self.tries.get() - 1);
+            self.update_icon(NIM_ADD);
+            rest = Some(rest.map_or(10, |rest| rest.min(10)));
         }
-        let settings = self.app.settings();
-        // Without wallpapers, keep looking: they may be on a drive that isn't connected yet.
-        let wait = due.map_or(LONGEST_WAIT, |due| due.saturating_sub(system.now()).clamp(1, LONGEST_WAIT));
         // SAFETY: a timer of our own window; the working set is only trimmed, not limited.
         unsafe {
-            if settings.slideshow && !settings.collections.is_empty() {
-                SetTimer(Some(self.window), 1, wait as u32 * 1000, None);
-            } else {
-                let _ = KillTimer(Some(self.window), 1);
+            match rest {
+                Some(seconds) => _ = SetTimer(Some(self.window), 1, seconds as u32 * 1000, None),
+                None => _ = KillTimer(Some(self.window), 1),
             }
             // Nothing happens until then, so let Windows use the memory for something else.
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
 
-        let state = self.app.state();
-        let news = match (due, state.problem) {
-            (_, Some(problem)) => problem,
-            (Some(due), None) => format!("Next change {}", system.time_text(due)),
-            (None, None) if settings.slideshow => "No wallpapers yet".into(),
-            (None, None) => "Paused".into(),
+        let news = match (self.app.store.load(), self.app.due()) {
+            (Err(error), _) => error.to_string(),
+            (Ok((_, State { problem: Some(problem), .. })), _) => problem,
+            (_, Some(due)) => format!("Next change {}", self.app.system.time_text(due)),
+            (Ok((settings, _)), None) if settings.slideshow => "No wallpapers yet".into(),
+            _ => "Paused".into(),
         };
         let tip = format!("Wallpaper Manager\n{news}");
         if self.tip.replace(tip.clone()) != tip {
@@ -142,8 +149,9 @@ impl Tray {
         // SAFETY: the struct is complete for all of these actions.
         unsafe {
             icon.hIcon = LoadIconMetric(Some(ui::instance()), ui::ICON, LIM_SMALL).unwrap_or_default();
-            let _ = Shell_NotifyIconW(action, &icon);
+            let done = Shell_NotifyIconW(action, &icon).as_bool();
             if action == NIM_ADD {
+                self.shown.set(done);
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &icon);
             }
             let _ = DestroyIcon(icon.hIcon);

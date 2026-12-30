@@ -240,7 +240,7 @@ fn create_controls(window: HWND) {
         (ADD, BUTTON, w!("&Add..."), tab),
         (REFRESH, BUTTON, w!("&Refresh"), tab),
         (REMOVE, BUTTON, w!("Re&move"), tab),
-        (WALLPAPERS_HEADING, STATIC, w!("Wallpapers"), label),
+        (WALLPAPERS_HEADING, STATIC, w!("Wallpapers"), label | SS_NOPREFIX.0),
         (WALLPAPERS, LIST, none, list | LVS_ICON | LVS_AUTOARRANGE | LVS_OWNERDATA),
         (SHOW, BUTTON, w!("&Set as wallpaper"), tab),
         (PREVIEW, BUTTON, w!("Pre&view"), tab),
@@ -252,7 +252,7 @@ fn create_controls(window: HWND) {
         (NEXT, BUTTON, w!("&Next"), tab),
         (INTERVAL_LABEL, STATIC, w!("Change &every"), label),
         (INTERVAL, COMBO, none, combo),
-        (NEXT_CHANGE, STATIC, none, label),
+        (NEXT_CHANGE, STATIC, none, label | SS_NOPREFIX.0),
         (DISPLAY_HEADING, STATIC, w!("&Display"), label),
         (MODE, COMBO, none, combo),
         (SETTINGS_HEADING, STATIC, w!("Settings"), label),
@@ -280,7 +280,9 @@ impl Handler for Main {
             WM_GETMINMAXINFO => {
                 // SAFETY: that is what this message comes with.
                 let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                info.ptMinTrackSize = POINT { x: self.scaled(800), y: self.scaled(500) };
+                let RECT { left, top, right, bottom } = self.work_area();
+                let (width, height) = (self.scaled(800).min(right - left), self.scaled(500).min(bottom - top));
+                info.ptMinTrackSize = POINT { x: width, y: height };
             }
             WM_DPICHANGED => {
                 self.dpi.set(wparam.0 as u32 & 0xFFFF);
@@ -322,9 +324,7 @@ impl Main {
         // SAFETY: plain calls with our own window.
         unsafe {
             // In the middle of the screen, and no larger than the space above the taskbar.
-            let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut screen);
-            let RECT { left, top, right, bottom } = screen.rcWork;
+            let RECT { left, top, right, bottom } = self.work_area();
             let (width, height) = (self.scaled(920).min(right - left), self.scaled(640).min(bottom - top));
             let (x, y) = ((left + right - width) / 2, (top + bottom - height) / 2);
             let _ = MoveWindow(self.window, x, y, width, height, false);
@@ -340,6 +340,14 @@ impl Main {
     fn item(&self, id: i32) -> HWND {
         // SAFETY: every id was given to a control.
         unsafe { GetDlgItem(Some(self.window), id) }.unwrap_or_default()
+    }
+
+    /// The part of the screen that the taskbar leaves free.
+    fn work_area(&self) -> RECT {
+        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: the struct has the size it claims.
+        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(self.window, MONITOR_DEFAULTTOPRIMARY), &mut screen) };
+        screen.rcWork
     }
 
     fn scaled(&self, length: i32) -> i32 {
@@ -448,7 +456,11 @@ impl Main {
 
     /// Shows how things stand on disk.
     fn reload(&self) {
-        let (settings, state) = self.app.store.load();
+        let (settings, state) = match self.app.store.load() {
+            Ok(loaded) => loaded,
+            // Keep showing what was there, rather than nothing.
+            Err(error) => return set_text(self.item(STATUS), &error.to_string()),
+        };
         let to_row = |collection: &Collection| Row {
             collection: collection.clone(),
             count: self.app.images(&settings, collection).len(),
@@ -459,9 +471,11 @@ impl Main {
         }
         self.fill_wallpapers();
 
-        set_text(self.item(TOGGLE), if settings.slideshow { "&Pause" } else { "Res&ume" });
+        let running = settings.slideshow && self.app.system.background_running();
+        set_text(self.item(TOGGLE), if running { "&Pause" } else { "Res&ume" });
         let next = match (state.problem, self.app.due()) {
             (Some(problem), _) => problem,
+            (None, _) if settings.slideshow && !running => "The tray icon is closed".into(),
             (None, Some(due)) => format!("Next change: {}", self.app.system.time_text(due)),
             (None, None) if settings.slideshow => "Waiting for wallpapers".into(),
             (None, None) => "Paused".into(),
@@ -526,17 +540,25 @@ impl Main {
         }
         if images != *self.images.borrow() {
             let list = self.item(WALLPAPERS);
-            let same_collection = matches!((images.first(), self.images.borrow().first()), (Some(new), Some(old)) if new.split('/').next() == old.split('/').next());
+            let folder_of =
+                |images: &[String]| images.first().and_then(|image| image.split('/').next()).map(String::from);
+            let same_collection = folder_of(&images) == folder_of(&self.images.borrow());
             let count = images.len();
+            // The selection of the list is a position, but what matters is the image.
+            let selected = self.selected_image();
+            let position = selected.and_then(|selected| images.iter().position(|image| *image == selected));
             *self.images.borrow_mut() = images;
-            if !same_collection {
-                ui::list_set_state(list, usize::MAX, 0, SELECTION);
-            }
             let scroll = if same_collection { LVSICF_NOSCROLL as isize } else { 0 };
             send(list, LVM_SETITEMCOUNT, count, scroll);
             // Windows is done now. Wine has to be told to arrange the items and to look again.
             send(list, LVM_ARRANGE, LVA_DEFAULT as usize, 0);
             send(list, LVM_SETITEMCOUNT, count, scroll);
+            if ui::list_selected(list) != position {
+                ui::list_set_state(list, usize::MAX, 0, SELECTION);
+                if let Some(position) = position {
+                    ui::list_set_state(list, position, SELECTION, SELECTION);
+                }
+            }
         }
         self.enable_wallpaper_buttons();
     }
@@ -623,7 +645,10 @@ impl Main {
                     ui::open(self.window, &app.folder(&app.settings()).join(open.dir).display().to_string());
                 }
             }
-            (TOGGLE, BN_CLICKED) => self.attempt(if app.settings().slideshow { app.stop() } else { app.start() }),
+            (TOGGLE, BN_CLICKED) => {
+                let running = app.settings().slideshow && app.system.background_running();
+                self.attempt(if running { app.stop() } else { app.start() });
+            }
             (PREVIOUS, BN_CLICKED) => self.attempt(app.previous().map(drop)),
             (NEXT, BN_CLICKED) => self.attempt(app.next().map(drop)),
             (INTERVAL, CBN_SELCHANGE) => {
@@ -694,6 +719,10 @@ impl Main {
                     unsafe { ui::copy_text(path, tip.pszText, tip.cchTextMax) };
                 }
             }
+            (WALLPAPERS, LVN_ODFINDITEMW) => {
+                let search = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
+                return LRESULT(self.find_item(search));
+            }
             (WALLPAPERS, LVN_ITEMCHANGED | LVN_ODSTATECHANGED) => self.enable_wallpaper_buttons(),
             (WALLPAPERS, LVN_ITEMACTIVATE) => self.command(SHOW, BN_CLICKED),
             _ => {}
@@ -733,6 +762,21 @@ impl Main {
                 let _ = unsafe { PostMessageW(Some(self.window), LOAD_THUMBNAILS, WPARAM(0), LPARAM(0)) };
             }
         }
+    }
+
+    /// Finds the next wallpaper whose name begins with what the user types, or returns -1.
+    fn find_item(&self, search: &NMLVFINDITEMW) -> isize {
+        if search.lvfi.flags.0 & (LVFI_STRING.0 | LVFI_PARTIAL.0) == 0 || search.lvfi.psz.is_null() {
+            return -1;
+        }
+        // SAFETY: with these flags, it is a zero-terminated string.
+        let typed = String::from_utf16_lossy(unsafe { search.lvfi.psz.as_wide() }).to_lowercase();
+        let images = self.images.borrow();
+        let start = usize::try_from(search.iStart).unwrap_or(0);
+        let mut indexes = (start..images.len()).chain(0..start.min(images.len()));
+        let begins =
+            |index: &usize| images[*index].rsplit('/').next().unwrap_or_default().to_lowercase().starts_with(&typed);
+        indexes.find(begins).map_or(-1, |index| index as isize)
     }
 
     fn load_thumbnails(&self) {
@@ -806,7 +850,10 @@ impl Main {
                 }
             }
         }
-        if let Some(text) = progress {
+        if let Some(mut text) = progress {
+            if self.pending.get() > 1 {
+                text = format!("{text}. {} more waiting", self.pending.get() - 1);
+            }
             // Let new wallpapers appear while they are downloaded, but not too often.
             if self.last_look.get().is_none_or(|time| time.elapsed() > Duration::from_secs(1)) {
                 self.reload();

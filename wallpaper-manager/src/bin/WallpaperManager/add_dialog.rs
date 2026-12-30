@@ -84,6 +84,10 @@ pub fn ask(owner: HWND, app: &'static App<'static>, link: &str) -> Option<String
                 DispatchMessageW(&message);
             }
         }
+        if message.message == WM_QUIT {
+            // The main window was closed meanwhile. Its own loop has to hear about that, too.
+            PostQuitMessage(0);
+        }
         // In this order the owner comes to the front again rather than another program.
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(window);
