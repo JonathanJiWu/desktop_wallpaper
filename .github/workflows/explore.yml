@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-11-arm, windows-latest]
+        os: [windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -56,6 +56,7 @@ jobs:
                   thread.IsBackground = true;
                   thread.Start();
               }
+              public static bool Welcome { get { return FindWindow("Shell_OOBEProxy", null) != IntPtr.Zero; } }
               public static bool TaskbarVisible { get { return IsWindowVisible(FindWindow("Shell_TrayWnd", null)); } }
               public static string[] Windows() {
                   List<string> all = new List<string>();
@@ -86,12 +87,12 @@ jobs:
 
           Look '0-before'
           # Click through the welcome pages like a person: the button is always in the same place.
-          for ($page = 1; $page -le 8 -and [Look]::FindWindow('Shell_OOBEProxy', $null) -ne 0; $page++) {
+          for ($page = 1; $page -le 8 -and [Look]::Welcome; $page++) {
               [Look]::ClickAt(867, 656)
               Start-Sleep 4
               Look "1-page-$page"
           }
-          if ([Look]::FindWindow('Shell_OOBEProxy', $null) -ne 0) {
+          if ([Look]::Welcome) {
               Say 'The welcome pages are still there'
               $oobe = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE'
               New-ItemProperty $oobe PrivacyConsentStatus -Value 1 -PropertyType DWord -Force | Out-Null
@@ -102,20 +103,6 @@ jobs:
           }
           Say (Processes)
 
-          # What does opening a picture do with and without the verb "open"?
-          $file = "$out\test.bmp"
-          $picture = New-Object System.Drawing.Bitmap 100, 100; $picture.Save($file, [System.Drawing.Imaging.ImageFormat]::Bmp); $picture.Dispose()
-          foreach ($verb in 'open', $null) {
-              $name = if ($verb) { $verb } else { 'default' }
-              $known = (Get-Process).Id
-              [Look]::Open($verb, $file)
-              Start-Sleep 12
-              Say "Verb $name`: $([Look]::Result), new processes: $((Get-Process | Where-Object { $_.Id -notin $known } | ForEach-Object ProcessName) -join ', ')"
-              Look "4-verb-$name"
-              Get-Process mspaint, OpenWith, Photos, PhotoViewer -ErrorAction Ignore | Stop-Process -Force
-              Start-Sleep 2
-          }
-          Say "At the end: $([Look]::Result)"
           exit 0
       - uses: actions/upload-artifact@v6
         if: always()
