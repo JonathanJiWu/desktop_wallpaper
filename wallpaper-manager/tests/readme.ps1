@@ -14,32 +14,35 @@ param([Parameter(Mandatory)] [string[]] $Readme)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\desktop.ps1"
 $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
+function wallpaper { & "$programs\wallpaper.exe" @args }
 
 $lines = @(Get-Content $Readme | Where-Object { $_ -like 'cmd /c *' })
 Check 'The same line is in every README' ($lines.Count -eq $Readme.Count -and @($lines | Sort-Object -Unique).Count -eq 1)
 
 # Some people have a space in their user name, and so in the path of their temporary folder.
 $env:TEMP = (New-Item "$env:TEMP\First Last" -ItemType Directory -Force).FullName
-$files = foreach ($type in 'cmd', 'ps1') { "$env:TEMP\line.$type" }
-$files | ForEach-Object { Set-Content $_ $lines[0] -Encoding Ascii }
+foreach ($type in 'cmd', 'ps1') { Set-Content "$env:TEMP\line.$type" $lines[0] -Encoding Ascii }
 
-foreach ($terminal in 'Command Prompt', 'PowerShell') {
-    $said = if ($terminal -eq 'Command Prompt') {
-        # The first time, the installer has a question, whether to start with Windows.
-        'n' | & cmd /d /c $files[0]
-    } else {
-        # This time it is an update.
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $files[1]
-    }
+function Test-Line([string] $Terminal, [scriptblock] $Run) {
+    $said = & $Run
     $said | ForEach-Object { Note $_ }
     $window = Wait-Window WallpaperManagerWindow
-    $version = if (Test-Path "$programs\wallpaper.exe") { & "$programs\wallpaper.exe" --version }
-    Check "It installs the program in $terminal and opens it" ("$said" -like '*is installed.*' -and $version -and $window -ne 0) $version
+    $version = if (Test-Path "$programs\wallpaper.exe") { wallpaper --version }
+    Check "It installs the program in $Terminal and opens it" ("$said" -like '*is installed.*' -and $version -and $window -ne 0) $version
     [Ui]::Close($window)
     Wait-Until { [Ui]::Window('WallpaperManagerWindow') -eq 0 } | Out-Null
 }
-$startup = & "$programs\wallpaper.exe" startup
-Check 'The answer to the question counts, and an update keeps it' ("$startup" -like '*off*') "$startup"
+
+# The first time, the installer asks whether to start with Windows.
+Test-Line 'Command Prompt' { 'n' | & cmd /d /c "$env:TEMP\line.cmd" }
+$startup = wallpaper startup
+Check 'It does what the answer says' ($startup -like '*off') $startup
+wallpaper interval 45m | Out-Null
+
+# The second time, it is an update.
+Test-Line 'PowerShell' { & powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\line.ps1" }
+$kept = "$(wallpaper startup), $(wallpaper interval)"
+Check 'An update keeps the settings' ($kept -like '*off, *45 minutes*') $kept
 
 & powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -DeleteWallpapers -Quiet | Out-Null
 Check 'The program can be removed again' (-not (Test-Path $programs))
