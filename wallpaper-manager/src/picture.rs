@@ -1,0 +1,177 @@
+//! How large an image is, read from the first bytes of its file without decoding it.
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// In pixels, the way the image is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Size {
+    /// None if the file isn't an image or is damaged.
+    pub fn of(file: &Path) -> Option<Size> {
+        read(&mut BufReader::new(File::open(file).ok()?))
+    }
+}
+
+fn read(file: &mut (impl Read + Seek)) -> Option<Size> {
+    let mut start = [0; 32];
+    file.read_exact(&mut start).ok()?;
+    let big = |at: usize| u32::from_be_bytes([start[at], start[at + 1], start[at + 2], start[at + 3]]);
+    let little =
+        |at: usize, bytes: usize| start[at..at + bytes].iter().rev().fold(0, |n, byte| n << 8 | u32::from(*byte));
+    let (width, height) = match (&start[..4], &start[12..16]) {
+        (b"\x89PNG", b"IHDR") => (big(16), big(20)),
+        ([b'B', b'M', ..], _) if little(14, 4) == 12 => (little(18, 2), little(20, 2)),
+        // A negative height means that the rows begin at the top.
+        ([b'B', b'M', ..], _) => (little(18, 4), little(22, 4).cast_signed().unsigned_abs()),
+        (b"RIFF", b"VP8X") => (little(24, 3) + 1, little(27, 3) + 1),
+        (b"RIFF", b"VP8L") => ((little(21, 4) & 0x3FFF) + 1, (little(21, 4) >> 14 & 0x3FFF) + 1),
+        (b"RIFF", b"VP8 ") => (little(26, 2) & 0x3FFF, little(28, 2) & 0x3FFF),
+        ([0xFF, 0xD8, ..], _) => {
+            file.seek(SeekFrom::Start(2)).ok()?;
+            read_jpeg(file)?
+        }
+        _ => return None,
+    };
+    (width > 0 && height > 0).then_some(Size { width, height })
+}
+
+/// A JPEG is a series of segments. One of them begins the picture and has its size. Before it,
+/// there may be one in which a camera has noted how it was held.
+fn read_jpeg(file: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
+    let mut on_its_side = false;
+    loop {
+        if next(file)? != 0xFF {
+            return None;
+        }
+        let mut kind = next(file)?;
+        while kind == 0xFF {
+            kind = next(file)?;
+        }
+        let length = next_pair(file)?.checked_sub(2)?;
+        match kind {
+            // These only look like the beginning of a picture, or the picture itself has begun.
+            0xC4 | 0xC8 | 0xCC => {}
+            0xD8..=0xDA => return None,
+            0xC0..=0xCF => {
+                next(file)?;
+                let (height, width) = (next_pair(file)?.into(), next_pair(file)?.into());
+                return Some(if on_its_side { (height, width) } else { (width, height) });
+            }
+            0xE1 => {
+                let mut content = vec![0; length.into()];
+                file.read_exact(&mut content).ok()?;
+                on_its_side |= is_on_its_side(&content);
+                continue;
+            }
+            _ => {}
+        }
+        file.seek_relative(length.into()).ok()?;
+    }
+}
+
+fn next(file: &mut impl Read) -> Option<u8> {
+    let mut byte = [0];
+    file.read_exact(&mut byte).ok().map(|()| byte[0])
+}
+
+fn next_pair(file: &mut impl Read) -> Option<u16> {
+    Some(u16::from_be_bytes([next(file)?, next(file)?]))
+}
+
+/// Whether the camera was turned by a quarter, according to what it wrote in the Exif format.
+fn is_on_its_side(content: &[u8]) -> bool {
+    let orientation = || {
+        let content = content.strip_prefix(b"Exif\0\0")?;
+        let big_endian = content.starts_with(b"MM");
+        let number = |at: usize, bytes: usize| {
+            let digits = content.get(at..at.checked_add(bytes)?)?.iter().map(|byte| u32::from(*byte));
+            let join = |number: u32, digit| number << 8 | digit;
+            Some(if big_endian { digits.fold(0, join) } else { digits.rev().fold(0, join) })
+        };
+        let table = number(4, 4)? as usize;
+        let entries = number(table, 2)? as usize;
+        let entry = (0..entries).map(|n| table + 2 + n * 12).find(|entry| number(*entry, 2) == Some(0x0112))?;
+        number(entry + 8, 2)
+    };
+    orientation().is_some_and(|orientation| (5..=8).contains(&orientation))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn size(bytes: &[&[u8]]) -> Option<(u32, u32)> {
+        let mut file = bytes.concat();
+        file.resize(file.len() + 40, 0); // What follows doesn't matter.
+        read(&mut Cursor::new(file)).map(|size| (size.width, size.height))
+    }
+
+    /// What a camera writes about a photo, among other things how it was held.
+    fn camera(orientation: u8, big_endian: bool) -> Vec<u8> {
+        let content: &[&[u8]] = match big_endian {
+            true => &[
+                b"Exif\0\0MM\0*\0\0\0\x08\0\x02\x01\x0F\0\x02\0\0\0\x01\0\0\0\0\x01\x12\0\x03\0\0\0\x01\0",
+                &[orientation],
+                b"\0\0",
+            ],
+            false => &[b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0", &[orientation], b"\0\0\0"],
+        };
+        let content = content.concat();
+        [b"\xFF\xE1", &(content.len() as u16 + 2).to_be_bytes()[..], &content].concat()
+    }
+
+    /// 1920 x 1080, with a table before it that looks similar.
+    const FRAME: &[u8] = b"\xFF\xC4\x00\x07\x08\x00\x01\x00\x01\xFF\xC0\x00\x11\x08\x04\x38\x07\x80\x03";
+
+    #[test]
+    fn every_kind_of_image_is_measured() {
+        let png = size(&[b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", &3840u32.to_be_bytes(), &2160u32.to_be_bytes()]);
+        assert_eq!(png, Some((3840, 2160)));
+        let bmp = |height: i32| {
+            size(&[b"BM............", &40u32.to_le_bytes(), &1200u32.to_le_bytes(), &height.to_le_bytes()])
+        };
+        assert_eq!((bmp(1600), bmp(-1600)), (Some((1200, 1600)), Some((1200, 1600))), "from bottom to top or not");
+        assert_eq!(size(&[b"BM............\x0C\0\0\0\x80\x02\xE0\x01"]), Some((640, 480)), "as in OS/2");
+        assert_eq!(size(&[b"RIFF....WEBPVP8X........\x7F\x07\0\x37\x04\0"]), Some((1920, 1080)));
+        let lossless = (1919u32 | 1079 << 14).to_le_bytes();
+        assert_eq!(size(&[b"RIFF....WEBPVP8L....\x2F", &lossless]), Some((1920, 1080)));
+        assert_eq!(size(&[b"RIFF....WEBPVP8 .......\x9D\x01\x2A\x80\x07\x38\x04"]), Some((1920, 1080)));
+        let jfif = b"\xFF\xE0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0";
+        assert_eq!(size(&[b"\xFF\xD8", jfif, b"\xFF\xFF", &FRAME[1..]]), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_photo_is_measured_the_way_it_is_shown() {
+        for big_endian in [false, true] {
+            for (orientation, expected) in [(1, (1920, 1080)), (3, (1920, 1080)), (6, (1080, 1920)), (8, (1080, 1920))]
+            {
+                let photo = size(&[b"\xFF\xD8", &camera(orientation, big_endian), FRAME]);
+                assert_eq!(photo, Some(expected), "{orientation} {big_endian}");
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_files_have_no_size() {
+        let whole = [b"\xFF\xD8", &camera(6, true)[..], FRAME].concat();
+        for length in 0..whole.len() - 2 {
+            assert_eq!(read(&mut Cursor::new(&whole[..length])), None, "{length} bytes");
+        }
+        for file in
+            [&b"GIF89a"[..], b"\xFF\xD8\xFF\xDA", b"\xFF\xD8\xFF\xE1\0\x01", b"\xFF\xD8no", b"RIFF....WEBPABCD", b""]
+        {
+            assert_eq!(size(&[file]), None, "{file:?}");
+        }
+        assert_eq!(size(&[b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", &0u32.to_be_bytes(), &5u32.to_be_bytes()]), None);
+    }
+}

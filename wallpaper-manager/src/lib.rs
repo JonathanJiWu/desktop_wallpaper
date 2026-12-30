@@ -7,6 +7,7 @@ mod files;
 pub mod github;
 mod hash;
 pub mod names;
+pub mod picture;
 pub mod rotation;
 pub mod source;
 pub mod store;
