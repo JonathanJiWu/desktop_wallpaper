@@ -1,0 +1,101 @@
+# Builds Wallpaper Manager and tries it out on real Windows desktops.
+name: Wallpaper Manager
+
+on:
+  push:
+    # Not for tags: a release is what has already passed on its branch.
+    branches: ['**']
+    paths: ['wallpaper-manager/**', '.github/workflows/wallpaper-manager.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new version makes testing the previous one pointless, except for the half-hour test below.
+concurrency:
+  group: wallpaper-manager-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[half hour]') && github.sha || 'latest' }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: wallpaper-manager
+    steps:
+      # Without the wallpapers.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/
+          sparse-checkout-cone-mode: false
+      - name: Unit tests
+        run: cargo test --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
+      - name: Show what went wrong
+        if: failure()
+        run: Write-Host "::error title=Unit tests::$((Get-Content build.log -Tail 60) -join '%0A')"
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: wallpaper-manager
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/
+          sparse-checkout-cone-mode: false
+      - name: Build
+        run: cargo build --release --locked 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
+      - name: Show what went wrong
+        if: failure()
+        run: Write-Host "::error title=Build::$((Get-Content build.log -Tail 60) -join '%0A')"
+      - name: Package
+        run: |
+          New-Item package -ItemType Directory
+          Copy-Item target/release/WallpaperManager.exe, target/release/wallpaper.exe, install.ps1, install.cmd, README.md package -ErrorAction Continue
+          Get-ChildItem package | Format-Table Name, Length
+      - uses: actions/upload-artifact@v6
+        with:
+          name: WallpaperManager-windows-x64
+          path: wallpaper-manager/package
+
+  try-out:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first is Windows 11. The second is Windows Server 2025, which shares its desktop
+        # with Windows 11 24H2 and runs the programs without emulating their processor.
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/tests/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: WallpaperManager-windows-x64
+          path: package
+      - name: Install, use and uninstall
+        shell: powershell
+        # [half hour] in the commit message: also wait for a real change after 30 minutes.
+        run: |
+          $halfHour = ${{ contains(github.event.head_commit.message, '[half hour]') && matrix.os == 'windows-11-arm' && '$true' || '$false' }}
+          wallpaper-manager/tests/e2e.ps1 -Package package -Output output -HalfHour:$halfHour
+      - name: Download the wallpapers of this repository from GitHub
+        if: always()
+        shell: powershell
+        env:
+          WALLPAPER_GITHUB_TOKEN: ${{ github.token }}
+        run: wallpaper-manager/tests/live.ps1 -Program package/wallpaper.exe -Repository ${{ github.repository }} -Screenshot output/real.png
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: |
+            output/*.png
+            output/results.txt
