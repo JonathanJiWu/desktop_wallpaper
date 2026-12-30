@@ -1,0 +1,673 @@
+//! Brings a collection's folder in line with its repository.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::github::{GitHub, Listing, RemoteImage, is_wallpaper, looks_like_image};
+use crate::hash::hash;
+use crate::names::unique_local_path;
+use crate::source::Source;
+use crate::{Error, Result, files};
+
+/// Enough to keep a fast connection busy without bothering GitHub.
+const WORKERS: usize = 4;
+
+/// Bookkeeping files. Names starting with a dot are never taken for wallpapers.
+const MANIFEST: &str = ".collection.json";
+const LOCK: &str = ".lock";
+
+pub struct Job<'a> {
+    pub github: &'a GitHub<'a>,
+    pub source: &'a Source,
+    pub dir: &'a Path,
+    /// Most bytes the collection may take up.
+    pub limit: Option<u64>,
+    pub on_event: &'a (dyn Fn(Event) + Sync),
+    pub cancel: &'a AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Event {
+    /// What the repository has, before any download starts.
+    Found {
+        total: usize,
+        to_download: usize,
+        bytes: u64,
+    },
+    Progress {
+        done: usize,
+        to_download: usize,
+        bytes: u64,
+    },
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Report {
+    /// Different images in the repository.
+    pub total: usize,
+    pub downloaded: usize,
+    pub removed: usize,
+    /// Not downloaded because the size limit was reached.
+    pub left_out: usize,
+    pub failed: usize,
+    /// The first thing that went wrong.
+    pub error: Option<Error>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalImage {
+    /// Relative to the collection's folder, with forward slashes.
+    pub path: String,
+    pub size: u64,
+}
+
+/// The downloaded files by the id of their content, so an image that merely moved within the
+/// repository isn't downloaded again.
+type Manifest = BTreeMap<String, Entry>;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Entry {
+    file: String,
+    size: u64,
+}
+
+struct Plan {
+    keep: Manifest,
+    download: Vec<(RemoteImage, String)>,
+    stale: Vec<String>,
+    total: usize,
+    left_out: usize,
+    /// Bytes to download, and of everything chosen, as far as known.
+    to_download: u64,
+    size: u64,
+}
+
+struct Progress {
+    manifest: Manifest,
+    report: Report,
+    bytes: u64,
+    saved: Instant,
+}
+
+impl Job<'_> {
+    pub fn run(&self, listing: Listing) -> Result<Report> {
+        fs::create_dir_all(self.dir).map_err(|error| files::cannot_save(self.dir, error))?;
+        let _lock = lock(self.dir)?;
+        delete_partial_downloads(self.dir);
+        let manifest_path = self.dir.join(MANIFEST);
+        let before: Manifest = files::read_json(&manifest_path).unwrap_or_default();
+
+        let plan = self.plan(listing.images, &before);
+        for file in &plan.stale {
+            delete(self.dir, file);
+        }
+        let count = plan.download.len();
+        (self.on_event)(Event::Found { total: plan.total, to_download: count, bytes: plan.to_download });
+
+        let progress = Mutex::new(Progress {
+            manifest: plan.keep,
+            report: Report {
+                total: plan.total,
+                removed: plan.stale.len(),
+                left_out: plan.left_out,
+                ..Report::default()
+            },
+            bytes: 0,
+            saved: Instant::now(),
+        });
+        // Images kept in Git LFS reveal their size only when downloaded; this is what's left for them.
+        let room = AtomicI64::new(self.limit.map_or(i64::MAX, |limit| limit.saturating_sub(plan.size) as i64));
+        let (next, stop, full) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+
+        thread::scope(|scope| {
+            for worker in 0..WORKERS.min(count) {
+                let part = self.dir.join(part_name(worker));
+                let (plan, commit) = (&plan.download, &listing.commit);
+                let (progress, room, next, stop, full) = (&progress, &room, &next, &stop, &full);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) && !self.cancelled() {
+                        let Some((image, file)) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        let result = self.download(commit, image, file, &part, room);
+
+                        let mut progress = progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match result {
+                            Ok(Some(size)) => {
+                                progress.manifest.insert(image.sha.clone(), Entry { file: file.clone(), size });
+                                progress.report.downloaded += 1;
+                                progress.bytes += size;
+                                if progress.saved.elapsed() > Duration::from_secs(10) {
+                                    let _ = files::write_json(&self.dir.join(MANIFEST), &progress.manifest);
+                                    progress.saved = Instant::now();
+                                }
+                            }
+                            Ok(None) => {
+                                full.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(Error::Cancelled) => break,
+                            Err(error) => {
+                                // Without a connection or disk space the others would only fail too.
+                                if !matches!(error, Error::Other(_)) {
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                progress.report.failed += 1;
+                                progress.report.error.get_or_insert(error);
+                            }
+                        }
+                        let done = progress.report.downloaded + progress.report.failed;
+                        (self.on_event)(Event::Progress { done, to_download: count, bytes: progress.bytes });
+                    }
+                    let _ = fs::remove_file(&part);
+                });
+            }
+        });
+
+        let Progress { manifest, mut report, .. } =
+            progress.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        files::write_json(&manifest_path, &manifest)?;
+        if full.into_inner() {
+            report.left_out += count - report.downloaded - report.failed;
+        }
+        report.cancelled = self.cancelled();
+        Ok(report)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn plan(&self, mut images: Vec<RemoteImage>, before: &Manifest) -> Plan {
+        let mut seen = HashSet::new();
+        images.retain(|image| seen.insert(image.sha.clone()));
+        let total = images.len();
+
+        // With a size limit only some images are chosen: a sample from all over the repository
+        // that stays the same from one refresh to the next.
+        images.sort_by_cached_key(|image| hash(0, &image.sha));
+        let mut size = 0;
+        let fits = images.iter().take_while(|image| {
+            size += before.get(&image.sha).map_or(image.size, |entry| entry.size);
+            self.limit.is_none_or(|limit| size <= limit)
+        });
+        images.truncate(fits.count());
+
+        let on_disk = |file: &str| fs::metadata(self.dir.join(file)).ok().map(|metadata| metadata.len());
+        let (mut keep, mut missing) = (Manifest::new(), Vec::new());
+        for image in images {
+            match before.get(&image.sha) {
+                Some(entry) if on_disk(&entry.file) == Some(entry.size) => _ = keep.insert(image.sha, entry.clone()),
+                _ => missing.push(image),
+            }
+        }
+
+        let known: HashSet<_> = before.values().map(|entry| entry.file.to_lowercase()).collect();
+        let mut taken: HashSet<_> = keep.values().map(|entry| entry.file.to_lowercase()).collect();
+        let mut download = Vec::new();
+        for image in missing {
+            let within = image.path.strip_prefix(&self.source.folder).unwrap_or(&image.path).trim_start_matches('/');
+            let file = unique_local_path(within, &image.sha, &mut taken);
+            if on_disk(&file) == Some(image.size) && !known.contains(&file.to_lowercase()) {
+                // Downloaded by a run that was interrupted before it could take note.
+                keep.insert(image.sha, Entry { file, size: image.size });
+            } else {
+                download.push((image, file));
+            }
+        }
+
+        let stale =
+            before.values().filter(|entry| !taken.contains(&entry.file.to_lowercase())).map(|entry| entry.file.clone());
+        Plan {
+            stale: stale.collect(),
+            total,
+            left_out: total - keep.len() - download.len(),
+            to_download: download.iter().map(|(image, _)| image.size).sum(),
+            size: keep.values().map(|entry| entry.size).chain(download.iter().map(|(image, _)| image.size)).sum(),
+            keep,
+            download,
+        }
+    }
+
+    /// Returns the size of the downloaded image, or None if it doesn't fit within the size limit.
+    fn download(
+        &self,
+        commit: &str,
+        image: &RemoteImage,
+        file: &str,
+        part: &Path,
+        room: &AtomicI64,
+    ) -> Result<Option<u64>> {
+        let about = |problem: &str| Error::new(format!("{}: {problem}", image.path));
+        let mut download = self.github.open(self.source, commit, image).map_err(|error| match error {
+            Error::Other(problem) => about(&problem),
+            error => error,
+        })?;
+        let extra = download.size.saturating_sub(image.size) as i64;
+        if room.fetch_sub(extra, Ordering::Relaxed) < extra {
+            return Ok(None);
+        }
+
+        let lost = |error: std::io::Error| Error::Offline(error.to_string());
+        let mut start = Vec::new();
+        download.body.by_ref().take(16).read_to_end(&mut start).map_err(lost)?;
+        if !looks_like_image(&start) {
+            return Err(about("this isn't an image."));
+        }
+        let failed = |error| files::cannot_save(self.dir, error);
+        let mut output = File::create(part).map_err(failed)?;
+        output.write_all(&start).map_err(failed)?;
+        let mut size = start.len() as u64;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if self.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let count = download.body.read(&mut buffer).map_err(lost)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count]).map_err(failed)?;
+            size += count as u64;
+        }
+        drop(output);
+        if size != download.size {
+            return Err(about("the download was incomplete."));
+        }
+
+        let target = self.dir.join(file);
+        fs::create_dir_all(target.parent().unwrap_or(self.dir))
+            .and_then(|()| files::replace(part, &target))
+            .map_err(failed)?;
+        Ok(Some(size))
+    }
+}
+
+/// The images in a collection's folder, sorted by name.
+pub fn scan(dir: &Path) -> Vec<LocalImage> {
+    let mut images = Vec::new();
+    let mut folders = vec![(dir.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = format!("{prefix}{name}");
+            if name.starts_with('.') {
+                continue;
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push((entry.path(), format!("{path}/")));
+            } else if is_wallpaper(&name) {
+                images.push(LocalImage { path, size: entry.metadata().map_or(0, |metadata| metadata.len()) });
+            }
+        }
+    }
+    images.sort_by_cached_key(|image| image.path.to_lowercase());
+    images
+}
+
+/// Deletes what was downloaded. Files that came from elsewhere stay.
+pub fn remove(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let lock = lock(dir)?;
+    let manifest: Manifest = files::read_json(&dir.join(MANIFEST)).unwrap_or_default();
+    for entry in manifest.values() {
+        delete(dir, &entry.file);
+    }
+    delete_partial_downloads(dir);
+    delete(dir, MANIFEST);
+    drop(lock);
+    delete(dir, LOCK);
+    delete_empty_folders(dir);
+    Ok(())
+}
+
+/// Fails if the collection is being updated right now.
+pub fn check_idle(dir: &Path) -> Result<()> {
+    if dir.exists() { lock(dir).map(drop) } else { Ok(()) }
+}
+
+fn lock(dir: &Path) -> Result<File> {
+    files::try_lock(&dir.join(LOCK)).ok_or_else(|| Error::new("This collection is already being updated."))
+}
+
+fn part_name(worker: usize) -> String {
+    format!(".download-{worker}.part")
+}
+
+/// These are left behind only when a download was interrupted.
+fn delete_partial_downloads(dir: &Path) {
+    for worker in 0..WORKERS {
+        delete(dir, &part_name(worker));
+    }
+}
+
+fn delete_empty_folders(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            delete_empty_folders(&entry.path());
+        }
+    }
+    // Fails, as it should, if anything is left inside.
+    let _ = fs::remove_dir(dir);
+}
+
+/// Deletes a file and the folders this leaves empty.
+fn delete(dir: &Path, file: &str) {
+    let path = dir.join(file);
+    let _ = fs::remove_file(&path);
+    for folder in path.ancestors().skip(1).take_while(|folder| *folder != dir) {
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::testing::{FakeHttp, TempDir, github, image, node, sha};
+
+    struct Fixture {
+        http: FakeHttp,
+        dir: TempDir,
+        limit: Option<u64>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Fixture { http: FakeHttp::default(), dir: TempDir::new(), limit: None }
+        }
+
+        /// Replaces the repository's content.
+        fn publish(&self, files: &[(&str, Vec<u8>)]) {
+            self.http.forget();
+            self.http
+                .repo("octo/walls", &files.iter().map(|(path, body)| (*path, body.as_slice())).collect::<Vec<_>>());
+        }
+
+        fn sync(&self) -> Result<Report> {
+            self.sync_with(&|_| {}, &AtomicBool::new(false))
+        }
+
+        fn sync_with(&self, on_event: &(dyn Fn(Event) + Sync), cancel: &AtomicBool) -> Result<Report> {
+            let (github, source) = (github(&self.http), Source::parse("octo/walls").unwrap());
+            let listing = github.list_images(&source)?;
+            let job =
+                Job { github: &github, source: &source, dir: self.dir.path(), limit: self.limit, on_event, cancel };
+            job.run(listing)
+        }
+
+        fn images(&self) -> Vec<String> {
+            scan(self.dir.path()).into_iter().map(|image| image.path).collect()
+        }
+
+        fn read(&self, path: &str) -> Vec<u8> {
+            std::fs::read(self.dir.path().join(path)).unwrap()
+        }
+
+        fn downloads(&self) -> usize {
+            self.http.requests_containing("raw/")
+        }
+    }
+
+    fn many(count: usize) -> Vec<(&'static str, Vec<u8>)> {
+        (0..count).map(|n| (&*Box::leak(format!("{n:03}.png").into_boxed_str()), image(n, 2000))).collect()
+    }
+
+    #[test]
+    fn downloads_everything_into_matching_folders() {
+        let fixture = Fixture::new();
+        fixture.publish(&[
+            ("b.png", image(1, 2000)),
+            ("Nature/Deep/a.png", image(2, 70_000)),
+            ("readme.md", b"hi".to_vec()),
+        ]);
+        let report = fixture.sync().unwrap();
+        assert_eq!(report, Report { total: 2, downloaded: 2, ..Report::default() });
+        assert_eq!(fixture.images(), ["b.png", "Nature/Deep/a.png"]);
+        assert_eq!(fixture.read("Nature/Deep/a.png"), image(2, 70_000));
+        assert!(!fixture.dir.files().iter().any(|file| file.ends_with(".part")), "{:?}", fixture.dir.files());
+    }
+
+    #[test]
+    fn a_refresh_downloads_only_what_changed() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("same.png", image(1, 2000)), ("old/gone.png", image(2, 2000)), ("new.png", image(3, 2000))]);
+        fixture.sync().unwrap();
+
+        fixture.publish(&[("same.png", image(1, 2000)), ("new.png", image(4, 2000)), ("added.png", image(5, 2000))]);
+        let report = fixture.sync().unwrap();
+        assert_eq!(report, Report { total: 3, downloaded: 2, removed: 1, ..Report::default() });
+        assert_eq!(fixture.downloads(), 2);
+        assert_eq!(fixture.images(), ["added.png", "new.png", "same.png"]);
+        assert_eq!(fixture.read("new.png"), image(4, 2000), "changed upstream");
+        assert!(!fixture.dir.path().join("old").exists(), "empty folders go too");
+
+        fixture.publish(&[("same.png", image(1, 2000)), ("new.png", image(4, 2000)), ("added.png", image(5, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 3, ..Report::default() });
+        assert_eq!(fixture.downloads(), 0);
+    }
+
+    #[test]
+    fn images_moved_within_the_repository_are_not_downloaded_again() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000))]);
+        fixture.sync().unwrap();
+        fixture.publish(&[("sorted/b.png", image(1, 2000)), ("a.png", image(2, 2000))]);
+        fixture.sync().unwrap();
+        assert_eq!(fixture.downloads(), 1);
+        let contents: Vec<_> = fixture.images().iter().map(|path| fixture.read(path)).collect();
+        assert!(contents.contains(&image(1, 2000)) && contents.contains(&image(2, 2000)), "{:?}", fixture.images());
+    }
+
+    #[test]
+    fn identical_images_are_stored_once() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000)), ("copy/a.png", image(1, 2000)), ("b.png", image(2, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 2, downloaded: 2, ..Report::default() });
+        assert_eq!(fixture.images(), ["a.png", "b.png"]);
+    }
+
+    #[test]
+    fn a_deleted_file_comes_back_with_a_refresh() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000)), ("b.png", image(2, 2000))]);
+        fixture.sync().unwrap();
+        std::fs::remove_file(fixture.dir.path().join("a.png")).unwrap();
+        assert_eq!(fixture.sync().unwrap().downloaded, 1);
+        assert_eq!(fixture.images(), ["a.png", "b.png"]);
+    }
+
+    #[test]
+    fn the_size_limit_keeps_a_stable_selection() {
+        let mut fixture = Fixture::new();
+        fixture.limit = Some(9_000);
+        fixture.publish(&many(10));
+        assert_eq!(fixture.sync().unwrap(), Report { total: 10, downloaded: 4, left_out: 6, ..Report::default() });
+        let selection = fixture.images();
+
+        assert_eq!(fixture.sync().unwrap(), Report { total: 10, left_out: 6, ..Report::default() });
+        assert_eq!(fixture.images(), selection);
+
+        fixture.limit = Some(4_000);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 10, removed: 2, left_out: 8, ..Report::default() });
+        fixture.limit = None;
+        assert_eq!(fixture.sync().unwrap(), Report { total: 10, downloaded: 8, ..Report::default() });
+    }
+
+    #[test]
+    fn the_size_limit_counts_the_real_size_of_lfs_images() {
+        let mut fixture = Fixture::new();
+        fixture.limit = Some(20_000);
+        let pointers: Vec<(String, String)> = (0..5)
+            .map(|n| {
+                (format!("{n}.png"), format!("version https://git-lfs.github.com/spec/v1\noid sha256:{n}\nsize 9000\n"))
+            })
+            .collect();
+        fixture.http.repo(
+            "octo/walls",
+            &pointers.iter().map(|(path, text)| (path.as_str(), text.as_bytes())).collect::<Vec<_>>(),
+        );
+        for n in 0..5 {
+            fixture.http.reply(&format!("media/octo/walls/c0ffee/{n}.png"), 200, &[], image(n, 9000));
+        }
+        assert_eq!(fixture.sync().unwrap(), Report { total: 5, downloaded: 2, left_out: 3, ..Report::default() });
+        assert_eq!(fixture.images().len(), 2);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 5, left_out: 3, ..Report::default() });
+    }
+
+    #[test]
+    fn one_bad_file_does_not_spoil_the_rest() {
+        let fixture = Fixture::new();
+        let page = b"<!DOCTYPE html> not an image at all, padded so that it is long enough".repeat(20);
+        fixture.publish(&[
+            ("good.png", image(1, 2000)),
+            ("page.png", page),
+            ("missing.png", image(2, 2000)),
+            ("cut.png", image(3, 2000)),
+        ]);
+        fixture.http.forget();
+        let tree = [("good.png", 1), ("missing.png", 2), ("cut.png", 3)]
+            .map(|(path, n)| node(path, &sha(&image(n, 2000)), 2000));
+        let list = serde_json::json!({ "sha": "c0ffee", "tree": tree }).to_string();
+        fixture.http.reply("api/repos/octo/walls/git/trees/HEAD?recursive=1", 200, &[], list);
+        fixture.http.reply("raw/octo/walls/c0ffee/good.png", 200, &[], image(1, 2000));
+        fixture.http.reply("raw/octo/walls/c0ffee/cut.png", 200, &[], image(3, 1500));
+
+        let report = fixture.sync().unwrap();
+        assert_eq!((report.total, report.downloaded, report.failed), (3, 1, 2));
+        assert!(report.error.is_some());
+        assert_eq!(fixture.images(), ["good.png"]);
+
+        fixture.http.reply("raw/octo/walls/c0ffee/missing.png", 200, &[], image(2, 2000));
+        assert_eq!(fixture.sync().unwrap().downloaded, 1, "only the failed ones are tried again");
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_image_is_refused() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("page.png", b"<!DOCTYPE html>".repeat(200)), ("good.png", image(1, 2000))]);
+        let report = fixture.sync().unwrap();
+        assert_eq!((report.downloaded, report.failed), (1, 1));
+        assert!(report.error.unwrap().to_string().contains("page.png"));
+        assert_eq!(fixture.images(), ["good.png"]);
+    }
+
+    #[test]
+    fn losing_the_connection_stops_early_and_the_next_refresh_continues() {
+        let fixture = Fixture::new();
+        let files = many(60);
+        fixture.publish(&files);
+        fixture.http.forget();
+        let tree: Vec<_> = files.iter().map(|(path, body)| node(path, &sha(body), body.len())).collect();
+        let list = serde_json::json!({ "sha": "c0ffee", "tree": tree }).to_string();
+        fixture.http.reply("api/repos/octo/walls/git/trees/HEAD?recursive=1", 200, &[], list);
+        for (path, _) in &files {
+            fixture.http.offline(&format!("raw/octo/walls/c0ffee/{path}"));
+        }
+        let report = fixture.sync().unwrap();
+        assert!(matches!(report.error, Some(Error::Offline(_))));
+        assert!(fixture.downloads() < 60, "gave up after {} requests", fixture.downloads());
+
+        fixture.publish(&files);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 60, downloaded: 60, ..Report::default() });
+    }
+
+    #[test]
+    fn cancelling_keeps_what_is_already_there() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(200));
+        let cancel = AtomicBool::new(false);
+        let stop_after_first = |event| {
+            if matches!(event, Event::Progress { .. }) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let report = fixture.sync_with(&stop_after_first, &cancel).unwrap();
+        assert!(report.cancelled && report.downloaded >= 1 && report.downloaded < 200, "{report:?}");
+        assert_eq!(fixture.images().len(), report.downloaded);
+        assert_eq!(fixture.sync().unwrap().downloaded, 200 - report.downloaded);
+    }
+
+    #[test]
+    fn files_from_an_interrupted_run_are_adopted() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(5));
+        fixture.sync().unwrap();
+        std::fs::remove_file(fixture.dir.path().join(".collection.json")).unwrap();
+        std::fs::write(fixture.dir.path().join(".download-0.part"), "half").unwrap();
+        fixture.publish(&many(5));
+        assert_eq!(fixture.sync().unwrap(), Report { total: 5, ..Report::default() });
+        assert_eq!(fixture.downloads(), 0);
+        assert!(!fixture.dir.files().contains(".download-0.part"));
+    }
+
+    #[test]
+    fn reports_progress() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(3));
+        let events = std::sync::Mutex::new(Vec::new());
+        fixture.sync_with(&|event| events.lock().unwrap().push(event), &AtomicBool::new(false)).unwrap();
+        let events = events.into_inner().unwrap();
+        assert_eq!(events[0], Event::Found { total: 3, to_download: 3, bytes: 6000 });
+        assert_eq!(events[3], Event::Progress { done: 3, to_download: 3, bytes: 6000 });
+        assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn only_one_refresh_of_a_collection_runs_at_a_time() {
+        let fixture = Fixture::new();
+        fixture.publish(&many(1));
+        let second = std::sync::Mutex::new(None);
+        fixture
+            .sync_with(
+                &|_| *second.lock().unwrap() = Some((fixture.sync(), remove(fixture.dir.path()))),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let (refresh, removal) = second.into_inner().unwrap().unwrap();
+        assert!(refresh.unwrap_err().to_string().contains("already"));
+        assert!(removal.unwrap_err().to_string().contains("already"));
+    }
+
+    #[test]
+    fn removing_a_collection_leaves_files_that_were_not_downloaded() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("a.png", image(1, 2000)), ("deep/b.png", image(2, 2000))]);
+        fixture.sync().unwrap();
+        std::fs::write(fixture.dir.path().join("deep/mine.png"), "mine").unwrap();
+        remove(fixture.dir.path()).unwrap();
+        assert_eq!(fixture.dir.files(), ["deep/mine.png".to_string()].into());
+
+        std::fs::remove_file(fixture.dir.path().join("deep/mine.png")).unwrap();
+        fixture.publish(&[("a.png", image(1, 2000))]);
+        fixture.sync().unwrap();
+        remove(fixture.dir.path()).unwrap();
+        assert!(!fixture.dir.path().exists());
+        remove(fixture.dir.path()).unwrap();
+    }
+
+    #[test]
+    fn scanning_ignores_what_is_not_a_wallpaper() {
+        let dir = TempDir::new();
+        for file in ["b.JPG", "a.png", ".hidden.png", "notes.txt", "Thumbs.db", "z/c.webp"] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "12345").unwrap();
+        }
+        let expected = ["a.png", "b.JPG", "z/c.webp"].map(|path| LocalImage { path: path.into(), size: 5 });
+        assert_eq!(scan(dir.path()), expected);
+        assert_eq!(scan(&dir.path().join("missing")), []);
+    }
+}

@@ -1,0 +1,242 @@
+//! Settings and slideshow progress, shared by every running part of the app.
+
+use std::fs::{self, File};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::rotation::Rotation;
+use crate::source::Source;
+use crate::{Result, files};
+
+/// How Windows fits a wallpaper to the screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Fill,
+    Fit,
+    Stretch,
+    Center,
+    Tile,
+    Span,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 6] = [Mode::Fill, Mode::Fit, Mode::Stretch, Mode::Center, Mode::Tile, Mode::Span];
+
+    pub fn name(self) -> &'static str {
+        ["Fill", "Fit", "Stretch", "Center", "Tile", "Span"][self as usize]
+    }
+
+    pub fn parse(text: &str) -> Option<Mode> {
+        Self::ALL.into_iter().find(|mode| mode.name().eq_ignore_ascii_case(text))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub slideshow: bool,
+    pub interval_minutes: u32,
+    pub mode: Mode,
+    /// Most megabytes to download per collection; null for no limit.
+    pub limit_mb: Option<u32>,
+    /// Where wallpapers are kept; null for the default.
+    pub folder: Option<PathBuf>,
+    pub collections: Vec<Collection>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            slideshow: true,
+            interval_minutes: 30,
+            mode: Mode::Fill,
+            limit_mb: Some(2048),
+            folder: None,
+            collections: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Collection {
+    pub source: Source,
+    /// Name of its folder within the download folder.
+    pub dir: String,
+    pub enabled: bool,
+    /// How many images the repository had at the last refresh.
+    #[serde(default)]
+    pub total: usize,
+}
+
+impl Collection {
+    pub fn name(&self) -> String {
+        self.source.name()
+    }
+}
+
+/// How far the slideshow has got.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub rotation: Rotation,
+    /// When the wallpaper last changed, in seconds since 1970.
+    pub changed: u64,
+    /// Why the last change failed, if it did.
+    pub problem: Option<String>,
+}
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> Self {
+        Store { dir }
+    }
+
+    pub fn load(&self) -> (Settings, State) {
+        (files::read_json(&self.settings()).unwrap_or_default(), files::read_json(&self.state()).unwrap_or_default())
+    }
+
+    /// Changes settings or state while no other process can, then saves what changed, even if
+    /// `change` fails after changing something.
+    pub fn update<T>(&self, change: impl FnOnce(&mut Settings, &mut State) -> Result<T>) -> Result<T> {
+        let failed = |error| files::cannot_save(&self.dir, error);
+        fs::create_dir_all(&self.dir).map_err(failed)?;
+        let lock =
+            File::options().create(true).write(true).truncate(false).open(self.dir.join(".lock")).map_err(failed)?;
+        lock.lock().map_err(failed)?;
+
+        if self.settings().exists() && files::read_json::<Settings>(&self.settings()).is_none() {
+            let _ = fs::rename(self.settings(), self.dir.join("settings.bad.json"));
+        }
+        let before = self.load();
+        let (mut settings, mut state) = before.clone();
+        let result = change(&mut settings, &mut state);
+        if settings != before.0 {
+            files::write_json(&self.settings(), &settings)?;
+        }
+        if state != before.1 {
+            files::write_json(&self.state(), &state)?;
+        }
+        result
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    fn store(dir: &TempDir) -> Store {
+        Store::new(dir.path().join("settings"))
+    }
+
+    fn collection() -> Collection {
+        let source = Source::parse("https://github.com/octo/walls/tree/main/nature").unwrap();
+        Collection { source, dir: "octo__walls__nature".into(), enabled: true, total: 12 }
+    }
+
+    #[test]
+    fn the_defaults_are_a_running_30_minute_slideshow_in_fill_mode() {
+        let (settings, state) = store(&TempDir::new()).load();
+        assert!(settings.slideshow);
+        assert_eq!(settings.interval_minutes, 30);
+        assert_eq!(settings.mode, Mode::Fill);
+        assert_eq!(settings.limit_mb, Some(2048));
+        assert_eq!((settings.folder, settings.collections), (None, vec![]));
+        assert_eq!(state, State::default());
+    }
+
+    #[test]
+    fn changes_survive_a_restart() {
+        let dir = TempDir::new();
+        let change = |settings: &mut Settings, state: &mut State| {
+            settings.mode = Mode::Span;
+            settings.limit_mb = None;
+            settings.collections.push(collection());
+            state.changed = 1234;
+            Ok(())
+        };
+        store(&dir).update(change).unwrap();
+        let (settings, state) = store(&dir).load();
+        assert_eq!((settings.mode, settings.limit_mb, state.changed), (Mode::Span, None, 1234));
+        assert_eq!(settings.collections, [collection()]);
+        assert_eq!(settings.interval_minutes, 30);
+    }
+
+    #[test]
+    fn the_settings_file_is_easy_to_read_and_edit() {
+        let dir = TempDir::new();
+        let add = |settings: &mut Settings, _: &mut State| {
+            settings.collections.push(collection());
+            Ok(())
+        };
+        store(&dir).update(add).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("settings/settings.json")).unwrap();
+        assert!(text.contains(r#""source": "https://github.com/octo/walls/tree/main/nature""#), "{text}");
+        assert!(text.contains(r#""mode": "fill""#), "{text}");
+    }
+
+    #[test]
+    fn settings_from_other_versions_are_understood() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.path().join("settings")).unwrap();
+        std::fs::write(
+            dir.path().join("settings/settings.json"),
+            r#"{ "interval_minutes": 5, "from_the_future": [1] }"#,
+        )
+        .unwrap();
+        let (settings, _) = store(&dir).load();
+        assert_eq!(settings, Settings { interval_minutes: 5, ..Settings::default() });
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_kept_aside_instead_of_overwritten() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.path().join("settings")).unwrap();
+        std::fs::write(dir.path().join("settings/settings.json"), "{ oops").unwrap();
+        assert_eq!(store(&dir).load().0, Settings::default());
+        let change = |settings: &mut Settings, _: &mut State| {
+            settings.interval_minutes = 7;
+            Ok(())
+        };
+        store(&dir).update(change).unwrap();
+        assert_eq!(store(&dir).load().0.interval_minutes, 7);
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings/settings.bad.json")).unwrap(), "{ oops");
+    }
+
+    #[test]
+    fn simultaneous_changes_are_not_lost() {
+        let dir = TempDir::new();
+        let count_up = |_: &mut Settings, state: &mut State| {
+            state.changed += 1;
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..25).for_each(|_| store(&dir).update(count_up).unwrap()));
+            }
+        });
+        assert_eq!(store(&dir).load().1.changed, 200);
+    }
+
+    #[test]
+    fn modes_have_names() {
+        for mode in Mode::ALL {
+            assert_eq!(Mode::parse(&mode.name().to_uppercase()), Some(mode));
+        }
+        assert_eq!(Mode::parse("zoom"), None);
+    }
+}
