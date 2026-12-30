@@ -184,8 +184,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 `tests/e2e.ps1` tries out everything on a real desktop, which [the
 workflow](../.github/workflows/wallpaper-manager.yml) does on Windows 11 after every change.
 
-To publish a new version, raise `version` in `Cargo.toml`. When the workflow has passed on `main`, attach its artifact
-`WallpaperManager-windows-x64` to a new release, as `WallpaperManager-windows-x64.zip`.
+To publish a new version, raise `version` in `Cargo.toml`, describe it in `CHANGELOG.md`, and merge that into `main`.
+When it has passed all tests there, the workflow releases it.
 
 | | |
 | --- | --- |

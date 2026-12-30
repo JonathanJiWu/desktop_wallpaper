@@ -1,4 +1,4 @@
-# Builds Wallpaper Manager and tries it out on real Windows desktops.
+# Builds Wallpaper Manager, tries it out on real Windows desktops, and releases new versions.
 name: Wallpaper Manager
 
 on:
@@ -99,3 +99,36 @@ jobs:
           path: |
             output/*.png
             output/results.txt
+
+  # A version that isn't released yet is released as soon as it has passed everything on main, with
+  # the very package that was tested.
+  release:
+    needs: [unit-tests, build, try-out]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: /wallpaper-manager/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: WallpaperManager-windows-x64
+          path: package
+      - name: Release this version, unless it has been released before
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' wallpaper-manager/Cargo.toml | head -n 1)
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::notice::Version $version is already released. For a new one, raise it in Cargo.toml."
+            exit 0
+          fi
+          awk -v version="$version" '/^## / { wanted = $2 == version; next } wanted' wallpaper-manager/CHANGELOG.md > notes.md
+          (cd package && zip -r ../WallpaperManager-windows-x64.zip .)
+          gh release create "v$version" WallpaperManager-windows-x64.zip \
+            --target "$GITHUB_SHA" --title "Wallpaper Manager $version" --notes-file notes.md
