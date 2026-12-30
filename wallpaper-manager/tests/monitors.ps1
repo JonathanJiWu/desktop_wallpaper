@@ -3,7 +3,7 @@
     Tests wallpapers on two monitors on a real Windows desktop.
 
 .DESCRIPTION
-    Plugs in a virtual monitor, turns it, moves it and unplugs it, and looks at what is really on
+    Plugs in a virtual monitor, turns, moves, scales and unplugs it, and looks at what is really on
     each monitor. It installs a driver that is only meant for tests and changes the user's settings,
     so run it on a machine that doesn't matter, such as a GitHub Actions runner.
 
@@ -56,8 +56,36 @@ public static class Display {
         mode.Fields = 0x20 | 0x80 | 0x80000 | 0x100000;
         return ChangeDisplaySettingsEx(device, ref mode, IntPtr.Zero, 1, IntPtr.Zero);
     }
+
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(int which, out int paths, out int modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(int which, ref int paths, [In, Out] int[] path, ref int modes, [In, Out] int[] mode, IntPtr topology);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo([In, Out] int[] question);
+    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo([In, Out] int[] change);
+
+    // The same for its scale, in steps from what Windows recommends: 100, 125, 150 %. This isn't
+    // documented, but it is how the settings do it.
+    public static int Scale(string device, int steps) {
+        int paths, modes;
+        GetDisplayConfigBufferSizes(2, out paths, out modes);
+        int[] path = new int[paths * 18], mode = new int[modes * 16];
+        QueryDisplayConfig(2, ref paths, path, ref modes, mode, IntPtr.Zero);
+        for (int i = 0; i < paths * 18; i += 18) {
+            int[] source = new int[21];
+            source[0] = 1; source[1] = 84; source[2] = path[i]; source[3] = path[i + 1]; source[4] = path[i + 2];
+            DisplayConfigGetDeviceInfo(source);
+            char[] name = new char[32];
+            Buffer.BlockCopy(source, 20, name, 0, 64);
+            if (new string(name).Split('\0')[0] != device) continue;
+            return DisplayConfigSetDeviceInfo(new int[] { -4, 24, path[i], path[i + 1], path[i + 2], steps });
+        }
+        return -1;
+    }
+
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 }
 '@
+# Otherwise Windows would tell this script that a monitor with a larger scale has fewer pixels.
+[Display]::SetThreadDpiAwarenessContext([IntPtr] -4) | Out-Null
 
 # From left to right. .NET remembers the monitors of the beginning unless it is made to look again.
 function Get-Monitors {
@@ -244,6 +272,16 @@ try {
     wallpaper start | Out-Null
     Check-Monitors 'A monitor that was turned before the start gets one that suits it' 'wide', 'wide' { $seen[0] -eq $before[0] }
 
+    # Everything larger, as on most laptops
+    $before = $seen
+    $second = Get-Monitors | Where-Object { -not $_.Primary }
+    $answer = [Display]::Scale($second.DeviceName, 2)
+    if ($answer) { throw "Windows doesn't want everything on the second monitor to be larger: $answer" }
+    Start-Sleep 3
+    Check-Monitors 'A monitor with a scale of 150 % keeps its wallpaper' 'wide', 'wide' { "$seen" -eq "$before" }
+    $size = (Status).monitors[1]
+    Check 'It still counts with all its pixels' ($size.width -eq 1920 -and $size.height -eq 1080) "$($size.width) x $($size.height)"
+
     # The window decides about the monitor it is on.
     wallpaper set wide/red.png on 1 | Out-Null
     wallpaper set wide/green.png on 2 | Out-Null
@@ -251,8 +289,10 @@ try {
     $window = Wait-Window WallpaperManagerWindow
     Wait-Until { [Ui]::Visible() -contains $window -and [Ui]::Rows($window, $ids.Wallpapers) -eq 8 } | Out-Null
     Start-Sleep 1 # It has to find its own place first.
-    $second = Get-Monitors | Where-Object { -not $_.Primary }
+    $small = [Ui]::Area($window, $ids.Show)
     [Ui]::Move($window, $second.Bounds.Left + 100, $second.Bounds.Top + 700)
+    $grown = Wait-Until { $script:large = [Ui]::Area($window, $ids.Show); $large[2] -eq 1.5 * $small[2] -and $large[3] -eq 1.5 * $small[3] }
+    Check 'The window takes on the scale of the monitor it is moved to' $grown "a button with $($small[2]) x $($small[3]) has $($large[2]) x $($large[3])"
     [Ui]::Press($window, $ids.Wallpapers, $keys.End)
     Start-Sleep -Milliseconds 500
     [Ui]::Click($window, $ids.Show)
