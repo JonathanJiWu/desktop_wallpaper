@@ -102,6 +102,18 @@ struct Row {
     count: usize,
 }
 
+impl Row {
+    /// How many wallpapers there are, and of how many if some haven't been downloaded.
+    fn number(&self) -> String {
+        let (count, total) = (self.count as u64, self.collection.total as u64);
+        if count < total {
+            format!("{} of {}", text::grouped(count), text::grouped(total))
+        } else {
+            text::grouped(count)
+        }
+    }
+}
+
 /// What takes too long for the window to wait. One is done after the other.
 enum Job {
     Add(String),
@@ -416,12 +428,22 @@ impl Main {
         // SAFETY: as above.
         let _ = unsafe { EndDeferWindowPos(batch.into_inner()) };
 
+        self.fit_columns();
+    }
+
+    /// Gives the names of the collections all the space that the numbers don't need.
+    fn fit_columns(&self) {
         let list = self.item(COLLECTIONS);
+        let width_of = |row: &Row| {
+            let text = ui::wide(&row.number());
+            send(list, LVM_GETSTRINGWIDTHW, 0, text.as_ptr() as isize)
+        };
+        let numbers = self.rows.borrow().iter().map(width_of).max().unwrap_or(0) + self.scaled(16) as isize;
+        let mut area = RECT::default();
         // SAFETY: plain query.
         let _ = unsafe { GetClientRect(list, &mut area) };
-        let count = self.scaled(92);
-        send(list, LVM_SETCOLUMNWIDTH, 0, (area.right - count) as isize);
-        send(list, LVM_SETCOLUMNWIDTH, 1, count as isize);
+        send(list, LVM_SETCOLUMNWIDTH, 0, area.right as isize - numbers);
+        send(list, LVM_SETCOLUMNWIDTH, 1, numbers);
     }
 
     /// Shows how things stand on disk.
@@ -463,14 +485,10 @@ impl Main {
         self.filling.set(true);
         let list = self.item(COLLECTIONS);
         send(list, LVM_DELETEALLITEMS, 0, 0);
-        for (index, Row { collection, count }) in rows.iter().enumerate() {
-            let mut number = text::grouped(*count as u64);
-            if *count < collection.total {
-                number = format!("{number} of {}", text::grouped(collection.total as u64));
-            }
-            ui::list_add_row(list, &[&collection.name(), &number]);
+        for (index, row) in rows.iter().enumerate() {
+            ui::list_add_row(list, &[&row.collection.name(), &row.number()]);
             // The check box is one of the item's "state images": 1 is unchecked, 2 is checked.
-            let check = (1 + u32::from(collection.enabled)) << 12;
+            let check = (1 + u32::from(row.collection.enabled)) << 12;
             ui::list_set_state(list, index, check, LVIS_STATEIMAGEMASK.0);
         }
         // Open the collection that was just added. Otherwise stay where we are, or begin with
@@ -484,6 +502,7 @@ impl Main {
         *self.open.borrow_mut() = open;
         *self.rows.borrow_mut() = rows;
         ui::list_set_state(list, selected, SELECTION, SELECTION);
+        self.fit_columns();
         self.filling.set(false);
     }
 
