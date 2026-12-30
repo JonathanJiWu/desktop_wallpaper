@@ -7,12 +7,11 @@ Add-Type @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 
 public static class Users {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Info {
-        public int Id; public FILETIME Start;
+        public int Id, StartLow, StartHigh;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string App;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service;
         public int Type, Status, Session, Restartable;
