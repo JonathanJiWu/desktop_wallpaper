@@ -8,6 +8,10 @@ permissions:
   actions: read
 jobs:
   explore:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
     runs-on: windows-11-arm
     timeout-minutes: 12
     steps:
@@ -49,66 +53,91 @@ jobs:
           $programs = "$env:LOCALAPPDATA\Programs\WallpaperManager"
           Say "added: $(& "$programs\wallpaper.exe" add octo/colors 2>&1 | ForEach-Object { "$_" })"
 
-          function Get-Threads($process) {
-              $process.Refresh()
-              ($process.Threads | ForEach-Object { "$($_.Id):$($_.ThreadState)$(if ($_.ThreadState -eq 'Wait') { "/$($_.WaitReason)" })" }) -join ' '
+          Add-Type @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Look {
+              delegate bool Visit(IntPtr window, IntPtr extra);
+              [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr extra);
+              [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr window, Visit visit, IntPtr extra);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+              [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+              [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint which);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int size);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr a, StringBuilder b);
+              [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+              static string Describe(IntPtr window) {
+                  StringBuilder name = new StringBuilder(200), title = new StringBuilder(300);
+                  GetClassName(window, name, 200); GetWindowText(window, title, 300);
+                  return name + " '" + title + "'";
+              }
+              public static string Windows(int id) {
+                  List<string> all = new List<string>();
+                  EnumWindows((window, extra) => {
+                      uint process; GetWindowThreadProcessId(window, out process);
+                      if (process == id && IsWindowVisible(window)) {
+                          string text = window + " " + Describe(window) + (IsWindowEnabled(window) ? "" : " disabled") + (GetWindow(window, 4) == IntPtr.Zero ? "" : " owned");
+                          if (text.Contains("#32770")) EnumChildWindows(window, (child, more) => {
+                              StringBuilder words = new StringBuilder(500); SendMessage(child, 0xD, (IntPtr) 500, words); text += " [" + words + "]"; return true; }, IntPtr.Zero);
+                          all.Add(text);
+                      }
+                      return true;
+                  }, IntPtr.Zero);
+                  return string.Join("; ", all.ToArray());
+              }
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr ShellExecute(IntPtr owner, string verb, string file, string arguments, string folder, int show);
+              public static string Result = "";
+              public static void Open(string file) {
+                  Result = "still running";
+                  System.Threading.Thread thread = new System.Threading.Thread(() => {
+                      System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+                      long answer = ShellExecute(IntPtr.Zero, null, file, null, null, 1).ToInt64();
+                      int error = Marshal.GetLastWin32Error();
+                      Result = "answer " + answer + ", last error " + error + ", after " + watch.ElapsedMilliseconds + " ms";
+                  });
+                  thread.SetApartmentState(System.Threading.ApartmentState.STA);
+                  thread.IsBackground = true;
+                  thread.Start();
+              }
           }
-          # Seconds between Preview and closing the window; 0: without Preview
-          foreach ($pause in 0, 1, 5, 20, 1) {
-              Say "=== closing $pause s after Preview"
+          '@
+          foreach ($round in 1..3) {
+              Say "=== round $round"
               Start-Process "$programs\WallpaperManager.exe"
               $window = Wait-Window WallpaperManagerWindow
               Start-Sleep 3
               $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-              Say "threads before: $(Get-Threads $process)"
-              if ($pause) {
-                  [Ui]::Press($window, 111, 0x24); Start-Sleep -Milliseconds 300
-                  [Ui]::Click($window, 113)
-                  Start-Sleep $pause
+              [Ui]::Press($window, 111, 0x24); Start-Sleep -Milliseconds 300
+              [Ui]::Click($window, 113)
+              foreach ($second in 1..12) {
+                  Start-Sleep 1
+                  $middle = [Ui]::Name([Ui]::At($area.Width / 2, $area.Height / 2))
+                  Say "$second s: in the middle $middle; our windows: $([Look]::Windows($process.Id))"
               }
-              $middle = [Ui]::At($area.Width / 2, $area.Height / 2)
-              Say "in the middle: $([Ui]::Name($middle)); main window of the process: $($process.MainWindowHandle), ours: $window; threads: $(Get-Threads $process)"
-              $watch = [Diagnostics.Stopwatch]::StartNew()
-              $sent = $process.CloseMainWindow()
-              $gone = Wait-Until -Seconds 30 { [Ui]::Window('WallpaperManagerWindow') -eq 0 }
-              Say "close sent: $sent, window gone: $gone after $($watch.ElapsedMilliseconds) ms"
-              if (-not $process.WaitForExit(3000)) {
-                  Say "still alive after $($watch.ElapsedMilliseconds) ms: $(Get-Threads $process)"
-                  if ($pause -eq 5) {
-                      & rundll32.exe C:\Windows\System32\comsvcs.dll, MiniDump $process.Id "$out\hanging.dmp" full
-                      Start-Sleep 4
-                  }
-              }
-              $exited = $process.WaitForExit(60000)
-              Say "exited: $exited after $($watch.ElapsedMilliseconds) ms"
-              if (-not $exited) { $process | Stop-Process -Force }
-              if ($pause) {
-                  $viewers = @(Get-Process | Where-Object { $_.ProcessName -match 'Photo|OpenWith|mspaint' })
-                  Say "viewers: $(($viewers | ForEach-Object { "$($_.ProcessName) $($_.Id) parent $((Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").ParentProcessId)" }) -join ', '); ours was $($process.Id)"
-                  if ($pause -ne 1) {
-                      $viewers | Stop-Process -Force
-                      Start-Sleep 1
-                  }
-              }
+              Save-Screen "$out\round-$round.png"
+              $process.Refresh()
+              Say "main window: $($process.MainWindowHandle), ours: $window, close sent: $($process.CloseMainWindow()), exited: $($process.WaitForExit(5000))"
+              if (-not $process.HasExited) { Say "left: $([Look]::Windows($process.Id))"; $process | Stop-Process -Force }
+              Get-Process | Where-Object { $_.ProcessName -match 'Photo|OpenWith|mspaint' } | Stop-Process -Force
+              Start-Sleep 2
           }
-          # Who holds the folder of the program?
+          foreach ($file in 'Blue.bmp', 'Red.bmp') {
+              [Look]::Open("$pictures\$file")
+              Start-Sleep 12
+              Say "ShellExecute by itself: $([Look]::Result), in the middle $([Ui]::Name([Ui]::At($area.Width / 2, $area.Height / 2)))"
+              Get-Process | Where-Object { $_.ProcessName -match 'Photo|OpenWith|mspaint' } | Stop-Process -Force
+              Start-Sleep 2
+          }
           & "$programs\wallpaper.exe" exit
-          Start-Sleep 1
-          Set-Location C:\
-          Rename-Item $programs moved -ErrorVariable problem -ErrorAction SilentlyContinue
-          Say "renaming the program's folder while Photos is open: $(if ($problem) { $problem[0] } else { 'works' })"
-          Get-Process | Where-Object { $_.ProcessName -match 'Photo|OpenWith' } | Stop-Process -Force
-          Start-Sleep 1
-          if ($problem) {
-              Rename-Item $programs moved -ErrorVariable problem -ErrorAction SilentlyContinue
-              Say "and after it was closed: $(if ($problem) { $problem[0] } else { 'works' })"
-          }
           Stop-Process $server
           exit 0
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: explore
+          name: explore-${{ matrix.machine }}
           path: |
             out/log.txt
-            out/hanging.dmp
+            out/*.png
