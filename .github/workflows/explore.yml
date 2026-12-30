@@ -117,13 +117,14 @@ jobs:
               }
           }
           '@
-          function Screens { ([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds)$(if ($_.Primary) { ' primary' })" }) -join '; ' }
+          function All { [System.Windows.Forms.Screen].GetField('screens', 'NonPublic, Static').SetValue($null, $null); [System.Windows.Forms.Screen]::AllScreens }
+          function Screens { (All | ForEach-Object { "$($_.DeviceName) $($_.Bounds)$(if ($_.Primary) { ' primary' })" }) -join '; ' }
           function Look([string] $name) {
               Note "=== $name`n  screens: $(Screens)`n  desktop:$([Desk]::Monitors())"
               $all = [System.Windows.Forms.SystemInformation]::VirtualScreen
               $picture = New-Object System.Drawing.Bitmap $all.Width, $all.Height
               $graphics = [System.Drawing.Graphics]::FromImage($picture); $graphics.CopyFromScreen($all.Location, [System.Drawing.Point]::Empty, $all.Size); $graphics.Dispose()
-              foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
+              foreach ($screen in All) {
                   $c = $picture.GetPixel($screen.Bounds.Left - $all.Left + [int] ($screen.Bounds.Width * 0.6), $screen.Bounds.Top - $all.Top + [int] ($screen.Bounds.Height * 0.3))
                   Note "  pixel on $($screen.DeviceName): $($c.R),$($c.G),$($c.B)"
               }
@@ -134,19 +135,20 @@ jobs:
           foreach ($store in 'Root', 'TrustedPublisher') { Import-Certificate "driver\$kind\IddSampleDriver.cer" -CertStoreLocation "Cert:\LocalMachine\$store" | ForEach-Object { Note "trusting $($_.Subject) in $store" } }
           Note ((pnputil /add-driver "driver\$kind\IddSampleDriver.inf" /install) -join ' | ')
           $app = Start-Process "driver\$kind\IddSampleApp.exe" -PassThru -WindowStyle Minimized
-          foreach ($second in 1..20) { Start-Sleep 1; if ([System.Windows.Forms.Screen]::AllScreens.Count -gt 1) { break } }
+          foreach ($second in 1..20) { Start-Sleep 1; if (@(All).Count -gt 1) { break } }
           Note "after $second s, app running: $(-not $app.HasExited), devices: $((Get-PnpDevice -Class Display, Monitor -ErrorAction Ignore | ForEach-Object { "$($_.FriendlyName) $($_.Status)" }) -join '; ')"
           Start-Sleep 3
           Look '1-added'
-          $second = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
+          Note "registered: $((Get-ChildItem 'Registry::HKEY_CLASSES_ROOT\CLSID\{C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD}' | ForEach-Object { "$($_.PSChildName) = $($_.GetValue(''))" }) -join '; ')"
+          $second = All | Where-Object { -not $_.Primary } | Select-Object -First 1
           if ($second) {
               Note "modes of the second: $([Desk]::Modes($second.DeviceName))"
               $answer = [Desk]::Turn($second.DeviceName, 1080, 1920, 1); if ($answer) { $answer = "$answer, then $([Desk]::Turn($second.DeviceName, 1440, 2560, 1))" }
-              Start-Sleep 4
               Note "turning it: $answer"
+              foreach ($n in 1..8) { Note "$($n / 4) s: $(Screens), desktop:$([Desk]::Monitors())"; Start-Sleep -Milliseconds 250 }
               Clear-Desktop
               foreach ($color in 'Red', 'Blue') {
-                  $picture = New-Object System.Drawing.Bitmap 2000, 2000; $graphics = [System.Drawing.Graphics]::FromImage($picture); $graphics.Clear([System.Drawing.Color]::FromName($color)); $graphics.Dispose()
+                  $picture = New-Object System.Drawing.Bitmap 1000, 1000; $graphics = [System.Drawing.Graphics]::FromImage($picture); $graphics.Clear([System.Drawing.Color]::FromName($color)); $graphics.Dispose()
                   $picture.Save("$out\$color.png", [System.Drawing.Imaging.ImageFormat]::Png); $picture.Dispose()
               }
               $ids = @([Desk]::Ids())
@@ -156,13 +158,17 @@ jobs:
               [Desk]::Set($null, "$out\Red.png"); Start-Sleep 4
               Look '3-the-same-on-both'
               [Desk]::Set($ids[1], "$out\Blue.png"); Start-Sleep 3
+              Note "turning it back: $([Desk]::Turn($second.DeviceName, 1920, 1080, 0))"; Start-Sleep 3
+              Look '3b-turned-back'
+              Note "and again: $([Desk]::Turn($second.DeviceName, 1080, 1920, 3))"; Start-Sleep 3
+              Look '3c-turned-the-other-way'
           }
           # Unplug it, and plug it in again.
           Stop-Process $app -Force -ErrorAction Ignore
-          foreach ($n in 1..12) { Start-Sleep -Milliseconds 500; Note "$($n / 2) s after unplugging: $([System.Windows.Forms.Screen]::AllScreens.Count) screens, desktop:$([Desk]::Monitors())"; if ($n -in 1, 4) { continue }; if ($n -gt 6) { break } }
+          foreach ($n in 1..4) { Start-Sleep -Milliseconds 500; Note "$($n / 2) s after unplugging: $(Screens), desktop:$([Desk]::Monitors())" }
           Look '4-unplugged'
           $app = Start-Process "driver\$kind\IddSampleApp.exe" -PassThru -WindowStyle Minimized
-          Start-Sleep 8
+          foreach ($n in 1..12) { Start-Sleep -Milliseconds 500; Note "$($n / 2) s after plugging in: $(Screens), desktop:$([Desk]::Monitors())" }
           Look '5-plugged-in-again'
           Stop-Process $app -Force -ErrorAction Ignore
           exit 0
