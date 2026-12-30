@@ -71,15 +71,29 @@ public static class Ui {
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr a, IntPtr b, uint flags, uint milliseconds, out IntPtr result);
     public static bool Responds(IntPtr window) { IntPtr result; return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 0, 5000, out result) != IntPtr.Zero; }
 
-    // Whether the taskbar has an icon of this window, be it visible or behind the arrow.
+    // The middle of the window's icon next to the clock. Null if the taskbar has none.
     [StructLayout(LayoutKind.Sequential)] struct Icon { public int Size; public IntPtr Window; public int Number; public Guid Item; }
     [StructLayout(LayoutKind.Sequential)] struct Place { public int Left, Top, Right, Bottom; }
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref Icon icon, out Place place);
-    public static bool HasIcon(IntPtr window) {
+    public static int[] IconPlace(IntPtr window) {
         Icon icon = new Icon { Size = Marshal.SizeOf(typeof(Icon)), Window = window, Number = 1 };
         Place place;
-        return Shell_NotifyIconGetRect(ref icon, out place) >= 0;
+        if (Shell_NotifyIconGetRect(ref icon, out place) < 0) return null;
+        return new int[] { (place.Left + place.Right) / 2, (place.Top + place.Bottom) / 2 };
     }
+
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint what, uint x, uint y, uint data, UIntPtr extra);
+    public static void Mouse(int x, int y, bool right) {
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(300);
+        mouse_event(right ? 8u : 2u, 0, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(80);
+        mouse_event(right ? 16u : 4u, 0, 0, 0, UIntPtr.Zero);
+    }
+
+    // A new computer greets its user with a few pages. Until then there is no taskbar.
+    public static bool IsNew() { return FindWindow("Shell_OOBEProxy", null) != IntPtr.Zero; }
 
     // What a screen reader calls a control.
     [ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsDual)]

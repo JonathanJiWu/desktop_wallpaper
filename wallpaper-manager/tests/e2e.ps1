@@ -74,6 +74,38 @@ function Press-Keys([byte[]] $Keys) {
     Start-Sleep 2
 }
 
+# Clicks through the pages that greet the user of a new computer, as a person would.
+function Complete-Welcome {
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    for ($page = 0; $page -lt 8 -and [Ui]::IsNew(); $page++) {
+        # Next and Accept are in the same place.
+        [Ui]::Mouse([int] ($area.Width * 0.847), [int] ($area.Height * 0.854), $false)
+        Start-Sleep 4
+    }
+    if ($page) {
+        Press-Keys 0x1B # Escape, because the Start menu opens afterwards.
+        Note "$page pages to welcome the user, completed: $(-not [Ui]::IsNew())"
+    }
+}
+
+# What Windows says about the background. Type 0 is a picture, 2 its own slideshow and 3 Spotlight.
+function Get-Background {
+    $type = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers' -ErrorAction Ignore).BackgroundType
+    $spotlight = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Settings' -ErrorAction Ignore).EnabledState
+    "type '$type', Spotlight '$spotlight', $([Desktop]::Wallpaper)"
+}
+
+# Opens the menu of the icon next to the clock with the mouse and presses a key in it.
+function Use-Menu([byte] $Key) {
+    $place = [Ui]::IconPlace([Ui]::Window('WallpaperManagerTray'))
+    [Ui]::Mouse($place[0], $place[1], $true)
+    $opened = Wait-Until { [Ui]::Visible() | Where-Object { [Ui]::Name($_) -like '#32768 *' } } 5
+    Start-Sleep 1
+    Save-Screen "$Output\menu.png"
+    Press-Keys $Key
+    $opened
+}
+
 # The interface of the desktop itself, to see what it says and to start its own slideshow.
 Add-Type @'
 using System;
@@ -145,6 +177,10 @@ try {
     Note "$($system.Caption) $($system.Version), $env:PROCESSOR_ARCHITECTURE, PowerShell $($PSVersionTable.PSVersion)"
     Note "Screen $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size), Explorer running: $([bool] (Get-Process explorer -ErrorAction Ignore))"
 
+    Complete-Welcome
+    Note "Background of a new user: $(Get-Background)"
+    Save-Screen "$Output\new.png"
+
     # 1. Install and launch
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Quiet -Startup On
     Check '1. The installer succeeds without administrator rights' ($LASTEXITCODE -eq 0)
@@ -154,11 +190,10 @@ try {
     $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').WallpaperManager
     Check '1. It starts with Windows' ($run -eq "`"$programs\WallpaperManager.exe`" --tray") $run
     Check '1. The tray process is running' (Wait-Until { (Status).running })
-    Check '1. Its icon is next to the clock' (Wait-Until { [Ui]::HasIcon([Ui]::Window('WallpaperManagerTray')) })
+    Check '1. Its icon is next to the clock' (Wait-Until { [Ui]::IconPlace([Ui]::Window('WallpaperManagerTray')) })
     $size = (Get-ChildItem $programs | Measure-Object Length -Sum).Sum / 1MB
     Check '1. The program is small' ($size -lt 3) ('{0:n1} MB on disk' -f $size)
 
-    # New machines greet their user with a full-screen introduction.
     Clear-Desktop
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Start-Process "$programs\WallpaperManager.exe"
@@ -201,6 +236,7 @@ try {
         wallpaper set $name | Out-Null
         Check "5. $name appears on the desktop" (Test-Desktop $pictures[$name]) "expected $($pictures[$name]), saw $seen"
     }
+    Note "Background now: $(Get-Background)"
     $registry = Get-ItemProperty $desktop
     Check '5. Fill is the default' ($registry.WallpaperStyle -eq '10' -and $registry.TileWallpaper -eq '0') "WallpaperStyle $($registry.WallpaperStyle)"
     wallpaper set small.png | Out-Null
@@ -247,13 +283,8 @@ try {
     } else {
         Note "The slideshow of Windows gives way: $stopped. It is known not to before Windows 11 25H2"
     }
-    $wallpapers = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers'
-    $type = (Get-ItemProperty $wallpapers -ErrorAction Ignore).BackgroundType
-    Set-ItemProperty $wallpapers BackgroundType 3 -Type DWord
-    wallpaper set red.png | Out-Null
-    Start-Sleep 1
-    Note "Windows Spotlight: background type was '$type', then 3 for Spotlight, and is $((Get-ItemProperty $wallpapers).BackgroundType) after setting a wallpaper"
 
+    wallpaper set red.png | Out-Null
     $damaged = "$data\Wallpapers\octo__colors\damaged.jpg"
     [IO.File]::WriteAllBytes($damaged, [IO.File]::ReadAllBytes("$repositories\octo\colors\green.jpg")[0..300])
     $answer = Try-Wallpaper set damaged.jpg
@@ -433,7 +464,7 @@ try {
     [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
     Start-Sleep -Milliseconds 300
     $known = [Ui]::Visible()
-    $new = { [Ui]::Visible() | Where-Object { $_ -notin $known } }
+    $new = { [Ui]::Visible() | Where-Object { $_ -notin $known -and [Ui]::Name($_) -notmatch '^(tooltips_class32|SysShadow) ' } }
     [Ui]::Click($window, $ids.Preview)
     $opened = Wait-Until -Seconds 20 $new
     $responds = [Ui]::Responds($window)
@@ -441,6 +472,7 @@ try {
     Save-Screen "$Output\preview.png"
     Check 'Window: Preview opens the image and holds up nothing' ($opened -and $responds) "responds: $responds, opened: $((& $new | ForEach-Object { [Ui]::Name($_) }) -join ', ')"
     & $new | ForEach-Object { [Ui]::Close($_) }
+    Get-Process OpenWith -ErrorAction Ignore | Stop-Process -Force
 
     $spoken = foreach ($name in 'Collections', 'Add', 'Refresh', 'Remove', 'Wallpapers', 'Show', 'Preview', 'Toggle', 'Next', 'Interval', 'Mode', 'Startup') {
         "$name '$(try { [Ui]::SpokenName($window, $ids[$name]) } catch { Note "$name`: $_" })'"
@@ -454,7 +486,10 @@ try {
     $process.CloseMainWindow() | Out-Null
     Check 'Window: closing it ends its process and keeps the tray' ($process.WaitForExit(5000) -and (Status).running)
 
-    # The shell restarts now and then. The icon must come back.
+    # The shell restarts now and then. The icon must come back. Windows 11 hides new icons behind
+    # an arrow until the user decides otherwise.
+    Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction Ignore | Where-Object { $_.GetValue('ExecutablePath') -like '*WallpaperManager.exe' } |
+        Set-ItemProperty -Name IsPromoted -Value 1
     $tray = Tray
     Stop-Process -Name explorer -Force
     Wait-Until -Seconds 20 { Get-Process explorer -ErrorAction Ignore } | Out-Null
@@ -462,10 +497,29 @@ try {
     $before = Current
     wallpaper next | Out-Null
     $icon = [Ui]::Window('WallpaperManagerTray')
-    $back = Wait-Until { [Ui]::HasIcon($icon) }
+    $back = Wait-Until { [Ui]::IconPlace($icon) }
     Check 'The icon and the slideshow survive a restart of Explorer' ((Tray).Id -eq $tray.Id -and (Current) -ne $before -and [Ui]::Responds($icon) -and $back) "icon: $back"
     Clear-Desktop
     Save-Screen "$Output\desktop.png"
+    Note "Background after a restart of Explorer: $(Get-Background)"
+
+    # The icon, used the way a person would
+    if ($back) {
+        $place = [Ui]::IconPlace($icon)
+        [Ui]::Mouse($place[0], $place[1], $false)
+        Check 'Icon: a click opens the window' (Wait-Until { [Ui]::Window('WallpaperManagerWindow') -ne 0 }) "at $place"
+        [Ui]::Close([Ui]::Window('WallpaperManagerWindow'))
+        Wait-Until { [Ui]::Window('WallpaperManagerWindow') -eq 0 } | Out-Null
+        $before = Current
+        $opened = Use-Menu 0x4E # Next
+        Check 'Icon: its menu has the next wallpaper' ($opened -and (Wait-Until { (Current) -ne $before })) "menu: $opened"
+        $opened = Use-Menu 0x50 # Pause
+        Check 'Icon: its menu pauses the slideshow' ($opened -and (Wait-Until { -not (Status).slideshow }))
+        $opened = Use-Menu 0x52 # Resume
+        Check 'Icon: its menu resumes the slideshow' ($opened -and (Wait-Until { (Status).slideshow }))
+        $opened = Use-Menu 0x58 # Exit
+        Check 'Icon: its menu ends the program' ($opened -and (Wait-Until { -not (Tray) }))
+    }
 
     # 10. Resources: a minute of waiting, then a few changes
     wallpaper exit | Out-Null
