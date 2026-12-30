@@ -37,9 +37,11 @@ function Test-Line([string] $Terminal, [scriptblock] $Run) {
 Test-Line 'Command Prompt' { 'n' | & cmd /d /c "$env:TEMP\line.cmd" }
 $startup = wallpaper startup
 Check 'It does what the answer says' ($startup -like '*off') $startup
-wallpaper interval 45m | Out-Null
 
-# The second time, it is an update.
+# The second time, it is an update. That doesn't happen within seconds of the first start, when
+# Windows is still busy with a program it has never seen before.
+wallpaper interval 45m | Out-Null
+Start-Sleep 20
 Test-Line 'PowerShell' { & powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\line.ps1" }
 $kept = "$(wallpaper startup), $(wallpaper interval)"
 Check 'An update keeps the settings' ($kept -like '*off, *45 minutes*') $kept
