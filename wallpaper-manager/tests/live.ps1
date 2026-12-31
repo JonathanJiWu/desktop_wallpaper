@@ -83,6 +83,9 @@ function Test-Repository([string] $Link, [string] $Picture) {
         Wait-Until { [Ui]::Rows($dialog, $ids.Results) -gt 0 } 20 | Out-Null
         foreach ($name in 'Home', 'Space', 'Right', 'Right', 'Space', 'Down', 'Space') { [Ui]::Press($dialog, $ids.Previews, $keys[$name]) }
         $selected = Wait-Until { [Ui]::Text($dialog, $ids.Said) -like '3 selected, *' }
+        # Out of the way, and with it the name of the picture that it points to.
+        [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 0, 0
+        Start-Sleep 1
         Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
         [Ui]::Press($dialog, $ids.Previews, $keys.Enter)
         $gallery = Wait-Window WallpaperManagerGallery
