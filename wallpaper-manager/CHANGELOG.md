@@ -19,6 +19,7 @@ Browse on the whole screen, look at wallpapers in full size, and pick the ones y
 - **Preview** in the main window is now called **Full size** and no longer opens another program.
 - With a contrast theme, all pictures have its colors around them. There used to be white bars beside upright ones.
 - If you switch to another program and come back, the keyboard is where you left it.
+- **Stop** also works while your wallpapers are being moved to another folder.
 - With the key for your repository, GitHub answers 5,000 requests an hour instead of 60.
 - Older versions can't read the settings once there is **My wallpapers**. If you go back to one, it says so and changes nothing.
 
