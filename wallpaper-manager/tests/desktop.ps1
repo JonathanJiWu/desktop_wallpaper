@@ -317,7 +317,7 @@ function Press-Keys([byte[]] $Keys) {
 
 # Clicks on the title bar of a window, so that the keys are for it.
 function Enter-Window([IntPtr] $Window) {
-    $left, $top, $width = [Ui]::Area($Window)
+    $left, $top, $width, $null = [Ui]::Area($Window)
     [Ui]::Mouse($left + $width / 3, $top + 12, $false)
     Start-Sleep -Milliseconds 700 # Two clicks in a row would count as a double-click.
 }

@@ -74,6 +74,13 @@ function Test-Repository([string] $Link, [string] $Picture) {
             @($dots -eq 0xFFE4E4E4).Count -lt 8
         } 60
         Check "Preview in $([int] $watch.Elapsed.TotalSeconds) s: $([Ui]::Text($dialog, $ids.Summary))" ($listed -and $loaded)
+        $memory = {
+            param($When)
+            $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            Note ('Memory {0}: {1:n1} MB private, so far at most {2:n1} MB' -f $When, ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
+        }
+        & $memory 'with all these pictures'
+        Wait-Until { [Ui]::Rows($dialog, $ids.Results) -gt 0 } 20 | Out-Null
         foreach ($name in 'Home', 'Space', 'Right', 'Right', 'Space', 'Down', 'Space') { [Ui]::Press($dialog, $ids.Previews, $keys[$name]) }
         $selected = Wait-Until { [Ui]::Text($dialog, $ids.Said) -like '3 selected, *' }
         Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
@@ -83,11 +90,12 @@ function Test-Repository([string] $Link, [string] $Picture) {
         Start-Sleep 1
         Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-gallery.png'))
         Check "In full size: $([Ui]::Text($gallery, $ids.Caption))" ($selected -and $shown)
+        & $memory 'with one in full size'
         [Ui]::Close($gallery)
         Wait-Until { [Ui]::Window('WallpaperManagerGallery') -eq 0 } | Out-Null
-        $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        Note ('Memory of the window after the preview: {0:n1} MB private, at most {1:n1} MB' -f ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
         [Ui]::Close($dialog)
+        Wait-Until { [Ui]::Window('WallpaperManagerAdd') -eq 0 } | Out-Null
+        & $memory 'after browsing'
         [Ui]::Close($window)
         & $Program exit | Out-Null
     }
