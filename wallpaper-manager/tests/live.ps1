@@ -6,7 +6,8 @@
     Path of wallpaper.exe.
 
 .PARAMETER Repository
-    A repository with wallpapers. A private one needs WALLPAPER_GITHUB_TOKEN.
+    A repository with wallpapers, or a folder in it, such as owner/repository/folder. A private one needs
+    WALLPAPER_GITHUB_TOKEN.
 
 .PARAMETER Public
     A small public repository, which is read without a token, the way most people do it.
@@ -48,8 +49,9 @@ function Test-Repository([string] $Link, [string] $Picture) {
     Check "$answer" ($LASTEXITCODE -eq 0)
     if ($Picture) {
         # A single one, and what GitHub says to a key that may only read.
-        $path = (@($images)[0].name -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
-        $answer = & $Program pick "https://github.com/$Link/blob/HEAD/$path" to pc
+        $owner, $name, $folder = $Link -split '/', 3
+        $path = ("$folder/$(@($images)[0].name)".Trim('/') -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+        $answer = & $Program pick "https://github.com/$owner/$name/blob/HEAD/$path" to pc
         $picked = & $Program list 'My wallpapers' --json | ConvertFrom-Json
         Check "Pick $path`: $answer" ($answer -like 'Added 1 wallpaper to My wallpapers.' -and $picked.bytes -eq @($images)[0].bytes)
         & $Program remove 'My wallpapers' | Out-Null

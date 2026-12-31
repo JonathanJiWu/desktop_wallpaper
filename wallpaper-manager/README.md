@@ -1,10 +1,11 @@
 # Wallpaper Manager
 
-Turns public GitHub repositories into a desktop slideshow for Windows 11. Look at what a repository has, add it, and
-its images are downloaded into a collection. The wallpaper then changes every 30 minutes, in Fill mode, until you say
-otherwise. If you have several monitors, each one gets its own.
+Turns public GitHub repositories into a desktop slideshow for Windows 11. Browse what they have, across the whole screen
+if you like, and add a repository as a whole, or pick single wallpapers for a collection of your own, on this PC and in
+your own repository on GitHub. The wallpaper then changes every 30 minutes, in Fill mode, until you say otherwise. If
+you have several monitors, each one gets its own.
 
-It is a small native program: 1.5 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
+It is a small native program: 1.7 MB on disk, about 2 MB of memory and no processor time while it waits. Nothing else
 to install, no administrator rights, no service.
 
 ![The window with a collection of 102 wallpapers](../.github/wallpaper-manager.jpg)
@@ -45,17 +46,50 @@ You can also skip the installation and just run `WallpaperManager.exe` from any 
 
 | Area | What you can do |
 | --- | --- |
-| Collections | **Add** a repository by pasting its link, or search GitHub for one. You see its wallpapers before you decide. Untick a collection to leave it out of the slideshow. **Refresh** gets new images; **Remove** deletes the collection and its files. |
-| Wallpapers | Browse what has been downloaded. Double-click an image to put it on the desktop, on the monitor that the window is on if it suits that one. **Preview** opens it full size. |
+| Collections | **Add** opens the window for [browsing](#browse-and-pick). Untick a collection to leave it out of the slideshow. **Refresh** gets new images; **Remove** deletes the collection and its files. |
+| Wallpapers | What has been downloaded. Double-click an image to put it on the desktop, on the monitor that the window is on if it suits that one. **Full size** shows it across the whole screen. |
 | Slideshow | Pause, resume, go back and forth, and choose how often the wallpaper changes. |
 | Display | Fill, Fit, Stretch, Center, Tile or Span. |
-| Settings | Start with Windows, how much to download per collection, and where to keep it. |
-
-![Adding a repository, with a preview of its wallpapers](../.github/add-wallpapers.jpg)
+| Settings | Start with Windows, how much to download per collection, where to keep it, and [your own repository](#your-own-repository). |
 
 Closing the window doesn't stop the slideshow. It is run by the icon next to the clock, whose menu has the most
 important controls. Windows 11 may hide the icon behind the **^** arrow; drag it out to keep it in view. A download
 that is under way when you close the window finishes in the background.
+
+### Browse and pick
+
+![Browsing a repository, with three wallpapers selected](../.github/browse.jpg)
+
+**Add** opens a large window, which **F11** makes cover the whole screen. Choose a repository on the left, paste a link,
+or type words to search for. Then there are three things you can do:
+
+- **Pick single wallpapers.** Click the ones you like. Shift+click selects a range, Ctrl+A all of them, and the space
+  bar works, too. **Add selected** puts them into your repository on GitHub and on this PC, or into only one of the two
+  if you say so next to the button. The window stays open, so you can go on.
+- **Look at one in full size.** Double-click it. The arrow keys show the next one, a click shows its actual pixels, the
+  space bar selects it, and Esc leads back.
+- **Add the whole repository.** It becomes a collection that **Refresh** keeps up to date.
+
+On this PC, single wallpapers are in the collection **My wallpapers**. If you have added your own repository as a
+collection, those that also go to GitHub are there instead, so that you don't see them twice.
+
+### Your own repository
+
+GitHub lets nobody change a repository without a key. So the first time you add a wallpaper to yours, the program asks
+which one it is and for such a key. **Get a key from GitHub** opens the page where you create it, already filled in:
+only choose your repository under **Repository access**, click **Generate token**, and copy the key.
+
+- **What the key can do:** change files in the repository you choose there, for a year. With it, GitHub also answers
+  5,000 requests an hour instead of 60.
+- **Where it is:** in Windows' Credential Manager, like a password. It is only ever sent to GitHub. **My repository** in
+  the settings takes a new key or forgets the old one, and uninstalling the program removes it. To make a key useless,
+  delete it [on GitHub](https://github.com/settings/personal-access-tokens).
+- **What happens there:** what you add together is one commit, or a few if it is more than 100 MB, and says where each
+  wallpaper comes from. It goes into the folder that has most of your wallpapers, unless your link names another one.
+  What the repository has already isn't added again. GitHub takes about 80 new files a minute; after that, it wants a
+  short break, and the program waits for it.
+
+Everyone can see what is in a public repository, so add only wallpapers that you may share.
 
 ## Use PowerShell or Windows Terminal
 
@@ -71,9 +105,16 @@ wallpaper add https://github.com/owner/repository/tree/main/landscapes
 wallpaper search gruvbox
 ```
 
+For a single wallpaper, use the link of its page on GitHub:
+
+```powershell
+wallpaper pick https://github.com/owner/repository/blob/main/forest.jpg to pc
+```
+
 | Command | |
 | --- | --- |
 | `wallpaper add <link>` | Add a repository, or one folder of it, and download it |
+| `wallpaper pick <link> [to <place>]` | Add a single wallpaper to `pc`, to `repository` or to `both` |
 | `wallpaper refresh [collection]` | Get what is new in one collection, or in all of them |
 | `wallpaper remove <collection>` | Remove a collection and its downloaded wallpapers |
 | `wallpaper list [collection]` | List the collections, or the wallpapers in one of them |
@@ -91,12 +132,15 @@ wallpaper search gruvbox
 | `wallpaper startup [on\|off]` | Start the slideshow when you sign in to Windows |
 | `wallpaper folder [path]` | Where to keep the wallpapers; moves the ones you have |
 | `wallpaper limit [size\|none]` | Most to download per collection, such as `500MB` or `5GB` |
+| `wallpaper repository [link\|none]` | Your own repository on GitHub, for wallpapers you pick |
 | `wallpaper open` | Open the window |
 | `wallpaper exit` | Close the tray icon; the slideshow rests until you start it |
 
 A collection can be given by its number in the list, its name, or part of its name. Monitors are counted from the
-left; `wallpaper status` lists them, and without `on`, a wallpaper goes to one that it suits. Without a value,
-`interval`, `mode`, `startup`, `folder` and `limit` show the current one. `wallpaper help` prints this list.
+left; `wallpaper status` lists them, and without `on`, a wallpaper goes to one that it suits. Without a place, `pick`
+does what you have chosen in the window for browsing, which is `both` at first. Without a value,
+`interval`, `mode`, `startup`, `folder`, `limit` and `repository` show the current one. `wallpaper help` prints this
+list.
 
 Commands return 0 if they worked, 1 if something went wrong and 2 if the command itself was wrong. `list`, `search`
 and `status` can answer in JSON:
@@ -128,8 +172,8 @@ wallpaper set ($wallpapers | Get-Random).file
 - **No repeats.** Every wallpaper of the enabled collections is shown once, in random order, before any is shown
   again, and never on two monitors at a time. Only a monitor for which there are few suitable wallpapers shows those
   more often.
-- **Previews load the pictures you can see** in full size, a few megabytes each, because GitHub has no smaller ones.
-  Nothing is saved until you add the repository.
+- **Browsing loads the pictures you can see** in full size, a few megabytes each, because GitHub has no smaller ones.
+  Nothing is saved until you add something.
 - **No connection needed** once the wallpapers are there. The slideshow never goes online.
 - **It keeps time.** If the computer was off or asleep when a change was due, it happens when you are back.
 
@@ -151,6 +195,8 @@ Everything is in `%LOCALAPPDATA%\WallpaperManager`. That isn't in a folder that 
   "mode": "fill",
   "limit_mb": 2048,
   "folder": null,
+  "repository": "https://github.com/you/wallpapers",
+  "add_to": "both",
   "collections": [
     { "source": "https://github.com/owner/repository", "dir": "owner__repository", "enabled": true, "total": 120 }
   ]
@@ -161,9 +207,9 @@ If you change `folder` here, write every backslash twice: `"D:\\Wallpapers"`. `w
 easier, and it moves the files, too.
 
 GitHub allows 60 requests an hour without an account. Looking at a repository takes one, and so does refreshing a
-collection; the pictures themselves don't count. If that isn't enough, put a [personal access
-token](https://github.com/settings/personal-access-tokens) in the environment variable `WALLPAPER_GITHUB_TOKEN`. It is
-only sent to GitHub. A token that can read a private repository also makes that repository available as a collection.
+collection; the pictures themselves don't count. The key for [your own repository](#your-own-repository) raises that to
+5,000. A script can put another one in the environment variable `WALLPAPER_GITHUB_TOKEN`. A key that can read a private
+repository also makes that repository available as a collection.
 
 ## Limitations
 
@@ -179,7 +225,8 @@ only sent to GitHub. A token that can read a private repository also makes that 
 - If you use several virtual desktops, only the one you are looking at gets the new wallpaper. The others keep theirs
   until a change is due while you are there.
 - Windows' Smart App Control, where it is on, doesn't let unsigned programs run at all.
-- The window is light even if Windows is set to dark.
+- The windows are light even if Windows is set to dark, but they follow contrast themes.
+- GitHub takes no files of more than 100 MB.
 
 ## Resource use
 
@@ -187,15 +234,15 @@ Measured by the scripts in `tests` on Windows Server 2025, which has the same co
 
 | | |
 | --- | --- |
-| Program files | 1.5 MB |
+| Program files | 1.7 MB |
 | Tray icon, waiting for the next change | 2.0 to 2.2 MB of private memory, 0 ms of processor time in 45 s |
 | One change of wallpaper | 16 to 47 ms of processor time, on one monitor or two |
-| Window | About 9 MB, given back when it is closed |
-| Window with a preview of this repository | Up to 69 MB while the pictures are loading, then 16 MB |
+| Window | About 10 MB, given back when it is closed |
+| Browsing this repository, with 16 large pictures in view | Up to 140 MB while they are loading, then 46 MB, or 67 MB with one in full size |
 
-On Windows 11 for ARM processors, Windows has to translate the programs. The tray icon then takes 12 to 14 MB and the
-window 26 MB, or up to 88 MB while it loads a preview. Half an hour of slideshow with one change of wallpaper takes less
-than 0.2 s of processor time there.
+The memory for browsing is given back when that window is closed. On Windows 11 for ARM processors, Windows has to
+translate the programs. The tray icon then takes 12 to 14 MB and the window 26 MB, and browsing about 20 MB more than
+above. Half an hour of slideshow with one change of wallpaper takes less than 0.2 s of processor time there.
 
 ## Build it yourself
 
@@ -219,10 +266,11 @@ When it has passed all tests there, the workflow releases it.
 | `src/app.rs` | Everything the app can do; the command line, the tray icon and the window all use it |
 | `src/github.rs`, `src/sync.rs` | Listing repositories and downloading images |
 | `src/preview.rs` | What a repository has, before it is added |
+| `src/own.rs`, `src/upload.rs` | Picking single wallpapers, and adding them to the user's repository |
 | `src/rotation.rs` | The order of the slideshow |
 | `src/monitor.rs`, `src/picture.rs` | Which images suit which monitor |
 | `src/desktop.rs` | What is on the monitors, and how it changes |
 | `src/store.rs` | Settings, shared safely between processes |
-| `src/win` | Downloads (WinHTTP), wallpaper (IDesktopWallpaper), startup |
+| `src/win` | Downloads (WinHTTP), wallpaper (IDesktopWallpaper), startup, the key (Credential Manager) |
 | `src/bin/wallpaper.rs` | The `wallpaper` command |
-| `src/bin/WallpaperManager` | The tray icon, which runs the slideshow, and the window |
+| `src/bin/WallpaperManager` | The tray icon, which runs the slideshow, and the windows |
