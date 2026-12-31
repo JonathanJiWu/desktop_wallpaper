@@ -10,15 +10,17 @@ use serde_json::{Value, json};
 use crate::app::App;
 use crate::desktop::Shown;
 use crate::monitor::Monitor;
+use crate::own::{Choice, key_page};
 use crate::picture::Size;
 use crate::source::Source;
-use crate::store::{Collection, Mode};
+use crate::store::{Collection, Destination, Mode};
 use crate::sync::{Event, LocalImage, Report};
 use crate::{Error, files, text};
 
 /// Name, arguments and purpose of every command. An empty name separates groups in the help.
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("add", "<link>", "Add a GitHub repository, or one folder of it, and download it"),
+    ("pick", "<link> [to <place>]", "Add a single wallpaper to pc, to repository or to both"),
     ("refresh", "[collection]", "Get what is new in one collection, or in all of them"),
     ("remove", "<collection>", "Remove a collection and its downloaded wallpapers"),
     ("list", "[collection]", "List the collections, or the wallpapers in one of them"),
@@ -38,6 +40,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("startup", "[on|off]", "Start the slideshow when you sign in to Windows"),
     ("folder", "[path]", "Where to keep the wallpapers; moves the ones you have"),
     ("limit", "[size|none]", "Most to download per collection (at first 2GB)"),
+    ("repository", "[link|none]", "Your own repository on GitHub, for wallpapers you pick"),
     ("open", "", "Open the window"),
     ("exit", "", "Close the tray icon; the slideshow rests until you start it"),
 ];
@@ -45,6 +48,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 pub struct Terminal<'a> {
     pub out: &'a mut (dyn Write + Send),
     pub err: &'a mut (dyn Write + Send),
+    /// Reads a line that nobody else should see.
+    pub read_secret: &'a dyn Fn() -> io::Result<String>,
     /// Whether someone is watching, so that live progress makes sense.
     pub interactive: bool,
     pub cancel: &'a AtomicBool,
@@ -122,10 +127,14 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
         // Better no answer than one as if there were no collections.
         app.store.load()?;
     }
+    if ["add", "refresh", "search", "pick", "repository"].contains(&command) {
+        app.sign_in();
+    }
 
     let out = &mut *terminal.out;
     match command {
         "add" => add(app, &given, terminal)?,
+        "pick" => pick(app, &args, terminal)?,
         "refresh" => refresh(app, &given, terminal)?,
         "remove" => {
             let collection = app.find(&given)?;
@@ -212,6 +221,7 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
                 writeln!(out, "This applies from the next refresh on: wallpaper refresh")?;
             }
         }
+        "repository" => repository(app, &given, terminal)?,
         "open" => app.system.open_window()?,
         "exit" => {
             app.system.stop_background();
@@ -243,6 +253,10 @@ fn help(out: &mut dyn Write) -> io::Result<()> {
 }
 
 fn add(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Failure> {
+    if Source::parse_file(link).is_some() {
+        let help = "That link is to a single file. To add only this wallpaper, use: wallpaper pick <link>";
+        return Err(Error::new(help).into());
+    }
     let name = Source::parse(link)?.name();
     let (_, report) = with_progress(&name, true, terminal, |on_event, cancel| app.add(link, None, on_event, cancel))?;
     finish_download(app, "", &report, terminal)?;
@@ -250,6 +264,79 @@ fn add(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Failure> {
         writeln!(terminal.out, "The slideshow isn't running. Start it with: wallpaper start")?;
     }
     Ok(())
+}
+
+/// Adds the one wallpaper that a link leads to.
+fn pick(app: &App, args: &[&str], terminal: &mut Terminal) -> Result<(), Failure> {
+    let (link, place) = match args {
+        [link @ .., "to", place] if !link.is_empty() => (link, Some(*place)),
+        link => (link, None),
+    };
+    let to = match place.map(str::to_lowercase).as_deref() {
+        None => app.settings().add_to,
+        Some("both") => Destination::Both,
+        Some("pc") => Destination::Pc,
+        Some("repository" | "repo" | "github") => Destination::Repository,
+        Some(_) => return Err(Failure::Usage("Choose one of: to pc, to repository, to both".into())),
+    };
+    if to.is_in_repository() && app.settings().repository.is_none() {
+        let help = "You haven't connected a repository of your own yet. Do that with: wallpaper repository <link>\n\
+                    Or add it only to this PC: wallpaper pick <link> to pc";
+        return Err(Error::new(help).into());
+    }
+    let help = "Give the link of a single picture, as your browser shows it: \
+                https://github.com/owner/repository/blob/main/picture.jpg";
+    let (source, path) = Source::parse_file(&link.join(" ")).ok_or_else(|| Failure::Usage(help.into()))?;
+    let (listing, _) = app.github.glance(&source)?;
+    let image = listing.images.into_iter().find(|image| image.path == path);
+    let image = image.ok_or_else(|| Error::new(format!("{} has no wallpaper called {path}.", source.name())))?;
+    let choice = Choice { source, commit: listing.commit, images: vec![image], to };
+    let added = with_progress(&path, false, terminal, |on_event, cancel| app.add_choice(&choice, on_event, cancel))?;
+    if added.error.is_some() {
+        writeln!(terminal.err, "{}", added.text())?;
+        return Err(Failure::Reported);
+    }
+    Ok(writeln!(terminal.out, "{}", added.text())?)
+}
+
+/// Shows, connects or disconnects the user's own repository.
+fn repository(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Failure> {
+    if link.eq_ignore_ascii_case("none") {
+        app.disconnect()?;
+        writeln!(terminal.out, "Your repository is no longer connected. Its wallpapers stay where they are.")?;
+        return Ok(());
+    }
+    if link.is_empty() {
+        let text = match app.settings().repository {
+            Some(repository) => format!("Wallpapers you pick are added to {}.", repository.name()),
+            None => "You haven't connected a repository of your own. Do that with: wallpaper repository <link>".into(),
+        };
+        return Ok(writeln!(terminal.out, "{text}")?);
+    }
+    Source::parse(link)?;
+    // The key may be known from the last time.
+    let mut result = if app.github.key().is_some() { Some(app.connect(link, None)) } else { None };
+    if let Some(Err(error @ Error::Other(_))) = &result {
+        writeln!(terminal.out, "{error}\n")?;
+        result = None;
+    }
+    let source = match result {
+        Some(result) => result?,
+        None => {
+            writeln!(
+                terminal.out,
+                "To add wallpapers to your repository, you need a key from GitHub. This page is already filled in; \
+                 only choose the repository under \"Repository access\":\n\n  {}\n\nPaste the key and press Enter:",
+                key_page(link)
+            )?;
+            let key = (terminal.read_secret)()?;
+            if key.trim().is_empty() {
+                return Err(Error::new("Nothing has changed.").into());
+            }
+            app.connect(link, Some(&key))?
+        }
+    };
+    Ok(writeln!(terminal.out, "Connected. Wallpapers you pick are added to {}.", source.name())?)
 }
 
 fn refresh(app: &App, wanted: &str, terminal: &mut Terminal) -> Result<(), Failure> {
@@ -439,6 +526,7 @@ fn status(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
             "enabled_collections": enabled.len(),
             "wallpapers": wallpapers,
             "folder": app.folder(&settings),
+            "repository": settings.repository.as_ref().map(Source::url),
             "limit_mb": settings.limit_mb,
             "starts_with_windows": app.system.starts_with_windows(),
             "problem": state.problem,
@@ -472,6 +560,9 @@ fn status(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
     writeln!(out, "In rotation    {} from {some} of {all}", text::count(wallpapers, "wallpaper"))?;
     writeln!(out, "Kept in        {}", app.folder(&settings).display())?;
     writeln!(out, "Limit          {} per collection", limit_text(settings.limit_mb))?;
+    if let Some(repository) = &settings.repository {
+        writeln!(out, "Repository     {}", repository.name())?;
+    }
     writeln!(out, "Startup        {}", on_off(app.system.starts_with_windows()))?;
     Ok(())
 }
@@ -563,7 +654,7 @@ mod tests {
     use super::*;
     use crate::app::System;
     use crate::store::Mode;
-    use crate::testing::World;
+    use crate::testing::{KEY, OwnRepo, World, image};
 
     struct Output {
         code: i32,
@@ -573,10 +664,16 @@ mod tests {
 
     /// Runs a command line in which the parts are separated by single spaces.
     fn run(world: &World, line: &str) -> Output {
+        run_with_secret(world, line, "")
+    }
+
+    /// The same with something to type when the command asks for it.
+    fn run_with_secret(world: &World, line: &str, secret: &str) -> Output {
         let args: Vec<String> = line.split(' ').filter(|arg| !arg.is_empty()).map(Into::into).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let cancel = AtomicBool::new(false);
-        let mut terminal = Terminal { out: &mut out, err: &mut err, interactive: false, cancel: &cancel };
+        let read_secret: &dyn Fn() -> io::Result<String> = &|| Ok(secret.to_string());
+        let mut terminal = Terminal { out: &mut out, err: &mut err, read_secret, interactive: false, cancel: &cancel };
         let code = super::run(&args, &world.app(), &mut terminal);
         Output { code, out: String::from_utf8(out).unwrap(), err: String::from_utf8(err).unwrap() }
     }
@@ -603,6 +700,73 @@ mod tests {
         assert!(out.contains("wallpaper start"), "tells how to start the slideshow: {out}");
         world.system.background.store(true, Ordering::Relaxed);
         assert!(!ok(&world, "add cat/pics").contains("wallpaper start"));
+    }
+
+    const PICTURE: &str = "https://github.com/octo/walls/blob/HEAD/octo-walls-1.png";
+
+    #[test]
+    fn a_single_wallpaper_can_be_picked() {
+        let world = world();
+        assert_eq!(ok(&world, &format!("pick {PICTURE} to pc")), "Added 1 wallpaper to My wallpapers.\n");
+        assert_eq!(ok(&world, &format!("pick {PICTURE} to PC")), "You have this wallpaper already.\n");
+        let list = ok(&world, "list");
+        assert!(list.contains("on            1     2 KB  My wallpapers"), "{list}");
+        assert!(ok(&world, "list my").contains("octo-walls-1.png"));
+        let list: serde_json::Value = serde_json::from_str(&ok(&world, "list --json")).unwrap();
+        assert_eq!((&list[0]["name"], &list[0]["link"]), (&json!("My wallpapers"), &Value::Null));
+        assert!(ok(&world, "refresh").contains("My wallpapers: Everything is up to date: 1 wallpaper."));
+
+        for (line, code, hint) in [
+            (format!("pick {PICTURE}"), 1, "wallpaper repository <link>"),
+            (format!("pick {PICTURE} to moon"), 2, "to pc, to repository, to both"),
+            ("pick octo/walls to pc".into(), 2, "/blob/main/picture.jpg"),
+            (format!("pick {PICTURE}.png to pc"), 1, "no wallpaper called octo-walls-1.png.png"),
+            (format!("add {PICTURE}"), 1, "wallpaper pick"),
+        ] {
+            let output = run(&world, &line);
+            assert_eq!((output.code, output.err.contains(hint)), (code, true), "{line}: {}", output.err);
+        }
+    }
+
+    #[test]
+    fn the_own_repository_can_be_connected_and_used() {
+        let world = world();
+        *world.http.own.lock().unwrap() = Some(OwnRepo::new("me/walls", &[("best/a.png", &image(1, 900))]));
+        assert!(ok(&world, "repository").contains("haven't connected"));
+
+        let output = run_with_secret(&world, "repository me/walls", KEY);
+        assert!(output.out.contains("personal-access-tokens/new?name="), "{}", output.out);
+        assert!(output.out.ends_with("Connected. Wallpapers you pick are added to me/walls/best.\n"), "{}", output.out);
+        assert_eq!(output.code, 0);
+        assert!(ok(&world, "repository").contains("added to me/walls/best"));
+        assert!(ok(&world, "status").contains("Repository     me/walls/best\n"));
+        let status: serde_json::Value = serde_json::from_str(&ok(&world, "status --json")).unwrap();
+        assert_eq!(status["repository"], "https://github.com/me/walls/tree/HEAD/best");
+
+        let added = "Added 1 wallpaper to me/walls/best on GitHub and to My wallpapers.\n";
+        assert_eq!(ok(&world, &format!("pick {PICTURE}")), added);
+        // The key is known now, so there is no question.
+        assert_eq!(
+            ok(&world, "repository me/walls/new"),
+            "Connected. Wallpapers you pick are added to me/walls/new.\n"
+        );
+        assert!(ok(&world, "repository none").contains("no longer connected"));
+        assert_eq!((world.app().settings().repository, world.app().github.key()), (None, None));
+    }
+
+    #[test]
+    fn a_key_that_does_not_fit_is_asked_for_again() {
+        let world = world();
+        *world.http.own.lock().unwrap() = Some(OwnRepo::new("me/walls", &[("a.png", &image(1, 900))]));
+        for (secret, hint) in [("wrong", "Contents: Read and write"), ("\r\n", "Nothing has changed")] {
+            let output = run_with_secret(&world, "repository me/walls", secret);
+            assert_eq!((output.code, output.err.contains(hint)), (1, true), "{}", output.err);
+        }
+        world.system.set_key(Some("expired")).unwrap();
+        let output = run_with_secret(&world, "repository me/walls", KEY);
+        assert_eq!((output.code, world.app().github.key().as_deref()), (0, Some(KEY)), "{}", output.err);
+        assert!(output.out.starts_with("The key doesn't allow"), "says why it asks: {}", output.out);
+        assert_eq!(run(&world, "repository my walls").code, 1);
     }
 
     #[test]
@@ -691,7 +855,8 @@ mod tests {
         ok(&world, "add cat/pics");
         world.http.forget();
         let (mut out, mut err, cancel) = (Vec::new(), Vec::new(), AtomicBool::new(true));
-        let mut terminal = Terminal { out: &mut out, err: &mut err, interactive: false, cancel: &cancel };
+        let read_secret: &dyn Fn() -> io::Result<String> = &|| unreachable!();
+        let mut terminal = Terminal { out: &mut out, err: &mut err, read_secret, interactive: false, cancel: &cancel };
         assert_eq!(super::run(&["refresh".into()], &world.app(), &mut terminal), 1);
         assert_eq!(world.http.requests.lock().unwrap().len(), 0);
         assert_eq!(String::from_utf8(err).unwrap(), "Cancelled.\n");
