@@ -74,6 +74,11 @@ impl<'a> GitHub<'a> {
     /// good for more than reading shows only with the first file.
     pub fn upload(&'a self, source: &'a Source, wait: Wait<'a>) -> Result<Upload<'a>> {
         let key = self.key().ok_or_else(|| Error::new(format!("There is no key for {} yet.", source.name())))?;
+        self.upload_with(key, source, wait)
+    }
+
+    /// The same with a key that isn't necessarily the one that is kept.
+    pub fn upload_with(&'a self, key: String, source: &'a Source, wait: Wait<'a>) -> Result<Upload<'a>> {
         let mut upload = Upload {
             github: self,
             source,

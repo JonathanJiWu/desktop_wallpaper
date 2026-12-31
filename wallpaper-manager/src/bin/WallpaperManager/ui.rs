@@ -158,6 +158,13 @@ pub fn run_dialog(window: HWND, owner: HWND, focus: HWND, done: &Cell<bool>, tak
     }
 }
 
+/// The window that is in front among this one and those that it has opened, directly or not. That is
+/// the only one a message can belong to, because it would be hidden behind it otherwise.
+pub fn front(window: HWND) -> HWND {
+    // SAFETY: plain query.
+    unsafe { GetLastActivePopup(window) }
+}
+
 /// Shows underlined letters and where the keyboard is only once someone uses the keyboard.
 pub fn hide_cues(window: HWND) {
     send(window, WM_CHANGEUISTATE, UIS_INITIALIZE as usize, 0);
@@ -226,7 +233,8 @@ impl FullScreen {
         // SAFETY: plain calls with our own window; the struct has the size it claims.
         unsafe {
             if let Some((place, style)) = self.0.take() {
-                SetWindowLongPtrW(window, GWL_STYLE, style);
+                // If it counted as maximized already, Windows wouldn't make it the right size.
+                SetWindowLongPtrW(window, GWL_STYLE, style & !(WS_MAXIMIZE.0 as isize));
                 let _ = SetWindowPlacement(window, &place);
                 let _ = SetWindowPos(window, None, 0, 0, 0, 0, keep | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
                 return;

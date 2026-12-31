@@ -316,7 +316,7 @@ fn repository(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Fail
     }
     Source::parse(link)?;
     // The key may be known from the last time.
-    let mut result = if app.github.key().is_some() { Some(app.connect(link, None)) } else { None };
+    let mut result = if app.github.key().is_some() { Some(app.connect(link, None, &|| true)) } else { None };
     if let Some(Err(error @ Error::Other(_))) = &result {
         writeln!(terminal.out, "{error}\n")?;
         result = None;
@@ -334,7 +334,7 @@ fn repository(app: &App, link: &str, terminal: &mut Terminal) -> Result<(), Fail
             if key.trim().is_empty() {
                 return Err(Error::new("Nothing has changed.").into());
             }
-            app.connect(link, Some(&key))?
+            app.connect(link, Some(&key), &|| true)?
         }
     };
     Ok(writeln!(terminal.out, "Connected. Wallpapers you pick are added to {}.", source.name())?)

@@ -1,6 +1,7 @@
 //! The main window: the collections, their wallpapers, and the settings.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,10 +90,11 @@ struct Main {
     images: RefCell<Vec<String>>,
     thumbnails: Thumbnails,
     thumbnails_wanted: Cell<bool>,
-    jobs: RefCell<Option<Sender<Job>>>,
+    jobs: RefCell<Option<Sender<(Job, Stop)>>>,
     /// Jobs that haven't finished.
     pending: Cell<usize>,
-    cancel: Arc<AtomicBool>,
+    /// What all of them are given. After a stop, later ones get another one.
+    stop: RefCell<Stop>,
     updates: Receiver<Update>,
     last_look: Cell<Option<Instant>>,
     /// Set while the lists are filled, when their notifications don't come from the user.
@@ -120,6 +122,9 @@ impl Row {
     }
 }
 
+/// Ends a job once it is true.
+type Stop = Arc<AtomicBool>;
+
 /// What takes too long for the window to wait. One is done after the other.
 enum Job {
     Add(browse::Wish),
@@ -141,9 +146,9 @@ enum Update {
         news: bool,
         /// The link that has been added, if that was it.
         added: Option<String>,
-        /// The window from which single wallpapers were to be added, and whether they have been, if
-        /// that was it.
-        picked: Option<(isize, bool)>,
+        /// The window from which single wallpapers were to be added, and the ids of those that
+        /// couldn't be, if that was it.
+        picked: Option<(isize, Vec<String>)>,
     },
 }
 
@@ -170,11 +175,10 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         // SAFETY: a message without pointers. If the window is gone, nobody needs to know.
         let _ = unsafe { PostMessageW(Some(HWND(address as *mut _)), UPDATE, WPARAM(0), LPARAM(0)) };
     };
-    let cancel = Arc::new(AtomicBool::new(false));
     let (jobs, queue) = channel();
     let worker = thread::spawn({
-        let (tell, cancel) = (tell.clone(), cancel.clone());
-        move || work(app, queue, &cancel, tell)
+        let tell = tell.clone();
+        move || work(app, queue, tell)
     });
 
     // SAFETY: the window exists.
@@ -193,7 +197,7 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         thumbnails_wanted: Cell::new(false),
         jobs: RefCell::new(Some(jobs)),
         pending: Cell::new(0),
-        cancel,
+        stop: RefCell::default(),
         updates,
         last_look: Cell::new(None),
         filling: Cell::new(false),
@@ -210,8 +214,9 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
     Ok(())
 }
 
-fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Update) + Sync) {
-    for job in queue {
+fn work(app: &App, queue: Receiver<(Job, Stop)>, tell: impl Fn(Update) + Sync) {
+    for (job, stop) in queue {
+        let cancel = &*stop;
         let name = match &job {
             Job::Add((link, _)) => Source::parse(link).map_or(link.clone(), |source| source.name()),
             Job::Pick(choice, ..) => choice.source.name(),
@@ -237,7 +242,10 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
             if report.error.is_some() { Err(Error::new(text)) } else { Ok(text) }
         };
         let mut added = None;
-        let mut picked = if let Job::Pick(_, _, window) = job { Some((window, false)) } else { None };
+        let mut picked = None;
+        if let Job::Pick(choice, _, window) = &job {
+            picked = Some((*window, choice.images.iter().map(|image| image.sha.clone()).collect::<Vec<_>>()));
+        }
         let result = if cancel.load(Ordering::Relaxed) {
             Err(Error::Cancelled)
         } else {
@@ -248,12 +256,18 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
                     added = result.is_ok().then_some(link);
                     result.and_then(|(_, result)| report(result))
                 }
-                Job::Pick(choice, contents, window) => {
+                Job::Pick(choice, contents, _) => {
                     let known = |image: &RemoteImage| contents.find(&image.sha);
-                    app.add_choice(&choice, &known, &on_event, cancel).and_then(|result| {
+                    app.add_choice(&choice, &known, &on_event, cancel).and_then(|added| {
                         news.set(true);
-                        picked = Some((window, result.error.is_none()));
-                        if result.error.is_some() { Err(Error::new(result.text())) } else { Ok(result.text()) }
+                        if let Some((_, missing)) = &mut picked {
+                            let arrived: HashSet<_> = added.arrived.iter().collect();
+                            missing.retain(|id| !arrived.contains(id));
+                        }
+                        match added.error {
+                            None | Some(Error::Cancelled) => Ok(added.text()),
+                            Some(_) => Err(Error::new(added.text())),
+                        }
                     })
                 }
                 Job::Refresh(collection) => app.refresh(&collection, &on_event, cancel).and_then(report),
@@ -646,7 +660,8 @@ impl Main {
             (ADD, BN_CLICKED) => {
                 let last_link = self.last_link.borrow().clone();
                 let begin = |choice, contents| self.begin(Job::Pick(choice, contents, self.browser.number()));
-                if let Some(wish) = browse::browse(self.window, app, &last_link, &self.browser, &begin, &self.cancel) {
+                let stop = || self.stop();
+                if let Some(wish) = browse::browse(self.window, app, &last_link, &self.browser, &begin, &stop) {
                     *self.last_link.borrow_mut() = wish.0.clone();
                     self.begin(Job::Add(wish));
                 }
@@ -712,7 +727,7 @@ impl Main {
                 connect::ask(self.window, app, false);
                 self.reload();
             }
-            (STOP, BN_CLICKED) => self.cancel.store(true, Ordering::Relaxed),
+            (STOP, BN_CLICKED) => self.stop(),
             _ => {}
         }
     }
@@ -735,9 +750,14 @@ impl Main {
         let load = Arc::new(move |index: usize, _: &dyn Fn() -> bool| {
             fs::read(&files[index]).map(Arc::new).map_err(|error| Error::new(error.to_string()))
         });
-        let last = gallery::show(self.window, items, start, load, &Viewer { main: self, images });
-        ui::list_set_state(list, last, SELECTION, SELECTION);
-        send(list, LVM_ENSUREVISIBLE, last, 0);
+        let viewer = Viewer { main: self, images };
+        let last = gallery::show(self.window, items, start, load, &viewer);
+        // Others may have been downloaded meanwhile, so it may be in another place.
+        let last = self.images.borrow().iter().position(|image| *image == viewer.images[last]);
+        if let Some(last) = last {
+            ui::list_set_state(list, last, SELECTION, SELECTION);
+            send(list, LVM_ENSUREVISIBLE, last, 0);
+        }
         // SAFETY: one of our controls.
         let _ = unsafe { SetFocus(Some(list)) };
     }
@@ -857,9 +877,22 @@ impl Main {
     fn begin(&self, job: Job) {
         if let Some(jobs) = &*self.jobs.borrow() {
             self.pending.set(self.pending.get() + 1);
-            let _ = jobs.send(job);
+            let _ = jobs.send((job, self.stop.borrow().clone()));
         }
         self.set_busy();
+    }
+
+    /// Ends all jobs that there are, but not those that are begun after that.
+    fn stop(&self) {
+        self.stop.take().store(true, Ordering::Relaxed);
+        // A file that is on its way to GitHub still gets there.
+        self.say("Stopping...");
+    }
+
+    /// Says what is going on, here and in the window for browsing.
+    fn say(&self, text: &str) {
+        set_text(self.item(STATUS), text);
+        self.browser.say(text);
     }
 
     fn set_busy(&self) {
@@ -890,13 +923,10 @@ impl Main {
                         self.last_link.borrow_mut().clear();
                     }
                     self.pending.set(self.pending.get() - 1);
-                    if self.pending.get() == 0 {
-                        self.cancel.store(false, Ordering::Relaxed);
-                    }
                     self.set_busy();
                     self.reload();
-                    if let Some((window, worked)) = picked {
-                        self.browser.picked(window, worked);
+                    if let Some((window, missing)) = picked {
+                        self.browser.picked(window, missing);
                     }
                     if news {
                         self.thumbnails.forget();
@@ -926,11 +956,10 @@ impl Main {
                 self.reload();
                 self.last_look.set(Some(Instant::now()));
             }
-            set_text(self.item(STATUS), &text);
-            self.browser.say(&text);
+            self.say(&text);
         }
         if let Some(problem) = problem {
-            ui::show_error(Some(self.browser.window_or(self.window)), &problem);
+            ui::show_error(Some(ui::front(self.window)), &problem);
         }
     }
 }

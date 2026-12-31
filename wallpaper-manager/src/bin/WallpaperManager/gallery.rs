@@ -58,6 +58,9 @@ const CONTROLS: [i32; 6] = [PREVIOUS, NEXT, CAPTION, ACT, ZOOM, CLOSE];
 /// The height of the bar with the controls, in units of 1/96 inch.
 const BAR: i32 = 46;
 
+/// However fast someone leafs through the pictures, no more than this many are loaded at a time.
+const AT_ONCE: usize = 3;
+
 /// Pictures that need more memory than this aren't shown pixel by pixel, only enlarged. That is as
 /// much as two screens with 8K.
 const LARGEST: usize = 1 << 28;
@@ -86,6 +89,8 @@ struct Gallery<'a> {
     mouse: Cell<POINT>,
     /// Where the left button was pressed, and what was visible then.
     grip: Cell<Option<(POINT, POINT)>>,
+    /// How far the wheel has been turned since the last step. Touchpads turn it a little at a time.
+    wheel: Cell<i32>,
     done: Cell<bool>,
 }
 
@@ -183,6 +188,7 @@ pub fn show(owner: HWND, items: Vec<Item>, start: usize, load: Load, user: &dyn 
         has_bar: Cell::new(true),
         mouse: Cell::default(),
         grip: Cell::new(None),
+        wheel: Cell::new(0),
         done: Cell::new(false),
     };
     ui::set_handler(window, &gallery);
@@ -227,6 +233,8 @@ impl Handler for Gallery<'_> {
                 let _ = unsafe { SetFocus(Some(self.window)) };
             }
             WM_MOUSEMOVE => self.move_mouse(point()),
+            // Buttons that can't be used at the moment and the caption leave the click to the window.
+            WM_LBUTTONDOWN if self.has_bar.get() && point().y >= self.bar().top => {}
             WM_LBUTTONDOWN => {
                 let Zoom { x, y } = self.zoom.get().unwrap_or(Zoom { x: 0, y: 0 });
                 self.grip.set(Some((point(), POINT { x, y })));
@@ -243,7 +251,9 @@ impl Handler for Gallery<'_> {
                 }
             }
             WM_MOUSEWHEEL => {
-                self.step(if (wparam.0 >> 16) as i16 > 0 { -1 } else { 1 });
+                let turned = self.wheel.get() + i32::from((wparam.0 >> 16) as i16);
+                self.wheel.set(turned % WHEEL_DELTA as i32);
+                self.step(-(turned / WHEEL_DELTA as i32) as isize);
             }
             WM_TIMER => self.rest(),
             // Without a pointer, only the picture is left.
@@ -283,6 +293,10 @@ impl Gallery<'_> {
 
     /// Handles the keys that are for the pictures, not for the controls.
     fn take_key(&self, message: &MSG) -> bool {
+        // The controls can't be reached while they are hidden.
+        if [WM_KEYDOWN, WM_SYSKEYDOWN].contains(&message.message) {
+            self.stay_awake();
+        }
         if message.message != WM_KEYDOWN || message.hwnd != self.window {
             return false;
         }
@@ -303,7 +317,6 @@ impl Gallery<'_> {
             (VK_Z, _) => self.toggle_zoom(None),
             _ => return false,
         }
-        self.stay_awake();
         true
     }
 
@@ -346,7 +359,9 @@ impl Gallery<'_> {
         let index = self.at.get();
         let order = [index, index + 1, index.wrapping_sub(1)].into_iter().filter(|index| *index < self.items.len());
         let missing = order.into_iter().find(|index| !self.pictures.borrow().contains_key(index));
-        if let Some(missing) = missing
+        // Otherwise it is looked at again when one of them is done.
+        let is_possible = self.under_way.borrow().len() < AT_ONCE;
+        if let Some(missing) = missing.filter(|_| is_possible)
             && self.under_way.borrow_mut().insert(missing)
         {
             self.decode(missing, false);
@@ -358,8 +373,15 @@ impl Gallery<'_> {
         let (load, center, tell, area) = (self.load.clone(), self.center.clone(), self.tell.clone(), self.area);
         let window = self.window.0 as isize;
         thread::spawn(move || {
-            let still = || center.load(Ordering::Relaxed).abs_diff(index) <= 1;
-            let picture = load(index, &still).and_then(|content| {
+            // Once nobody is interested any more, it stays that way, even if someone comes back.
+            let is_wanted = Cell::new(true);
+            let still = || {
+                is_wanted.set(is_wanted.get() && center.load(Ordering::Relaxed).abs_diff(index) <= 1);
+                is_wanted.get()
+            };
+            let go_on = || if still() { Ok(()) } else { Err(Error::Cancelled) };
+            let picture = go_on().and_then(|()| load(index, &still)).and_then(|content| {
+                go_on()?;
                 let _com = Com::new();
                 let problem = |error: windows::core::Error| Error::new(error.message());
                 let scale = |full: Size| {
@@ -369,6 +391,11 @@ impl Gallery<'_> {
                 };
                 Decoder::new().and_then(|decoder| decoder.decode(&content, scale)).map_err(problem)
             });
+            let picture = match picture {
+                // It is still wanted, so trying again at once could go on forever.
+                Err(Error::Cancelled) if is_wanted.get() => Err(Error::new("This picture couldn't be loaded.")),
+                picture => picture,
+            };
             let _ = tell.send(News { index, is_real, picture });
             // SAFETY: a message without pointers. The window may be gone, which is fine.
             let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), NEWS, WPARAM(0), LPARAM(0)) };

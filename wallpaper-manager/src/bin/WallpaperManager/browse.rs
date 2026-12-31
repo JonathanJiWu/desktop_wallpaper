@@ -2,10 +2,10 @@
 //! repositories or single wallpapers.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
@@ -34,7 +34,7 @@ use crate::ui::{self, Fonts, FullScreen, Handler, Layout, send, set_text, text_o
 const NEWS: u32 = WM_APP + 2;
 /// Thumbnails are missing.
 const LOAD_THUMBNAILS: u32 = WM_APP + 3;
-/// The wallpapers that were chosen first have been added, or not if wparam is 0.
+/// Wallpapers that were chosen have been added, except those that are missing.
 const PICKED: u32 = WM_APP + 4;
 /// The main window has something to say.
 const SAY: u32 = WM_APP + 5;
@@ -99,6 +99,8 @@ pub struct Contact {
     window: Cell<Option<HWND>>,
     said: RefCell<String>,
     is_busy: Cell<bool>,
+    /// The ids of wallpapers that couldn't be added.
+    missing: RefCell<Vec<String>>,
 }
 
 impl Contact {
@@ -123,17 +125,13 @@ impl Contact {
         }
     }
 
-    /// Tells the window with this number that the wallpapers that were chosen first have been added,
-    /// or not. It may have been closed since, and another one opened.
-    pub fn picked(&self, number: isize, worked: bool) {
-        if let Some(window) = self.window.get().filter(|window| window.0 as isize == number) {
-            send(window, PICKED, usize::from(worked), 0);
+    /// Tells the window that wallpapers have been added which were chosen in the one with this number,
+    /// except those with the ids that are missing. It may be another window by now.
+    pub fn picked(&self, number: isize, missing: Vec<String>) {
+        if let Some(window) = self.window.get() {
+            *self.missing.borrow_mut() = if window.0 as isize == number { missing } else { Vec::new() };
+            send(window, PICKED, 0, 0);
         }
-    }
-
-    /// The window that messages belong to: this one, or else the other.
-    pub fn window_or(&self, other: HWND) -> HWND {
-        self.window.get().unwrap_or(other)
     }
 }
 
@@ -164,20 +162,19 @@ struct Browser<'a> {
     contents: Arc<Contents>,
     thumbnails: Thumbnails,
     thumbnails_wanted: Cell<bool>,
-    /// The ids of the wallpapers that are selected, of those that the user has already on this PC or in
-    /// the repository, and of those that are being added.
+    /// The ids of the wallpapers that are selected, and of those that the user has already, on this PC or
+    /// in the repository.
     chosen: RefCell<HashSet<String>>,
     on_pc: RefCell<HashSet<String>>,
     in_repository: RefCell<HashSet<String>>,
-    under_way: RefCell<VecDeque<HashSet<String>>>,
     /// Where a range begins if someone clicks with the Shift key.
     anchor: Cell<usize>,
     /// What the main window has to say about the wallpapers that are being added.
     said: RefCell<Option<String>>,
     /// Begins to add single wallpapers.
     begin: &'a dyn Fn(Choice, Arc<Contents>),
-    /// Ends that, once it is true.
-    stop: &'a AtomicBool,
+    /// Ends that.
+    stop: &'a dyn Fn(),
     full_screen: FullScreen,
     /// Set while the user drags the border of the window.
     sizing: Cell<bool>,
@@ -185,15 +182,15 @@ struct Browser<'a> {
     done: Cell<bool>,
 }
 
-/// Lets the user browse. Single wallpapers are added meanwhile, by way of `begin` and until it is
-/// time to `stop`. Returns the repository that is to be added as a whole, if that is how it ends.
+/// Lets the user browse. Meanwhile, `begin` adds single wallpapers, and `stop` ends that. Returns the
+/// repository that is to be added as a whole, if that is how it ends.
 pub fn browse(
     owner: HWND,
     app: &'static App<'static>,
     link: &str,
     contact: &Contact,
     begin: &dyn Fn(Choice, Arc<Contents>),
-    stop: &AtomicBool,
+    stop: &dyn Fn(),
 ) -> Option<Wish> {
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
     let title = w!("Add wallpapers from GitHub");
@@ -231,7 +228,6 @@ pub fn browse(
         chosen: RefCell::default(),
         on_pc: RefCell::new(app.own_ids()),
         in_repository: RefCell::default(),
-        under_way: RefCell::default(),
         anchor: Cell::new(0),
         said: RefCell::default(),
         begin,
@@ -271,7 +267,7 @@ impl Handler for Browser<'_> {
             WM_TIMER => self.look(),
             NEWS => self.take_news(),
             LOAD_THUMBNAILS => self.load_thumbnails(),
-            PICKED => self.finish_choice(wparam.0 != 0),
+            PICKED => self.finish_choice(),
             SAY => {
                 *self.said.borrow_mut() = Some(self.contact.said.borrow().clone());
                 self.show_status();
@@ -498,8 +494,11 @@ impl Browser<'_> {
             return false;
         }
         match VIRTUAL_KEY(message.wParam.0 as u16) {
-            // The usual handling would do nothing while the Add button is disabled.
-            VK_RETURN if message.hwnd == self.item(LINK) => self.add_or_search(),
+            // The usual handling would do nothing while the button for that is disabled.
+            VK_RETURN if message.hwnd == self.item(LINK) => {
+                let is_shown = self.wanted() == *self.source.borrow();
+                self.command(if is_shown { self.default_button() } else { ADD }, BN_CLICKED);
+            }
             VK_RETURN if message.hwnd == self.item(PREVIEWS) => self.view(),
             VK_F11 => self.toggle_full_screen(),
             VK_ESCAPE if self.full_screen.is_on() => self.toggle_full_screen(),
@@ -546,7 +545,7 @@ impl Browser<'_> {
             (ADD_CHOSEN, BN_CLICKED) => self.add_chosen(),
             (STOP, BN_CLICKED) => {
                 self.focus(PREVIEWS);
-                self.stop.store(true, Ordering::Relaxed);
+                (self.stop)();
             }
             (CANCEL, BN_CLICKED) => self.done.set(true),
             _ => {}
@@ -593,6 +592,8 @@ impl Browser<'_> {
                     _ => {}
                 }
             }
+            // Someone types a letter. The names can't be seen, so there is nothing to look for.
+            (PREVIEWS, LVN_ODFINDITEMW) => return -1,
             (PREVIEWS, NM_CUSTOMDRAW) => {
                 let draw = unsafe { &*(lparam.0 as *const NMLVCUSTOMDRAW) }.nmcd;
                 match draw.dwDrawStage {
@@ -818,17 +819,17 @@ impl Browser<'_> {
         let visible = &preview.images[ui::list_visible(self.item(PREVIEWS), preview.images.len())];
         let reader = |image: &RemoteImage| -> Reader {
             let (read, image) = (read.clone(), image.clone());
-            Box::new(move || read(&image))
+            Box::new(move || read(&image, &|| true))
         };
         self.thumbnails.show(visible.iter().map(|image| (image.sha.clone(), reader(image))).collect());
     }
 
-    /// Loads images of the repository that is shown, for as long as it is.
+    /// Loads images of the repository that is shown, for as long as it is and they are wanted.
     fn reader(&self, preview: &Preview) -> ReadImage {
         let (app, contents, turn) = (self.app, self.contents.clone(), self.turn.clone());
         let (number, source, commit) = (turn.load(Ordering::Relaxed), preview.source.clone(), preview.commit.clone());
-        Arc::new(move |image| {
-            let still = || turn.load(Ordering::Relaxed) == number;
+        Arc::new(move |image, is_wanted| {
+            let still = || turn.load(Ordering::Relaxed) == number && is_wanted();
             contents.get(&image.sha, || app.load(&source, &commit, image, &still))
         })
     }
@@ -968,7 +969,6 @@ impl Browser<'_> {
                 Answer::Nothing => return,
             }
         }
-        self.under_way.borrow_mut().push_back(images.iter().map(|image| image.sha.clone()).collect());
         // The button is about to be disabled.
         self.focus(PREVIEWS);
         self.choose(&images, false);
@@ -977,12 +977,9 @@ impl Browser<'_> {
         (self.begin)(Choice { source, commit, images, to: self.destination() }, self.contents.clone());
     }
 
-    /// If it hasn't worked, the wallpapers are selected again for another attempt.
-    fn finish_choice(&self, worked: bool) {
-        let ids = self.under_way.borrow_mut().pop_front().unwrap_or_default();
-        if !worked {
-            self.chosen.borrow_mut().extend(ids);
-        }
+    /// What couldn't be added is selected again for another attempt.
+    fn finish_choice(&self) {
+        self.chosen.borrow_mut().extend(self.contact.missing.take());
         let on_pc = self.app.own_ids();
         *self.on_pc.borrow_mut() = on_pc;
         self.look_at_repository();
@@ -1070,13 +1067,15 @@ impl Browser<'_> {
         let read = self.reader(&preview);
         let images: Arc<[RemoteImage]> = preview.images.as_slice().into();
         let items = images.iter().map(|image| Item { name: image.path.clone(), bytes: image.size }).collect();
-        let load = Arc::new(
-            move |index: usize, still: &dyn Fn() -> bool| {
-                if still() { read(&images[index]) } else { Err(Error::Cancelled) }
-            },
-        );
+        let load = Arc::new(move |index: usize, still: &dyn Fn() -> bool| read(&images[index], still));
         let start = ui::list_focused(list).unwrap_or_else(|| ui::list_visible(list, preview.images.len()).start);
+        // What has just been typed waits until the gallery is closed, which shows this repository.
+        // SAFETY: a timer of our own window.
+        let is_waiting = unsafe { KillTimer(Some(self.window), PAUSE) }.is_ok();
         let last = gallery::show(self.window, items, start, load, self);
+        if is_waiting {
+            self.look_after(AFTER_SELECTING);
+        }
         send(list, LVM_ENSUREVISIBLE, last, 0);
         ui::list_set_state(list, last, SELECTION, SELECTION);
         self.focus(PREVIEWS);
@@ -1087,7 +1086,7 @@ impl Browser<'_> {
 const SELECTION: u32 = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
 
 /// Loads an image, on whatever thread.
-type ReadImage = Arc<dyn Fn(&RemoteImage) -> Result<Arc<Vec<u8>>, Error> + Send + Sync>;
+type ReadImage = Arc<dyn Fn(&RemoteImage, &dyn Fn() -> bool) -> Result<Arc<Vec<u8>>, Error> + Send + Sync>;
 
 impl gallery::Use for Browser<'_> {
     fn button(&self, index: usize) -> &'static str {

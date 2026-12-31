@@ -31,10 +31,10 @@ pub type Known<'a> = &'a dyn Fn(&RemoteImage) -> Option<Arc<Vec<u8>>>;
 pub struct Added {
     /// The places, and how many wallpapers are new there.
     pub places: Vec<(String, usize)>,
-    /// How many could be loaded.
-    pub loaded: usize,
+    /// The ids of those that have arrived, whether they are new there or not.
+    pub arrived: Vec<String>,
     pub failed: usize,
-    /// The first thing that went wrong.
+    /// The first thing that went wrong, or that someone has stopped it.
     pub error: Option<Error>,
 }
 
@@ -90,13 +90,13 @@ impl App<'_> {
 
         let (count, bytes) = (images.len(), images.iter().map(|image| image.size).sum());
         on_event(Event::Found { total: count, to_download: count, bytes });
-        let (mut batch, mut uploaded) = (Vec::new(), Vec::new());
+        let (mut batch, mut uploaded, mut loaded) = (Vec::new(), Vec::new(), Vec::new());
         let (mut size, mut done_bytes) = (0, 0);
         for (number, image) in (1..).zip(images) {
             go_on()?;
             match self.fetch(source, commit, image, known, cancel) {
                 Ok(content) => {
-                    added.loaded += 1;
+                    loaded.push(image.sha.clone());
                     done_bytes += content.len() as u64;
                     size += content.len();
                     let mut name = image.path.rsplit('/').next().unwrap_or_default().to_string();
@@ -119,7 +119,7 @@ impl App<'_> {
             }
             on_event(Event::Progress { done: number, to_download: count, bytes: done_bytes });
 
-            if number == count || size > BATCH.0 || batch.len().max(uploaded.len()) >= BATCH.1 {
+            if number == count || size > BATCH.0 || loaded.len() >= BATCH.1 {
                 go_on()?;
                 if let (Some(upload), Some(repository)) = (&mut upload, &repository) {
                     upload.commit(&message(source, commit, &uploaded))?;
@@ -130,6 +130,7 @@ impl App<'_> {
                     let (place, new) = self.receive(repository.as_ref(), std::mem::take(&mut batch))?;
                     added.note(place, new);
                 }
+                added.arrived.append(&mut loaded);
                 size = 0;
             }
         }
@@ -237,28 +238,28 @@ impl App<'_> {
     }
 
     /// Makes a repository the user's own, after finding out whether anything can be added to it. If
-    /// the link names no folder, the one with its wallpapers is found.
-    pub fn connect(&self, link: &str, key: Option<&str>) -> Result<Source> {
+    /// the link names no folder, the one with its wallpapers is found. Nothing changes if that fails, or
+    /// if nobody is interested any more by then.
+    pub fn connect(&self, link: &str, key: Option<&str>, still: &dyn Fn() -> bool) -> Result<Source> {
         let mut source = Source::parse(link)?;
         let key = key.map(clean_key).transpose()?;
-        let check = |source: &Source| {
+        let folder = {
             // Someone is looking at the dialog and wants an answer.
-            let upload = self.github.upload(source, &|minutes| Err(Error::RateLimited { minutes: Some(minutes) }))?;
+            let never = |minutes| Err(Error::RateLimited { minutes: Some(minutes) });
+            let upload = match key {
+                Some(key) => self.github.upload_with(key.into(), &source, &never)?,
+                None => self.github.upload(&source, &never)?,
+            };
             upload.check()?;
-            Ok(if source.folder.is_empty() { upload.main_folder() } else { source.folder.clone() })
+            if source.folder.is_empty() { upload.main_folder() } else { source.folder.clone() }
         };
-        if let Some(key) = key {
-            self.github.set_key(Some(key.into()));
-        }
-        match check(&source) {
-            Ok(folder) => source.folder = folder,
-            Err(error) => {
-                self.sign_in();
-                return Err(error);
-            }
+        source.folder = folder;
+        if !still() {
+            return Err(Error::Cancelled);
         }
         if let Some(key) = key {
             self.system.set_key(Some(key))?;
+            self.github.set_key(Some(key.into()));
         }
         self.change_settings(|settings| settings.repository = Some(source.clone()))?;
         Ok(source)
@@ -302,13 +303,15 @@ impl Added {
             }
             sentences.push(sentence + ".");
         }
-        match (self.loaded - most.min(self.loaded), most) {
+        match (self.arrived.len().saturating_sub(most), most) {
             (0, _) => {}
             (1, 0) => sentences.push("You have this wallpaper already.".into()),
             (_, 0) => sentences.push("You have these wallpapers already.".into()),
             (known, _) => sentences.push(format!("You had {} already.", text::grouped(known as u64))),
         }
         match &self.error {
+            // That was no accident.
+            Some(Error::Cancelled) => sentences.push("Stopped.".into()),
             Some(error) if self.failed > 0 => {
                 sentences.push(format!("{} failed: {error}", text::grouped(self.failed as u64)));
             }
@@ -375,8 +378,12 @@ mod tests {
 
     fn connected(own_files: &[(&str, &[u8])]) -> World {
         let world = world(own_files);
-        world.app().connect("me/walls", Some(KEY)).unwrap();
+        connect(&world.app(), "me/walls", Some(KEY)).unwrap();
         world
+    }
+
+    fn connect(app: &App, link: &str, key: Option<&str>) -> Result<Source> {
+        app.connect(link, key, &|| true)
     }
 
     /// The images with these numbers in octo/art.
@@ -533,7 +540,7 @@ mod tests {
     fn a_connection_that_breaks_gets_another_chance() {
         let world = world(&[]);
         world.http.break_once("raw/octo/art/c0ffee/octo-art-1.png", b"\x89PNG");
-        assert_eq!(pick(&world, &[1], Destination::Pc).loaded, 1);
+        assert_eq!(pick(&world, &[1], Destination::Pc).arrived.len(), 1);
     }
 
     #[test]
@@ -593,7 +600,7 @@ mod tests {
         };
         limit("60");
         let added = world.app().add_choice(&choice, &|_| None, &note, &cancel).unwrap();
-        assert_eq!((added.places.len(), added.loaded, added.error), (2, 3, None));
+        assert_eq!((added.places.len(), added.arrived.len(), added.error), (2, 3, None));
         assert_eq!(on_github(&world).len(), 4);
         assert!(events.lock().unwrap().contains(&Event::Break { minutes: 1 }));
     }
@@ -619,7 +626,7 @@ mod tests {
         for (to, commits) in [(Destination::Repository, 1 + 3), (Destination::Both, 1 + 3)] {
             let numbers: Vec<_> = (0..450).collect();
             let added = pick(&world, &numbers, to);
-            assert_eq!((added.loaded, added.error), (450, None));
+            assert_eq!((added.arrived.len(), added.error), (450, None));
             assert_eq!(world.http.own.lock().unwrap().as_ref().unwrap().messages.len(), commits, "{to:?}");
         }
         assert_eq!((on_github(&world).len(), on_pc(&world)[0].1.len()), (451, 450));
@@ -638,12 +645,12 @@ mod tests {
         let old = image(1, 900);
         let world = world(&[("wallpapers/a.png", &old), ("README.md", b"Hi")]);
         let app = world.app();
-        let source = app.connect(" https://github.com/me/walls ", Some("\u{feff} good-key\r\n")).unwrap();
+        let source = connect(&app, " https://github.com/me/walls ", Some("\u{feff} good-key\r\n")).unwrap();
         assert_eq!(source.name(), "me/walls/wallpapers");
         assert_eq!((app.settings().repository, app.github.key().as_deref()), (Some(source), Some(KEY)));
         assert_eq!(world.system.key.lock().unwrap().as_deref(), Some(KEY));
         // Another folder, with the key that is known by now.
-        assert_eq!(world.app().connect("me/walls/new", None).unwrap().name(), "me/walls/new");
+        assert_eq!(connect(&world.app(), "me/walls/new", None).unwrap().name(), "me/walls/new");
     }
 
     #[test]
@@ -659,11 +666,40 @@ mod tests {
             ("my walls", None, "isn't a GitHub repository"),
         ] {
             let app = world.app();
-            let error = app.connect(link, key).unwrap_err().to_string();
+            let error = connect(&app, link, key).unwrap_err().to_string();
             assert!(error.contains(hint), "{link}: {error}");
             assert_eq!((app.settings(), app.github.key().as_deref()), (before.clone(), Some(KEY)));
         }
         assert_eq!(world.system.key.lock().unwrap().as_deref(), Some(KEY));
+    }
+
+    #[test]
+    fn someone_may_change_their_mind_while_github_is_asked() {
+        let world = connected(&[("a.png", &image(1, 900))]);
+        *world.system.key.lock().unwrap() = Some("old key".into());
+        let (app, before) = (world.app(), world.app().settings());
+        assert_eq!(app.connect("me/walls/new", Some(KEY), &|| false), Err(Error::Cancelled));
+        assert_eq!((app.settings(), app.github.key().as_deref()), (before, Some("old key")));
+        assert_eq!(world.system.key.lock().unwrap().as_deref(), Some("old key"));
+    }
+
+    #[test]
+    fn what_has_arrived_before_someone_stops_it_stays() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        world.http.forget();
+        world.publish("octo/art", 450);
+        let numbers: Vec<_> = (0..450).collect();
+        let (choice, cancel) = (choice(&world, &numbers, Destination::Both), AtomicBool::new(false));
+        let stop = |event| {
+            if matches!(event, Event::Progress { done: 210, .. }) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let added = world.app().add_choice(&choice, &|_| None, &stop, &cancel).unwrap();
+        assert_eq!(added.text(), "Added 200 wallpapers to me/walls on GitHub and to My wallpapers. Stopped.");
+        let first: Vec<_> = choice.images[..200].iter().map(|image| image.sha.clone()).collect();
+        assert_eq!((added.arrived, added.error), (first, Some(Error::Cancelled)));
+        assert_eq!((on_github(&world).len(), on_pc(&world)[0].1.len()), (201, 200));
     }
 
     #[test]
@@ -679,9 +715,9 @@ mod tests {
 
     #[test]
     fn results_read_naturally() {
-        let added = |places: &[(&str, usize)], loaded, failed, error: Option<&str>| {
+        let added = |places: &[(&str, usize)], arrived, failed, error: Option<&str>| {
             let places = places.iter().map(|(place, count)| (place.to_string(), *count)).collect();
-            Added { places, loaded, failed, error: error.map(Error::new) }.text()
+            Added { places, arrived: vec![String::new(); arrived], failed, error: error.map(Error::new) }.text()
         };
         let github = "me/walls on GitHub";
         for (expected, text) in [

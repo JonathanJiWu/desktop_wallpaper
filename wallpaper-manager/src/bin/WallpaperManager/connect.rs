@@ -1,6 +1,8 @@
 //! Connects the user's own repository on GitHub, to which wallpapers can be added.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
@@ -53,6 +55,8 @@ struct Connect {
     tell: Sender<Result<Source>>,
     news: Receiver<Result<Source>>,
     answer: RefCell<Answer>,
+    /// Whether someone is waiting for the answer of GitHub, for the thread that asks.
+    is_open: Arc<AtomicBool>,
     done: Cell<bool>,
 }
 
@@ -79,6 +83,7 @@ pub fn ask(owner: HWND, app: &'static App<'static>, is_needed: bool) -> Answer {
         tell,
         news,
         answer: RefCell::new(Answer::Nothing),
+        is_open: Arc::new(AtomicBool::new(true)),
         done: Cell::new(false),
     };
     connect.find_place(owner);
@@ -94,6 +99,7 @@ pub fn ask(owner: HWND, app: &'static App<'static>, is_needed: bool) -> Answer {
     ui::set_handler(window, &connect);
     let missing = if current.is_some() && !has_key { KEY } else { LINK };
     ui::run_dialog(window, owner, connect.item(missing), &connect.done, |_| false);
+    connect.is_open.store(false, Ordering::Relaxed);
     connect.answer.into_inner()
 }
 
@@ -122,7 +128,12 @@ fn create_controls(window: HWND, is_connected: bool, is_needed: bool) {
         (CONNECT, BUTTON, w!("&Connect"), tab | BS_DEFPUSHBUTTON as u32),
         (CANCEL, BUTTON, w!("Cancel"), tab),
     ] {
-        let is_useless = (id == DISCONNECT && !is_connected) || (id == PC_ONLY && !is_needed);
+        // They share a place. Someone who is adding wallpapers doesn't want to disconnect anything.
+        let is_useless = match id {
+            DISCONNECT => !is_connected || is_needed,
+            PC_ONLY => !is_needed,
+            _ => false,
+        };
         if !is_useless {
             ui::add_control(window, id, class, text, style);
         }
@@ -253,8 +264,9 @@ impl Connect {
         self.focus(CANCEL);
         self.enable(false);
         let (app, tell, window) = (self.app, self.tell.clone(), self.window.0 as isize);
+        let is_open = self.is_open.clone();
         thread::spawn(move || {
-            let _ = tell.send(app.connect(&link, key.as_deref()));
+            let _ = tell.send(app.connect(&link, key.as_deref(), &|| is_open.load(Ordering::Relaxed)));
             // SAFETY: a message without pointers. The window may be gone, which is fine.
             let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), NEWS, WPARAM(0), LPARAM(0)) };
         });
