@@ -160,7 +160,7 @@ pub mod tests {
     #[test]
     fn photos_are_turned_the_way_the_camera_was_held() {
         // Saved as a wide picture, red on the left and blue on the right.
-        let mut photo = include_bytes!("../../../tests/photo.jpg").to_vec();
+        let mut photo = include_bytes!("../../../tests/photo.bin").to_vec();
         let held = photo.windows(8).position(|bytes| bytes == [0, 3, 0, 0, 0, 1, 0, 6]).unwrap() + 7;
         for (number, size, first, last) in
             [(6, (2, 4), "rr", "bb"), (8, (2, 4), "bb", "rr"), (3, (4, 2), "bbrr", "bbrr"), (1, (4, 2), "rrbb", "rrbb")]
