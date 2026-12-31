@@ -58,8 +58,9 @@ const CONTROLS: [i32; 6] = [PREVIOUS, NEXT, CAPTION, ACT, ZOOM, CLOSE];
 /// The height of the bar with the controls, in units of 1/96 inch.
 const BAR: i32 = 46;
 
-/// Pictures that need more memory than this aren't shown pixel by pixel.
-const LARGEST: usize = 1 << 29;
+/// Pictures that need more memory than this aren't shown pixel by pixel, only enlarged. That is as
+/// much as two screens with 8K.
+const LARGEST: usize = 1 << 28;
 
 struct Gallery<'a> {
     window: HWND,
@@ -334,16 +335,22 @@ impl Gallery<'_> {
         self.zoom.set(None);
         *self.real.borrow_mut() = None;
         self.pictures.borrow_mut().retain(|other, _| other.abs_diff(index) <= 1);
-        for index in [index, index + 1, index.wrapping_sub(1)] {
-            if index < self.items.len()
-                && !self.pictures.borrow().contains_key(&index)
-                && self.under_way.borrow_mut().insert(index)
-            {
-                self.decode(index, false);
-            }
-        }
+        self.prepare();
         self.describe();
         self.redraw();
+    }
+
+    /// Gets the picture that is shown, and once it is there, the ones beside it, which are probably
+    /// next. One after the other, because the first is what someone is waiting for.
+    fn prepare(&self) {
+        let index = self.at.get();
+        let order = [index, index + 1, index.wrapping_sub(1)].into_iter().filter(|index| *index < self.items.len());
+        let missing = order.into_iter().find(|index| !self.pictures.borrow().contains_key(index));
+        if let Some(missing) = missing
+            && self.under_way.borrow_mut().insert(missing)
+        {
+            self.decode(missing, false);
+        }
     }
 
     /// Loads and decodes a picture on another thread, for as long as it may be wanted.
@@ -375,17 +382,16 @@ impl Gallery<'_> {
             let canvas = picture.and_then(|picture| Canvas::new(&picture).ok_or_else(no_memory));
             if is_real {
                 if is_current && self.zoom.get().is_some() {
-                    // If it can't be shown, the smaller one stays.
-                    *self.real.borrow_mut() = canvas.ok();
+                    // If it can't be shown or is too large, the smaller one stays.
+                    *self.real.borrow_mut() = canvas.ok().filter(|canvas| canvas.size == canvas.full);
                 }
             } else {
                 self.under_way.borrow_mut().remove(&index);
-                match canvas {
-                    // It is wanted again by now.
-                    Err(Error::Cancelled) if index.abs_diff(self.at.get()) <= 1 => self.go(self.at.get()),
-                    Err(Error::Cancelled) => {}
-                    canvas => _ = self.pictures.borrow_mut().insert(index, canvas),
+                // One that isn't wanted any more doesn't count, but it may be wanted again by now.
+                if !matches!(canvas, Err(Error::Cancelled)) && index.abs_diff(self.at.get()) <= 1 {
+                    self.pictures.borrow_mut().insert(index, canvas);
                 }
+                self.prepare();
             }
             if is_current {
                 self.describe();

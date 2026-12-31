@@ -123,8 +123,9 @@ impl Row {
 /// What takes too long for the window to wait. One is done after the other.
 enum Job {
     Add(browse::Wish),
-    /// Single wallpapers, and what has been loaded already.
-    Pick(Choice, Arc<Contents>),
+    /// Single wallpapers, what has been loaded already, and the window for browsing that they come
+    /// from.
+    Pick(Choice, Arc<Contents>, isize),
     Refresh(Collection),
     Move(PathBuf),
 }
@@ -140,8 +141,9 @@ enum Update {
         news: bool,
         /// The link that has been added, if that was it.
         added: Option<String>,
-        /// Whether single wallpapers have been added, if that was it.
-        picked: Option<bool>,
+        /// The window from which single wallpapers were to be added, and whether they have been, if
+        /// that was it.
+        picked: Option<(isize, bool)>,
     },
 }
 
@@ -212,7 +214,7 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
     for job in queue {
         let name = match &job {
             Job::Add((link, _)) => Source::parse(link).map_or(link.clone(), |source| source.name()),
-            Job::Pick(choice, _) => choice.source.name(),
+            Job::Pick(choice, ..) => choice.source.name(),
             Job::Refresh(collection) => collection.name(),
             Job::Move(folder) => folder.display().to_string(),
         };
@@ -230,7 +232,8 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
             let text = format!("{name}: {}", text::report(&report, app.settings().limit_mb));
             if report.error.is_some() { Err(Error::new(text)) } else { Ok(text) }
         };
-        let (mut added, mut picked) = (None, matches!(job, Job::Pick(..)).then_some(false));
+        let mut added = None;
+        let mut picked = if let Job::Pick(_, _, window) = job { Some((window, false)) } else { None };
         let result = if cancel.load(Ordering::Relaxed) {
             Err(Error::Cancelled)
         } else {
@@ -241,11 +244,11 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
                     added = result.is_ok().then_some(link);
                     result.and_then(|(_, result)| report(result))
                 }
-                Job::Pick(choice, contents) => {
+                Job::Pick(choice, contents, window) => {
                     let known = |image: &RemoteImage| contents.find(&image.sha);
                     app.add_choice(&choice, &known, &on_event, cancel).and_then(|result| {
                         news.set(true);
-                        picked = Some(result.error.is_none());
+                        picked = Some((window, result.error.is_none()));
                         if result.error.is_some() { Err(Error::new(result.text())) } else { Ok(result.text()) }
                     })
                 }
@@ -638,7 +641,8 @@ impl Main {
         match (id, code) {
             (ADD, BN_CLICKED) => {
                 let last_link = self.last_link.borrow().clone();
-                let begin = |choice, contents| self.begin(Job::Pick(choice, contents));
+                let window = || self.browser.get().map_or(0, |window| window.0 as isize);
+                let begin = |choice, contents| self.begin(Job::Pick(choice, contents, window()));
                 if let Some(wish) = browse::browse(self.window, app, &last_link, &self.browser, &begin, &self.cancel) {
                     *self.last_link.borrow_mut() = wish.0.clone();
                     self.begin(Job::Add(wish));
@@ -887,7 +891,10 @@ impl Main {
                     }
                     self.set_busy();
                     self.reload();
-                    if let (Some(worked), Some(browser)) = (picked, self.browser.get()) {
+                    // That window may have been closed since, and another one opened.
+                    if let (Some((window, worked)), Some(browser)) = (picked, self.browser.get())
+                        && window == browser.0 as isize
+                    {
                         send(browser, browse::PICKED, usize::from(worked), 0);
                     }
                     if news {
