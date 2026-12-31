@@ -236,17 +236,21 @@ impl<'a> GitHub<'a> {
     fn get(&self, address: &str) -> Result<Response> {
         let is_good = !self.key_refused.load(Ordering::Relaxed);
         let key = if self.token.is_none() && is_good { self.key() } else { None };
-        if key.is_some() {
-            let response = self.send("GET", address, key.as_deref(), &[])?;
-            match response.status {
-                401 => self.key_refused.store(true, Ordering::Relaxed),
-                // Some organizations don't accept every kind of key, even for what everyone can read,
-                // and where the files are, a key that isn't good any more leads to a 404.
-                403 | 404 => {}
-                _ => return Ok(response),
-            }
+        let send = |key: Option<&str>| self.send("GET", address, key, &[]);
+        if key.is_none() {
+            return send(self.token.as_deref());
         }
-        self.send("GET", address, self.token.as_deref(), &[])
+        let response = send(key.as_deref())?;
+        match response.status {
+            401 => {
+                self.key_refused.store(true, Ordering::Relaxed);
+                send(None)
+            }
+            // Some organizations don't accept every kind of key, even for what everyone can read, and
+            // where the files are, a key that isn't good any more leads to a 404.
+            403 | 404 => Ok(send(None).ok().filter(|other| other.status == 200).unwrap_or(response)),
+            _ => Ok(response),
+        }
     }
 
     /// Sends a request and follows it to wherever GitHub sends it, for example because a repository
@@ -657,6 +661,21 @@ mod tests {
             http.reply_once(TREE, 403, &[], r#"{ "message": "octo forbids access via a fine-grained key" }"#);
             github.list_images(&walls()).unwrap();
             assert_eq!((sent(), http.requests.lock().unwrap().drain(..).count()), (1, 2), "elsewhere it is good");
+        }
+    }
+
+    #[test]
+    fn what_github_says_to_the_key_counts_unless_there_is_more_without_it() {
+        let http = FakeHttp::default();
+        let github = github(&http);
+        github.set_key(Some("key".into()));
+        let used_up = [("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "0")];
+        for status in [403, 404] {
+            http.reply_once(TREE, status, &[], "{}");
+            http.reply_once(TREE, 403, &used_up, "");
+            let error = github.list_images(&walls()).unwrap_err().to_string();
+            let expected = if status == 404 { "wasn't found" } else { "HTTP 403" };
+            assert!(error.contains(expected), "not that a limit is used up: {error}");
         }
     }
 

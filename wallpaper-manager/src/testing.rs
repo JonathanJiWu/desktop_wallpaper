@@ -159,6 +159,8 @@ pub struct OwnRepo {
     pub rival: Option<(String, Vec<u8>)>,
     /// Listings of everything are cut off.
     pub is_huge: bool,
+    /// There is a second branch, called master, that always has the same.
+    pub has_master: bool,
 }
 
 impl OwnRepo {
@@ -217,7 +219,8 @@ impl OwnRepo {
                 };
                 // Folders go by the commit and their path.
                 let (commit, folder) = reference.split_once(':').unwrap_or((&reference, ""));
-                let commit = if ["HEAD", "main"].contains(&commit) { head? } else { commit.into() };
+                let is_branch = ["HEAD", "main"].contains(&commit) || (self.has_master && commit == "master");
+                let commit = if is_branch { head? } else { commit.into() };
                 let (mut tree, mut folders) = (Vec::new(), Vec::new());
                 for (path, id) in self.commits.get(&commit)? {
                     let Some(path) = path.strip_prefix(folder) else { continue };

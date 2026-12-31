@@ -25,6 +25,8 @@ pub struct Upload<'a> {
     wait: Wait<'a>,
     key: String,
     branch: String,
+    /// The branch that is meant if none is named.
+    default_branch: String,
     /// The latest commit that is known. None if the repository is still empty.
     latest: Option<String>,
     /// Where the images are, including the new ones, by the ids of their contents.
@@ -75,6 +77,7 @@ impl<'a> GitHub<'a> {
             wait,
             key,
             branch: String::new(),
+            default_branch: String::new(),
             latest: None,
             known: HashMap::new(),
             taken: HashSet::new(),
@@ -90,7 +93,8 @@ impl<'a> GitHub<'a> {
         if about.archived {
             return Err(Error::new(format!("{} is archived, so nothing can be added to it.", source.name())));
         }
-        upload.branch = source.branch.clone().unwrap_or(about.default_branch);
+        upload.branch = source.branch.clone().unwrap_or(about.default_branch.clone());
+        upload.default_branch = about.default_branch;
         if let Some(latest) = upload.ask_for_latest()? {
             upload.learn(latest)?;
         }
@@ -101,6 +105,11 @@ impl<'a> GitHub<'a> {
 impl Upload<'_> {
     pub fn is_empty(&self) -> bool {
         self.latest.is_none()
+    }
+
+    /// Whether the files go to the branch from which a collection comes.
+    pub fn is_branch_of(&self, source: &Source) -> bool {
+        source.branch.as_ref().unwrap_or(&self.default_branch) == &self.branch
     }
 
     /// Where the repository has the image with this id, or will have it.

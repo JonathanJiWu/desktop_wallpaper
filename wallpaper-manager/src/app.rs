@@ -176,7 +176,11 @@ impl App<'_> {
             cancel,
         }
         .run(listing)?;
-        self.leave_no_doubles(collection, source);
+        // If the refresh has to choose, it may choose others next time, and then this would be the only
+        // copy.
+        if report.left_out == 0 {
+            self.leave_no_doubles(collection, source);
+        }
         if waiting.load(Ordering::Relaxed) {
             self.fill_gaps();
         }
@@ -264,6 +268,17 @@ impl App<'_> {
         // destroy them.
         if fs::canonicalize(folder).ok() == fs::canonicalize(&old).ok() {
             return self.change_settings(|settings| settings.folder = Some(folder.into()));
+        }
+        // Whatever is there already is the user's. It must neither be replaced nor go along if everything
+        // has to go back.
+        let is_in_the_way = |collection: &&Collection| {
+            let there = folder.join(&collection.dir);
+            old.join(&collection.dir).exists()
+                && fs::read_dir(&there).map_or(there.exists(), |mut entries| entries.next().is_some())
+        };
+        if let Some(Collection { dir, .. }) = settings.collections.iter().find(is_in_the_way) {
+            let folder = folder.display();
+            return Err(Error::new(format!("There is a \"{dir}\" in {folder} already. Choose another folder.")));
         }
         for (index, collection) in settings.collections.iter().enumerate() {
             let go_on = if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
@@ -713,6 +728,44 @@ mod tests {
         let collection = world.app().find("octo/walls").unwrap();
         assert_eq!(world.app().refresh(&collection, &|_| {}, &NO).unwrap().downloaded, 3);
         assert_eq!(world.app().find("octo/walls").unwrap().total, 5);
+    }
+
+    #[test]
+    fn a_folder_of_the_user_is_not_mixed_with_a_collection_of_the_same_name() {
+        let world = World::new();
+        world.add("octo/walls", 2);
+        world.add("cat/pics", 1);
+        let (app, before) = (world.app(), world.dir.files());
+        let settings = app.settings();
+        let pictures = world.dir.path().join("Pictures");
+        let same = pictures.join(&settings.collections[1].dir);
+        std::fs::create_dir_all(&same).unwrap();
+        std::fs::write(same.join("holiday.png"), "mine").unwrap();
+        let error = app.set_folder(&pictures, &NO).unwrap_err().to_string();
+        assert!(error.contains("cat__pics") && error.contains("Choose another folder"), "{error}");
+        assert_eq!(std::fs::read(same.join("holiday.png")).unwrap(), b"mine");
+        std::fs::remove_dir_all(&pictures).unwrap();
+        assert_eq!((world.dir.files(), app.settings()), (before, settings), "nothing has been moved");
+
+        // One that is empty is no obstacle.
+        std::fs::create_dir_all(&same).unwrap();
+        app.set_folder(&pictures, &NO).unwrap();
+        assert_eq!(std::fs::read_dir(same).unwrap().count(), 3, "a picture, the manifest and the lock");
+    }
+
+    #[test]
+    fn everything_is_back_in_its_place_if_moving_does_not_work_out() {
+        let world = World::new();
+        world.add("octo/walls", 2);
+        world.add("cat/pics", 1);
+        let (app, before) = (world.app(), world.dir.files());
+        let settings = app.settings();
+        let busy = app.folder(&settings).join(&settings.collections[1].dir).join(".lock");
+        let busy = files::try_lock(&busy).unwrap();
+        let elsewhere = world.dir.path().join("elsewhere");
+        assert!(app.set_folder(&elsewhere, &NO).unwrap_err().to_string().contains("already being updated"));
+        drop(busy);
+        assert_eq!((world.dir.files(), app.settings()), (before, settings));
     }
 
     #[test]

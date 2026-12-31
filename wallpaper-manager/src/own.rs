@@ -12,6 +12,7 @@ use crate::hash::git_id;
 use crate::source::Source;
 use crate::store::{Collection, Destination, MY_WALLPAPERS, Settings};
 use crate::sync::{self, Arrival, Event};
+use crate::upload::Upload;
 use crate::{Error, Result, text, url};
 
 /// Wallpapers that someone has picked in a repository, and where they should go.
@@ -134,8 +135,7 @@ impl App<'_> {
                     uploaded.clear();
                 }
                 if !batch.is_empty() {
-                    let path_of = |id: &str| upload.as_ref()?.path_of(id).map(String::from);
-                    self.receive(repository.as_ref(), std::mem::take(&mut batch), &path_of, added)?;
+                    self.receive(repository.as_ref().zip(upload.as_ref()), std::mem::take(&mut batch), added)?;
                 }
                 added.arrived.append(&mut loaded);
                 size = 0;
@@ -172,24 +172,21 @@ impl App<'_> {
         unreachable!("the last attempt returns")
     }
 
-    /// Puts files where they belong on this PC: into the collection of the user's repository, if a
-    /// refresh will expect and keep them there, or else among the wallpapers that are only on this PC.
-    /// `path_of` says where the repository has the content with an id.
-    fn receive(
-        &self,
-        repository: Option<&Source>,
-        files: Vec<Arrival>,
-        path_of: &dyn Fn(&str) -> Option<String>,
-        added: &mut Added,
-    ) -> Result<()> {
+    /// Puts files where they belong on this PC: into the collection of the user's repository, if they
+    /// have been added to that and a refresh will expect and keep them there, or else among the
+    /// wallpapers that are only on this PC.
+    fn receive(&self, repository: Option<(&Source, &Upload)>, files: Vec<Arrival>, added: &mut Added) -> Result<()> {
         let settings = self.store.load()?.0;
         let bytes = files.iter().map(|file| file.content.len() as u64).sum();
-        let place = repository.and_then(|repository| collection_of(&settings, repository));
-        let place = place.filter(|(collection, _)| self.has_room(&settings, collection, bytes));
+        let place = repository.and_then(|(repository, upload)| {
+            let mut places = collections_of(&settings, repository).filter(|(_, source)| upload.is_branch_of(source));
+            let (collection, source) = places.next()?;
+            self.has_room(&settings, collection, bytes).then_some((collection, source, upload))
+        });
         let (mut expected, mut others) = (Vec::new(), Vec::new());
         for Arrival { name, content } in files {
-            let path = place.and_then(|(_, source)| Some(source.within(&path_of(&git_id(&content))?)?.to_string()));
-            match path {
+            let path = place.and_then(|(_, source, upload)| source.within(upload.path_of(&git_id(&content))?));
+            match path.map(String::from) {
                 Some(name) => expected.push(Arrival { name, content }),
                 None => others.push(Arrival { name, content }),
             }
@@ -197,7 +194,7 @@ impl App<'_> {
         let put = |collection: &Collection, files: &[Arrival]| {
             sync::put(&self.folder(&settings).join(&collection.dir), files)
         };
-        if let (Some((collection, _)), false) = (place, expected.is_empty()) {
+        if let (Some((collection, ..)), false) = (place, expected.is_empty()) {
             let count = put(collection, &expected)?;
             added.note("this PC", count);
             // GitHub has them, too, which the next refresh would find out anyway.
@@ -257,7 +254,8 @@ impl App<'_> {
     pub fn own_ids(&self) -> HashSet<String> {
         let settings = self.settings();
         let mine = settings.collections.iter().filter(|collection| collection.source.is_none());
-        let repository = settings.repository.as_ref().and_then(|repository| collection_of(&settings, repository));
+        let repository =
+            settings.repository.as_ref().and_then(|repository| collections_of(&settings, repository).next());
         mine.chain(repository.map(|(collection, _)| collection))
             .flat_map(|collection| sync::ids(&self.folder(&settings).join(&collection.dir)))
             .collect()
@@ -359,10 +357,13 @@ fn clean_key(key: &str) -> Result<&str> {
     Ok(key)
 }
 
-/// The collection on this PC that has what is in a repository, if there is one.
-fn collection_of<'s>(settings: &'s Settings, repository: &Source) -> Option<(&'s Collection, &'s Source)> {
+/// The collections on this PC that have what is in a repository.
+fn collections_of<'s>(
+    settings: &'s Settings,
+    repository: &Source,
+) -> impl Iterator<Item = (&'s Collection, &'s Source)> {
     let with_source = settings.collections.iter().filter_map(|other| Some((other, other.source.as_ref()?)));
-    with_source.into_iter().find(|(_, source)| source.covers(repository))
+    with_source.filter(|(_, source)| source.covers(repository))
 }
 
 /// What the history of the user's repository says about it.
@@ -797,15 +798,47 @@ mod tests {
         world.app().set_limit(Some(1)).unwrap();
         world.app().add("me/walls", None, &|_| {}, &AtomicBool::new(false)).unwrap();
         assert!(on_pc(&world)[0].1.len() < 15);
-        let added = pick(&world, &[1, 2, 3, 4, 5], Destination::Both);
-        assert_eq!(added.text(), "Added 5 wallpapers to me/walls on GitHub and to My wallpapers.");
-        let own = |world: &World| {
-            let all = on_pc(world).into_iter().flat_map(|(_, images)| images);
-            all.filter(|image| image.starts_with("octo-art")).count()
+        world.http.forget();
+        world.publish("octo/art", 40);
+        let added = pick(&world, &(0..40).collect::<Vec<_>>(), Destination::Both);
+        assert_eq!(added.text(), "Added 40 wallpapers to me/walls on GitHub and to My wallpapers.");
+        let own = || {
+            let all = on_pc(&world).into_iter().flat_map(|(_, images)| images);
+            all.filter(|image| image.starts_with("octo-art")).collect::<HashSet<_>>().len()
         };
-        let collection = world.app().find("me/walls").unwrap();
-        world.app().refresh(&collection, &|_| {}, &AtomicBool::new(false)).unwrap();
-        assert_eq!(own(&world), 5, "each of them once, wherever it is: {:?}", on_pc(&world));
+        // Which of the wallpapers a refresh chooses changes while the repository grows.
+        for round in 0..4 {
+            let collection = world.app().find("me/walls").unwrap();
+            world.app().refresh(&collection, &|_| {}, &AtomicBool::new(false)).unwrap();
+            assert_eq!(own(), 40, "round {round}: {:?}", on_pc(&world));
+            let mut upload_more = Vec::new();
+            for n in 0..20 {
+                upload_more.push((format!("more-{round}-{n}.png"), image(1000 + round * 20 + n, 100_000)));
+            }
+            let (app, source) = (world.app(), Source::parse("me/walls").unwrap());
+            let never = |_| Err(Error::Cancelled);
+            let mut upload = app.github.upload(&source, &never).unwrap();
+            for (name, content) in &upload_more {
+                upload.add(name, content, "").unwrap();
+            }
+            upload.commit("More").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_collection_of_another_branch_is_not_the_users_repository() {
+        for (link, place) in [
+            ("https://github.com/me/walls/tree/master", "to My wallpapers"),
+            ("https://github.com/me/walls/tree/main", "to this PC"),
+            ("me/walls", "to this PC"),
+        ] {
+            let world = connected(&[("old.png", &image(1, 900))]);
+            // There is a branch called master, too, with the same files at first.
+            world.http.own.lock().unwrap().as_mut().unwrap().has_master = true;
+            world.app().add(link, None, &|_| {}, &AtomicBool::new(false)).unwrap();
+            let added = pick(&world, &[1], Destination::Both);
+            assert_eq!(added.text(), format!("Added 1 wallpaper to me/walls on GitHub and {place}."), "{link}");
+        }
     }
 
     #[test]
