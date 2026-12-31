@@ -82,6 +82,9 @@ struct Queue {
     number: u32,
     work: Mutex<Work>,
     changed: Condvar,
+    /// Held while a picture is decoded. That can take a lot of memory, so there are never more than two
+    /// at a time, while the others are being loaded.
+    decoding: [Mutex<()>; 2],
 }
 
 #[derive(Default)]
@@ -119,9 +122,9 @@ impl Queue {
     /// Creates a queue with its own workers.
     fn start(number: u32, workers: usize, deliver: &Deliver) -> Arc<Queue> {
         let queue = Arc::new(Queue { number, ..Queue::default() });
-        for _ in 0..workers {
+        for worker in 0..workers {
             let (queue, deliver) = (queue.clone(), deliver.clone());
-            thread::spawn(move || work(&queue, &*deliver));
+            thread::spawn(move || work(&queue, &queue.decoding[worker % 2], &*deliver));
         }
         queue
     }
@@ -299,7 +302,7 @@ impl Thumbnails {
     }
 }
 
-fn work(queue: &Queue, deliver: &dyn Fn(Thumbnail)) {
+fn work(queue: &Queue, decoding: &Mutex<()>, deliver: &dyn Fn(Thumbnail)) {
     let _com = Com::new();
     let Ok(decoder) = Decoder::new() else { return };
     loop {
@@ -316,7 +319,10 @@ fn work(queue: &Queue, deliver: &dyn Fn(Thumbnail)) {
         work.under_way.insert(request.name.clone());
         drop(work);
         let Request { name, read, size, ground } = request;
-        let pixels = read().and_then(|content| make_small(&decoder, &content, size, ground));
+        let pixels = read().and_then(|content| {
+            let _turn = decoding.lock().unwrap();
+            make_small(&decoder, &content, size, ground)
+        });
         deliver(Thumbnail { name, size, pixels, origin: queue.number });
     }
 }

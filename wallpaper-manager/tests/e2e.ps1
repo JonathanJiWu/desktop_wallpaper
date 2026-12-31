@@ -468,11 +468,11 @@ try {
     [Ui]::Press($window, $ids.Collections, $keys.End)
     Wait-Until { [Ui]::Text($window, $ids.WallpapersHeading) -like '*octo/webp*' } | Out-Null
     [Ui]::Click($window, $ids.Remove)
-    $asked = Wait-Until { [Ui]::Dialog('Wallpaper Manager') -ne 0 }
+    $question = Wait-Until { [Ui]::Dialog('Wallpaper Manager') -ne 0 }
     $kept = (Status).collections -eq 3
     [Ui]::Click([Ui]::Dialog('Wallpaper Manager'), $ids.Yes)
     $gone = Wait-Until { (Status).collections -eq 2 -and -not (Test-Path "$data\Wallpapers\octo__webp") }
-    Check 'Window: Remove asks, then deletes the wallpapers' ($asked -and $kept -and $gone) "asked: $asked, kept until then: $kept, gone: $gone"
+    Check 'Window: Remove asks, then deletes the wallpapers' ($question -and $kept -and $gone) "asked: $question, kept until then: $kept, gone: $gone"
     Enter-Window $window
     [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
     Start-Sleep -Milliseconds 300
