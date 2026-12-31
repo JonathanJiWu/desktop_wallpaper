@@ -35,9 +35,11 @@ const NEWS: u32 = WM_APP + 2;
 /// Thumbnails are missing.
 const LOAD_THUMBNAILS: u32 = WM_APP + 3;
 /// The wallpapers that were chosen first have been added, or not if wparam is 0.
-pub const PICKED: u32 = WM_APP + 4;
-/// There is something to say. lparam points to a `String`.
+const PICKED: u32 = WM_APP + 4;
+/// The main window has something to say.
 const SAY: u32 = WM_APP + 5;
+/// The main window has begun to download or add something, or is done with everything.
+const BUSY: u32 = WM_APP + 6;
 
 /// The timer that runs while something else may follow, and its milliseconds: after a selection, and
 /// while someone types. Half a name can be that of another repository, and GitHub answers only so
@@ -91,8 +93,53 @@ enum News {
 /// The link or name of a repository that is to be added, and what it has if that is known.
 pub type Wish = (String, Option<Listing>);
 
+/// How the main window reaches this one while it is open.
+#[derive(Default)]
+pub struct Contact {
+    window: Cell<Option<HWND>>,
+    said: RefCell<String>,
+    is_busy: Cell<bool>,
+}
+
+impl Contact {
+    /// A number that stands for the window that is open.
+    pub fn number(&self) -> isize {
+        self.window.get().map_or(0, |window| window.0 as isize)
+    }
+
+    /// Tells the window whether there is something that could be stopped.
+    pub fn set_busy(&self, on: bool) {
+        self.is_busy.set(on);
+        if let Some(window) = self.window.get() {
+            send(window, BUSY, 0, 0);
+        }
+    }
+
+    /// Lets the window say something about that.
+    pub fn say(&self, text: &str) {
+        *self.said.borrow_mut() = text.into();
+        if let Some(window) = self.window.get() {
+            send(window, SAY, 0, 0);
+        }
+    }
+
+    /// Tells the window with this number that the wallpapers that were chosen first have been added,
+    /// or not. It may have been closed since, and another one opened.
+    pub fn picked(&self, number: isize, worked: bool) {
+        if let Some(window) = self.window.get().filter(|window| window.0 as isize == number) {
+            send(window, PICKED, usize::from(worked), 0);
+        }
+    }
+
+    /// The window that messages belong to: this one, or else the other.
+    pub fn window_or(&self, other: HWND) -> HWND {
+        self.window.get().unwrap_or(other)
+    }
+}
+
 struct Browser<'a> {
     app: &'static App<'static>,
+    contact: &'a Contact,
     window: HWND,
     dpi: Cell<u32>,
     fonts: RefCell<Fonts>,
@@ -140,12 +187,11 @@ struct Browser<'a> {
 
 /// Lets the user browse. Single wallpapers are added meanwhile, by way of `begin` and until it is
 /// time to `stop`. Returns the repository that is to be added as a whole, if that is how it ends.
-/// The window can be found in `open` while it is there.
 pub fn browse(
     owner: HWND,
     app: &'static App<'static>,
     link: &str,
-    open: &Cell<Option<HWND>>,
+    contact: &Contact,
     begin: &dyn Fn(Choice, Arc<Contents>),
     stop: &AtomicBool,
 ) -> Option<Wish> {
@@ -164,6 +210,7 @@ pub fn browse(
     let dpi = unsafe { GetDpiForWindow(owner) };
     let browser = Browser {
         app,
+        contact,
         window,
         dpi: Cell::new(dpi),
         fonts: RefCell::new(Fonts::new(dpi)),
@@ -208,9 +255,10 @@ pub fn browse(
     browser.look_at_repository();
     browser.look();
     browser.show_preview();
-    open.set(Some(window));
+    browser.show_stop();
+    contact.window.set(Some(window));
     ui::run_dialog(window, owner, browser.item(LINK), &browser.done, |message| browser.take_key(message));
-    open.set(None);
+    contact.window.set(None);
     browser.turn.fetch_add(1, Ordering::Relaxed);
     browser.wish.take()
 }
@@ -225,10 +273,10 @@ impl Handler for Browser<'_> {
             LOAD_THUMBNAILS => self.load_thumbnails(),
             PICKED => self.finish_choice(wparam.0 != 0),
             SAY => {
-                // SAFETY: that is how `say` sends it.
-                *self.said.borrow_mut() = Some(unsafe { (*(lparam.0 as *const String)).clone() });
+                *self.said.borrow_mut() = Some(self.contact.said.borrow().clone());
                 self.show_status();
             }
+            BUSY => self.show_stop(),
             WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
                 self.layout();
                 if !self.sizing.get() {
@@ -696,7 +744,7 @@ impl Browser<'_> {
                 thread::spawn(move || tell(News::Preview(link, app.preview(&source))));
             }
         }
-        if self.under_way.borrow().is_empty() {
+        if !self.contact.is_busy.get() {
             *self.said.borrow_mut() = None;
         }
         self.show_preview();
@@ -855,10 +903,13 @@ impl Browser<'_> {
             let style = if id == self.default_button() { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON };
             send(self.item(id), BM_SETSTYLE, style as usize, 1);
         }
-        let stop = if self.under_way.borrow().is_empty() { SW_HIDE } else { SW_SHOWNA };
-        // SAFETY: one of our controls.
-        let _ = unsafe { ShowWindow(self.item(STOP), stop) };
         self.show_status();
+    }
+
+    fn show_stop(&self) {
+        let show = if self.contact.is_busy.get() { SW_SHOWNA } else { SW_HIDE };
+        // SAFETY: one of our controls.
+        let _ = unsafe { ShowWindow(self.item(STOP), show) };
     }
 
     fn show_status(&self) {
@@ -1055,11 +1106,4 @@ impl gallery::Use for Browser<'_> {
     fn act(&self, index: usize, _: HWND) {
         self.toggle(index, false);
     }
-}
-
-/// Lets an open window say something about the wallpapers that are being added.
-pub fn say(window: HWND, text: &str) {
-    let text = text.to_string();
-    // The window belongs to this thread, so it is done with the text when this returns.
-    send(window, SAY, 0, &raw const text as isize);
 }

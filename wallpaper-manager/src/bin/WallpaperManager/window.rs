@@ -99,7 +99,7 @@ struct Main {
     filling: Cell<bool>,
     last_link: RefCell<String>,
     /// The window for browsing, while it is open.
-    browser: Cell<Option<HWND>>,
+    browser: browse::Contact,
 }
 
 #[derive(PartialEq)]
@@ -198,7 +198,7 @@ pub fn run(app: &'static App<'static>) -> Result<()> {
         last_look: Cell::new(None),
         filling: Cell::new(false),
         last_link: RefCell::default(),
-        browser: Cell::new(None),
+        browser: browse::Contact::default(),
     };
     app.sign_in();
     ui::set_handler(window, &main);
@@ -645,8 +645,7 @@ impl Main {
         match (id, code) {
             (ADD, BN_CLICKED) => {
                 let last_link = self.last_link.borrow().clone();
-                let window = || self.browser.get().map_or(0, |window| window.0 as isize);
-                let begin = |choice, contents| self.begin(Job::Pick(choice, contents, window()));
+                let begin = |choice, contents| self.begin(Job::Pick(choice, contents, self.browser.number()));
                 if let Some(wish) = browse::browse(self.window, app, &last_link, &self.browser, &begin, &self.cancel) {
                     *self.last_link.borrow_mut() = wish.0.clone();
                     self.begin(Job::Add(wish));
@@ -864,9 +863,10 @@ impl Main {
     }
 
     fn set_busy(&self) {
-        let show = if self.pending.get() > 0 { SW_SHOWNA } else { SW_HIDE };
+        let is_busy = self.pending.get() > 0;
         // SAFETY: one of our controls.
-        let _ = unsafe { ShowWindow(self.item(STOP), show) };
+        let _ = unsafe { ShowWindow(self.item(STOP), if is_busy { SW_SHOWNA } else { SW_HIDE }) };
+        self.browser.set_busy(is_busy);
     }
 
     fn take_updates(&self) {
@@ -895,11 +895,8 @@ impl Main {
                     }
                     self.set_busy();
                     self.reload();
-                    // That window may have been closed since, and another one opened.
-                    if let (Some((window, worked)), Some(browser)) = (picked, self.browser.get())
-                        && window == browser.0 as isize
-                    {
-                        send(browser, browse::PICKED, usize::from(worked), 0);
+                    if let Some((window, worked)) = picked {
+                        self.browser.picked(window, worked);
                     }
                     if news {
                         self.thumbnails.forget();
@@ -930,12 +927,10 @@ impl Main {
                 self.last_look.set(Some(Instant::now()));
             }
             set_text(self.item(STATUS), &text);
-            if let Some(browser) = self.browser.get() {
-                browse::say(browser, &text);
-            }
+            self.browser.say(&text);
         }
         if let Some(problem) = problem {
-            ui::show_error(Some(self.browser.get().unwrap_or(self.window)), &problem);
+            ui::show_error(Some(self.browser.window_or(self.window)), &problem);
         }
     }
 }

@@ -516,7 +516,8 @@ impl Gallery<'_> {
         };
         enable(PREVIOUS, index > 0);
         enable(NEXT, index + 1 < self.items.len());
-        enable(ZOOM, matches!(self.pictures.borrow().get(&index), Some(Ok(_))));
+        let is_there = matches!(self.pictures.borrow().get(&index), Some(Ok(_)));
+        enable(ZOOM, is_there);
     }
 
     fn redraw(&self) {
