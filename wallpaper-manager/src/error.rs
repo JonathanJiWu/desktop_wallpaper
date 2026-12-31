@@ -5,7 +5,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// What went wrong, worded for the person using the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// GitHub's hourly quota for anonymous requests is used up.
+    /// GitHub has answered enough questions for now. With a key, it answers many more.
     RateLimited {
         minutes: Option<u64>,
     },
@@ -26,7 +26,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::RateLimited { minutes } => {
-                f.write_str("GitHub's hourly limit for anonymous requests is used up. ")?;
+                f.write_str("GitHub's limit for requests is used up for now. ")?;
                 match minutes {
                     Some(1) => f.write_str("Try again in 1 minute."),
                     Some(n) => write!(f, "Try again in {n} minutes."),

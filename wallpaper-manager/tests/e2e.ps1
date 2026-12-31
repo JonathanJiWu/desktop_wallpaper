@@ -31,7 +31,7 @@ $data = "$env:LOCALAPPDATA\WallpaperManager"
 # end the script at the first line of an error message.
 function Try-Wallpaper {
     $ErrorActionPreference = 'Continue'
-    (& wallpaper @args 2>&1 | ForEach-Object { "$_" }) -join ' '
+    ($input | & wallpaper @args 2>&1 | ForEach-Object { "$_" }) -join ' '
 }
 
 function Status { wallpaper status --json | ConvertFrom-Json }
@@ -115,7 +115,7 @@ public static class Desktop {
 
 $pictures = @{
     'red.png' = 'Red'; 'green.jpg' = 'Green'; 'blue.bmp' = 'Blue'
-    'orange.png' = 'Orange'; 'purple.jpg' = 'Purple'; 'small.png' = 'Magenta'
+    'orange.png' = 'Orange'; 'purple.jpg' = 'Purple'; 'small.png' = 'Magenta'; 'yellow.png' = 'Yellow'
 }
 $repositories = Join-Path $Output 'github'
 foreach ($name in 'red.png', 'green.jpg', 'blue.bmp') { New-Picture "$repositories\octo\colors\$name" $pictures[$name] }
@@ -190,7 +190,54 @@ try {
     $colors = 'Orange', 'Purple', 'Magenta'
     $shown = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -eq 3 -and @(Find-Colors $dialog $ids.Previews $colors).Count -eq 3 }
     Check 'Preview: a link shows the wallpapers themselves' $shown "$([Ui]::Text($dialog, $ids.Summary)): $(Find-Colors $dialog $ids.Previews $colors)"
-    Save-Screen "$Output\add-dialog.png"
+    Save-Screen "$Output\browse.png"
+    $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+    $before = [Ui]::Area($dialog)
+    $share = $before[2] * $before[3] / ($screen.WorkingArea.Width * $screen.WorkingArea.Height)
+    Check 'Browse: the window takes most of the screen' ($share -gt 0.75) "$before"
+    Enter-Window $dialog
+    Press-Keys $keys.F11
+    $covers = "$([Ui]::Area($dialog))" -eq "0 0 $($screen.Bounds.Width) $($screen.Bounds.Height)" -and
+        [Ui]::Name([Ui]::At($screen.Bounds.Width / 2, $screen.Bounds.Height - 4)) -like 'WallpaperManagerAdd *'
+    $shown = Wait-Until { @(Find-Colors $dialog $ids.Previews $colors).Count -eq 3 }
+    Save-Screen "$Output\browse-full-screen.png"
+    Press-Keys $keys.Escape
+    $after = [Ui]::Area($dialog)
+    Check 'Browse: F11 makes it cover the screen, Escape ends that' ($covers -and $shown -and "$after" -eq "$before") "$after"
+    [Ui]::Maximize($dialog)
+    Start-Sleep 1
+    $maximized = [Ui]::Area($dialog)
+    foreach ($time in 1..2) { Press-Keys $keys.F11 }
+    $again = [Ui]::Area($dialog)
+    [Ui]::Restore($dialog)
+    Start-Sleep 1
+    $after = [Ui]::Area($dialog)
+    Check 'Browse: F11 twice leaves a maximized window as it was' ("$again" -eq "$maximized" -and "$maximized" -ne "$before" -and "$after" -eq "$before") "$maximized, $again, $after"
+    Wait-Until { @(Find-Colors $dialog $ids.Previews $colors).Count -eq 3 } | Out-Null
+    $spot = Find-Color $dialog $ids.Previews Orange
+    [Ui]::DoubleClick($spot.X, $spot.Y)
+    $gallery = Wait-Window WallpaperManagerGallery
+    $large = Wait-Until { (Find-Color $gallery 0 Orange).Share -gt 0.6 }
+    $caption = [Ui]::Text($gallery, $ids.Caption)
+    Save-Screen "$Output\gallery.png"
+    Check 'Gallery: a double-click shows a picture across the screen' ($large -and $caption -like 'a/b/orange.png  |  1600 x 900  |  * of 3') $caption
+    # Neither a caption nor a button that can't be used is a part of the picture.
+    foreach ($name in 'Caption', 'Onwards') {
+        Press-Keys $keys.End
+        $left, $top, $width, $height = [Ui]::Area($gallery, $ids[$name])
+        [Ui]::Mouse($left + $width / 2, $top + $height / 2, $false)
+        Start-Sleep -Milliseconds 700
+    }
+    Check 'Gallery: clicks beside the picture leave it alone' ([Ui]::Text($gallery, $ids.Zoom) -eq '&Actual size') "$([Ui]::Text($gallery, $ids.Caption)), $([Ui]::Text($gallery, $ids.Zoom))"
+    while ([Ui]::Text($gallery, $ids.Caption) -notlike 'a/b/orange.png*' -and $places++ -lt 3) { Press-Keys $keys.Up }
+    [Ui]::Click($gallery, $ids.Zoom)
+    # The picture is 1600 pixels wide.
+    $expected = if ($screen.Bounds.Width -lt 1600) { 0.9 } else { 0.6 }
+    $zoomed = Wait-Until { (Find-Color $gallery 0 Orange).Share -gt $expected }
+    Press-Keys $keys.Escape
+    $closed = Wait-Until { [Ui]::Window('WallpaperManagerGallery') -eq 0 }
+    Check 'Gallery: it can show the actual size, and Escape closes it' ($zoomed -and $closed -and [Ui]::InFront -like 'WallpaperManagerAdd *') "in front: $([Ui]::InFront)"
+    Check 'Gallery: opening it selects nothing' ([Ui]::Text($dialog, $ids.Said) -like 'Click pictures to select them*') "$([Ui]::Text($dialog, $ids.Said))"
     $loaded = & $asked '/raw/octo/nested/'
     $saved = (Test-Path "$data\Wallpapers\octo__nested") -or (wallpaper list --json | ConvertFrom-Json).Count -ne 1
     Check 'Preview: each of them is loaded once, and nothing is saved' ($loaded -eq 3 -and -not $saved) "$loaded loaded, saved: $saved"
@@ -439,25 +486,122 @@ try {
     [Ui]::Press($window, $ids.Collections, $keys.End)
     Wait-Until { [Ui]::Text($window, $ids.WallpapersHeading) -like '*octo/webp*' } | Out-Null
     [Ui]::Click($window, $ids.Remove)
-    $asked = Wait-Until { [Ui]::Dialog('Wallpaper Manager') -ne 0 }
+    $question = Wait-Until { [Ui]::Dialog('Wallpaper Manager') -ne 0 }
     $kept = (Status).collections -eq 3
     [Ui]::Click([Ui]::Dialog('Wallpaper Manager'), $ids.Yes)
     $gone = Wait-Until { (Status).collections -eq 2 -and -not (Test-Path "$data\Wallpapers\octo__webp") }
-    Check 'Window: Remove asks, then deletes the wallpapers' ($asked -and $kept -and $gone) "asked: $asked, kept until then: $kept, gone: $gone"
-    # Which program shows the image depends on the computer. If there is none, Windows asks.
+    Check 'Window: Remove asks, then deletes the wallpapers' ($question -and $kept -and $gone) "asked: $question, kept until then: $kept, gone: $gone"
+    Enter-Window $window
     [Ui]::Press($window, $ids.Wallpapers, $keys.Home)
     Start-Sleep -Milliseconds 300
-    [Ui]::Click($window, $ids.Preview)
-    $middle = { $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [Ui]::At($area.Width / 2, $area.Height / 2) }
-    $opened = Wait-Until -Seconds 20 { [Ui]::Name((& $middle)) -notlike 'WallpaperManager*' }
-    $responds = [Ui]::Responds($window)
-    Start-Sleep 3
-    Save-Screen "$Output\preview.png"
-    Check 'Window: Preview opens the image and holds up nothing' ($opened -and $responds) "responds: $responds, opened: $([Ui]::Name((& $middle)))"
-    # A program with the picture stays open until the end. It must not be in the way of anything.
-    Get-Process OpenWith -ErrorAction Ignore | Stop-Process -Force
+    [Ui]::Click($window, $ids.View)
+    $gallery = Wait-Window WallpaperManagerGallery
+    $name = { ([Ui]::Text($gallery, $ids.Caption) -split '  \|  ')[0] -split '/' | Select-Object -Last 1 }
+    $first = & $name
+    $shown = Wait-Until { (Find-Color $gallery 0 $pictures[$first]).Share -gt 0.6 }
+    Press-Keys $keys.Right
+    $second = & $name
+    $shown = $shown -and (Wait-Until { (Find-Color $gallery 0 $pictures[$second]).Share -gt 0.6 })
+    Press-Keys $keys.Space
+    $set = Wait-Until { (Current) -eq $second }
+    $caption = [Ui]::Text($gallery, $ids.Caption)
+    # When nobody moves the mouse, only the picture is left.
+    $alone = Wait-Until { -not [Ui]::IsVisible($gallery, $ids.Act) }
+    Save-Screen "$Output\gallery-of-collection.png"
+    Press-Keys $keys.Tab
+    $back = [Ui]::IsVisible($gallery, $ids.Act)
+    Press-Keys $keys.Escape
+    $closed = [Ui]::Window('WallpaperManagerGallery') -eq 0
+    Check 'Window: Full size shows a wallpaper across the screen, and the next one' ($shown -and $first -ne $second) "$first, $second"
+    Check 'Window: from there, it can be set as wallpaper' ($set -and $caption -like '*on the desktop') $caption
+    Check 'Window: the buttons go away after a while, Tab brings them back, Escape closes it' ($alone -and $back -and $closed) "gone: $alone, back: $back, closed: $closed"
 
-    $spoken = foreach ($name in 'Collections', 'Add', 'Refresh', 'Remove', 'Wallpapers', 'Show', 'Preview', 'Toggle', 'Next', 'Interval', 'Mode', 'Startup') {
+    # Single wallpapers, picked while browsing. The first ones are only for this PC.
+    $picks = 'Cyan', 'Gold', 'Lime', 'Magenta'
+    foreach ($color in $picks) { New-Picture "$repositories\octo\more\$($color.ToLower()).png" $color }
+    New-Picture "$repositories\me\walls\wallpapers\white.png" White
+    $mine = { ((wallpaper list 'My wallpapers' --json | ConvertFrom-Json).name | Sort-Object) -join ' ' }
+    $said = { [Ui]::Text($dialog, $ids.Said) }
+    $clickOn = { param($Color) $spot = Find-Color $dialog $ids.Previews $Color; [Ui]::Mouse($spot.X, $spot.Y, $false) }
+    [Ui]::Click($window, $ids.Add)
+    $dialog = Wait-Window WallpaperManagerAdd
+    [Ui]::Type($dialog, $ids.Link, 'octo/more')
+    Wait-Until { @(Find-Colors $dialog $ids.Previews $picks).Count -eq 4 } | Out-Null
+    & $clickOn Cyan
+    & $clickOn Gold
+    Start-Sleep -Milliseconds 300
+    $selected = & $said
+    Check 'Browse: a click selects a picture, and both places are the default' ($selected -like '2 selected, *. They go to your repository on GitHub and to this PC.') $selected
+    Press-Keys $keys.Ctrl, $keys.A
+    $all = & $said
+    & $clickOn Lime
+    & $clickOn Magenta
+    Start-Sleep -Milliseconds 300
+    Check 'Browse: Ctrl+A selects all of them, and another click takes one back' ($all -like '4 selected*' -and (& $said) -like '2 selected*') "$all, then $(& $said)"
+    Press-Keys $keys.Alt, $keys.T
+    Press-Keys $keys.Down
+    $where = [Ui]::Text($dialog, $ids.To)
+    Save-Screen "$Output\browse-selected.png"
+    Press-Keys $keys.Enter
+    $done = Wait-Until { (& $said) -eq 'Added 2 wallpapers to My wallpapers.' }
+    Check 'Browse: with the keyboard, they go to this PC only' ($done -and $where -eq 'This PC only' -and (& $mine) -eq 'cyan.png gold.png') "$where`: $(& $said) $(& $mine)"
+    $loads = & $asked '/raw/octo/more/'
+    Check 'Browse: what was shown is not loaded again' ($loads -eq 4) "$loads files loaded"
+
+    # The first one for both places. For that, the program needs to know the repository.
+    [Ui]::Press($dialog, $ids.To, $keys.Home)
+    & $clickOn Lime
+    [Ui]::Click($dialog, $ids.AddChosen)
+    $connect = Wait-Window WallpaperManagerConnect
+    [Ui]::Type($connect, $ids.OwnLink, 'me/walls')
+    [Ui]::Type($connect, $ids.Key, 'wrong')
+    [Ui]::Click($connect, $ids.Ok)
+    $refused = Wait-Until { [Ui]::Text($connect, $ids.Problem) -like "The key doesn't allow *" }
+    Save-Screen "$Output\my-repository.png"
+    Check 'Repository: a key without permission is explained' $refused "$([Ui]::Text($connect, $ids.Problem))"
+    [Ui]::Type($connect, $ids.Key, 'good-key')
+    [Ui]::Click($connect, $ids.Ok)
+    $done = Wait-Until { (& $said) -eq 'Added 1 wallpaper to me/walls/wallpapers on GitHub and to My wallpapers.' }
+    $same = { param($File) (Get-FileHash "$repositories\octo\more\$File").Hash -eq (Get-FileHash "$repositories\me\walls\wallpapers\$File" -ErrorAction Ignore).Hash }
+    Check 'Repository: a wallpaper goes to GitHub and to this PC' ($done -and (& $same lime.png) -and (& $mine) -eq 'cyan.png gold.png lime.png') "$(& $said) $(& $mine)"
+    $message = Select-String '^COMMIT' "$Output\requests.txt" | Select-Object -Last 1 -ExpandProperty Line
+    Check 'Repository: its history says where the wallpaper comes from' ($message -like '*Add lime.png*From octo/more*/octo/more/blob/c0ffee/lime.png*') $message
+    $kept = { @(cmdkey /list) -like '*WallpaperManager:github.com*' }
+    $files = @(Get-ChildItem $data -Filter *.json -Force | Select-String 'good-key').Count
+    Check 'Repository: Windows keeps the key, not a file' ((& $kept) -and $files -eq 0) "$(& $kept)"
+
+    [Ui]::Press($dialog, $ids.To, $keys.End)
+    & $clickOn Magenta
+    [Ui]::Click($dialog, $ids.AddChosen)
+    $done = Wait-Until { (& $said) -eq 'Added 1 wallpaper to me/walls/wallpapers on GitHub.' }
+    Check 'Repository: a wallpaper can go to GitHub only' ($done -and (& $same magenta.png) -and (& $mine) -eq 'cyan.png gold.png lime.png') "$(& $said) $(& $mine)"
+    $names = { foreach ($number in 1..4) { [Ui]::SpokenName($dialog, $ids.Previews, $number) } }
+    $marked = Wait-Until { @((& $names) -like '*.png, already yours').Count -eq 4 }
+    Save-Screen "$Output\browse-own.png"
+    Check 'Browse: wallpapers that one has are marked' $marked ((& $names) -join '; ')
+    [Ui]::Click($dialog, $ids.Cancel)
+    Wait-Until { [Ui]::Window('WallpaperManagerAdd') -eq 0 } | Out-Null
+    $row = [Ui]::Text($window, $ids.RepositoryName)
+    Check 'Window: it shows the repository and My wallpapers' ($row -eq 'me/walls/wallpapers' -and [Ui]::Rows($window, $ids.Collections) -eq 3) "$row, $([Ui]::Text($window, $ids.WallpapersHeading))"
+
+    # The same with the command line
+    $answer = Try-Wallpaper pick https://github.com/octo/nested/blob/main/a/purple.jpg to repository
+    $answer += ' ' + (Try-Wallpaper pick https://github.com/octo/nested/blob/main/a/purple.jpg to both)
+    Check '9. pick adds a single wallpaper' ($answer -eq 'Added 1 wallpaper to me/walls/wallpapers on GitHub. Added 1 wallpaper to My wallpapers.') $answer
+    $answer = Try-Wallpaper repository none
+    $gone = -not (& $kept)
+    $answer += ' ' + (Try-Wallpaper pick https://github.com/octo/more/blob/main/gold.png to repository)
+    Check '9. repository none forgets the repository and the key' ($gone -and $LASTEXITCODE -eq 1 -and $answer -like "*no longer connected*haven't connected*") $answer
+    $answer = 'good-key' | Try-Wallpaper repository me/walls
+    Check '9. repository connects it again' ($LASTEXITCODE -eq 0 -and $answer -like '*settings/personal-access-tokens/new?*Connected. Wallpapers you pick are added to me/walls/wallpapers.' -and (& $kept)) $answer
+    $answer = 'good-key' | Try-Wallpaper repository me/old-walls
+    $answer += ' ' + (Try-Wallpaper pick https://github.com/octo/colors/blob/main/blue.bmp to repository)
+    Check '9. A repository that has another name by now is still found' ($answer -like '*Added 1 wallpaper to me/old-walls/wallpapers on GitHub.' -and
+        (Test-Path "$repositories\me\walls\wallpapers\blue.bmp")) $answer
+    wallpaper remove 'My wallpapers' | Out-Null
+    Wait-Until { [Ui]::Rows($window, $ids.Collections) -eq 2 } | Out-Null
+
+    $spoken = foreach ($name in 'Collections', 'Add', 'Refresh', 'Remove', 'Wallpapers', 'Show', 'View', 'Toggle', 'Next', 'Interval', 'Mode', 'Startup', 'Repository') {
         "$name '$(try { [Ui]::SpokenName($window, $ids[$name]) } catch { Note "$name`: $_" })'"
     }
     Check 'Window: every control has a name for screen readers' (-not ($spoken -like "* ''")) ($spoken -join ', ')
@@ -577,6 +721,7 @@ try {
     $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File "$programs\install.ps1" -Uninstall -Quiet) -join ' '
     $traces = @(Get-Traces | Where-Object { $_ })
     Check 'Uninstalling removes the program and says where the wallpapers are' (-not $traces -and $said -like "*$data*" -and $said -like "*$chosen*") "$traces$said"
+    Check 'Uninstalling leaves no key behind' (-not (& $kept)) "$(& $kept)"
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Quiet
     Check 'Installing again finds the wallpapers and settings' ((Status).collections -eq 2 -and (Status).wallpapers -eq $wallpapers -and (Status).folder -eq $chosen) "$wallpapers wallpapers"
 

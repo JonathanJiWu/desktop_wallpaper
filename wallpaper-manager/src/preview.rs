@@ -43,22 +43,36 @@ impl App<'_> {
         image: &RemoteImage,
         still: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>> {
+        self.load_up_to(LARGEST, source, commit, image, still)
+    }
+
+    pub(crate) fn load_up_to(
+        &self,
+        limit: u64,
+        source: &Source,
+        commit: &str,
+        image: &RemoteImage,
+        still: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
         if !still() {
             return Err(Error::Cancelled);
         }
-        let too_large = || Error::new(format!("{} is too large for a preview.", image.path));
-        if image.size > LARGEST {
+        let too_large = || Error::new(format!("{} is too large.", image.path));
+        if image.size > limit {
             return Err(too_large());
         }
         let Download { size, body } = self.github.open(source, commit, image)?;
         // Images in Git LFS tell only now how large they are.
-        if size > LARGEST {
+        if size > limit {
             return Err(too_large());
         }
-        let (mut content, mut part, mut body) = (Vec::new(), vec![0; 64 << 10], body.take(LARGEST));
+        let (mut content, mut part, mut body) = (Vec::new(), vec![0; 64 << 10], body.take(limit));
         loop {
             match body.read(&mut part).map_err(|error| Error::Offline(error.to_string()))? {
                 // Whatever its name says. Nothing else is given to the decoders of Windows.
+                0 if content.len() as u64 != size => {
+                    return Err(Error::Offline("the connection broke".into()));
+                }
                 0 if !looks_like_image(&content) => return Err(Error::new(format!("{} isn't an image.", image.path))),
                 0 => return Ok(content),
                 _ if !still() => return Err(Error::Cancelled),

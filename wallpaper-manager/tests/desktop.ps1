@@ -31,6 +31,14 @@ function Publish-Results([string] $Title, [string] $File) {
     $failed
 }
 
+# GitHub's machine with Windows 11 opens a terminal with wsl now and then, in front of everything else.
+# So let Windows start something in its place that has no window and ends at once.
+if ($env:GITHUB_ACTIONS) {
+    $wsl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\wsl.exe'
+    New-Item $wsl -Force | New-ItemProperty -Name Debugger -Value systray.exe -Force | Out-Null
+    Get-Process wsl -ErrorAction Ignore | Stop-Process -Force
+}
+
 function New-Picture([string] $Path, [string] $Color, [int] $Width = 1600, [int] $Height = 900) {
     New-Item (Split-Path $Path) -ItemType Directory -Force | Out-Null
     $bitmap = New-Object System.Drawing.Bitmap $Width, $Height
@@ -60,12 +68,20 @@ function Save-Screen([string] $File) { $screen = Get-Screen; $screen.Save($File)
 
 # The numbers of the controls in src/bin/WallpaperManager.
 $ids = @{
-    Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; Preview = 113
-    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Status = 150
-    Link = 201; Results = 204; Summary = 206; About = 207; Previews = 208
-    Ok = 1; Yes = 6
+    Collections = 101; Add = 102; Refresh = 103; Remove = 104; WallpapersHeading = 110; Wallpapers = 111; Show = 112; View = 113
+    Toggle = 122; Next = 124; Interval = 126; NextChange = 127; Mode = 131; Startup = 141; Repository = 146; RepositoryName = 147; Status = 150
+    # The window for browsing
+    Link = 201; Results = 204; Summary = 206; About = 207; Previews = 208; FullScreen = 209; To = 212; AddChosen = 213; Said = 214
+    # One wallpaper across the whole screen
+    Onwards = 301; Caption = 302; Act = 303; Zoom = 304
+    # The user's own repository
+    OwnLink = 402; Key = 404; Problem = 407
+    Ok = 1; Cancel = 2; Yes = 6
 }
-$keys = @{ Enter = 0x0D; Space = 0x20; End = 0x23; Home = 0x24; Up = 0x26; Down = 0x28 }
+$keys = @{
+    Tab = 0x09; Enter = 0x0D; Ctrl = 0x11; Alt = 0x12; Escape = 0x1B; Space = 0x20; End = 0x23; Home = 0x24
+    Up = 0x26; Right = 0x27; Down = 0x28; A = 0x41; T = 0x54; F11 = 0x7A
+}
 
 Add-Type @'
 using System;
@@ -109,6 +125,8 @@ public static class Ui {
     public static string InFront { get { return Name(GetForegroundWindow()); } }
     public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
     public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
+    public static void Maximize(IntPtr window) { ShowWindow(window, 3); }
+    public static void Restore(IntPtr window) { ShowWindow(window, 9); }
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     public static void Move(IntPtr window, int x, int y) { SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, 0x15); }
     // What Windows sends when a person wakes the computer: two messages in quick succession.
@@ -140,11 +158,20 @@ public static class Ui {
         System.Threading.Thread.Sleep(80);
         mouse_event(right ? 16u : 4u, 0, 0, 0, UIntPtr.Zero);
     }
+    public static void DoubleClick(int x, int y) {
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(300);
+        for (int time = 0; time < 2; time++) {
+            mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(80);
+        }
+    }
 
     // A new computer greets its user with a few pages. Until then there is no taskbar.
     public static bool IsNew() { return FindWindow("Shell_OOBEProxy", null) != IntPtr.Zero; }
 
-    // What a screen reader calls a control.
+    // What a screen reader calls a control, or one of the things in it.
     [ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     interface IAccessible {
         [return: MarshalAs(UnmanagedType.IDispatch)] object get_accParent();
@@ -154,11 +181,12 @@ public static class Ui {
     }
     [DllImport("oleacc.dll", PreserveSig = false)]
     static extern void AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid type, [MarshalAs(UnmanagedType.Interface)] out IAccessible control);
-    public static string SpokenName(IntPtr window, int id) {
+    public static string SpokenName(IntPtr window, int id) { return SpokenName(window, id, 0); }
+    public static string SpokenName(IntPtr window, int id, int part) {
         Guid type = typeof(IAccessible).GUID;
         IAccessible control;
         AccessibleObjectFromWindow(GetDlgItem(window, id), 0xFFFFFFFC, ref type, out control);
-        return control.get_accName(0);
+        return control.get_accName(part);
     }
 
     public static void Close(IntPtr window) { PostMessage(window, 0x10, IntPtr.Zero, IntPtr.Zero); }
@@ -169,10 +197,12 @@ public static class Ui {
     public static void Type(IntPtr window, int id, string text) { SendMessage(GetDlgItem(window, id), 0xC, IntPtr.Zero, text); }
     public static void Press(IntPtr window, int id, int key) { PostMessage(GetDlgItem(window, id), 0x100, (IntPtr) key, IntPtr.Zero); }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Place place);
-    // Left, top, width and height of a control on the screen.
+    public static bool IsVisible(IntPtr window, int id) { return IsWindowVisible(GetDlgItem(window, id)); }
+    // Left, top, width and height of a window or, with an id, of a control in it.
+    public static int[] Area(IntPtr window) { return Area(window, 0); }
     public static int[] Area(IntPtr window, int id) {
         Place place;
-        GetWindowRect(GetDlgItem(window, id), out place);
+        GetWindowRect(id == 0 ? window : GetDlgItem(window, id), out place);
         return new int[] { place.Left, place.Top, place.Right - place.Left, place.Bottom - place.Top };
     }
     public static int Rows(IntPtr window, int id) { return (int) SendMessage(GetDlgItem(window, id), 0x1004, IntPtr.Zero, IntPtr.Zero); }
@@ -183,17 +213,93 @@ public static class Ui {
     }
 }
 '@
-# Which of these colors take up some space in a control, each at least a hundredth of it.
-function Find-Colors([IntPtr] $Window, [int] $Control, [string[]] $Colors) {
-    $area = [Ui]::Area($Window, $Control)
-    $picture = Get-Screen (New-Object System.Drawing.Rectangle $area[0], $area[1], $area[2], $area[3])
-    $seen = for ($x = 2; $x -lt $picture.Width; $x += 6) { for ($y = 2; $y -lt $picture.Height; $y += 6) { $picture.GetPixel($x, $y) } }
-    $picture.Dispose()
-    $Colors | Where-Object {
-        $color = [System.Drawing.Color]::FromName($_)
-        $same = $seen | Where-Object { [Math]::Abs($_.R - $color.R) + [Math]::Abs($_.G - $color.G) + [Math]::Abs($_.B - $color.B) -lt 30 }
-        @($same).Count -gt $seen.Count / 100
+# Where a color is in a control or, for 0, in a window: the middle of it on the screen, and how much of
+# the area it takes up.
+function Find-Color([IntPtr] $Window, [int] $Control, [string] $Name) {
+    $color = [System.Drawing.Color]::FromName($Name)
+    $left, $top, $width, $height = [Ui]::Area($Window, $Control)
+    $picture = Get-Screen (New-Object System.Drawing.Rectangle $left, $top, $width, $height)
+    $step = [Math]::Max(5, [int] [Math]::Sqrt($width * $height / 8000))
+    $all = $found = $sumX = $sumY = 0
+    for ($x = 2; $x -lt $width; $x += $step) {
+        for ($y = 2; $y -lt $height; $y += $step) {
+            $all++
+            $pixel = $picture.GetPixel($x, $y)
+            if ([Math]::Abs($pixel.R - $color.R) + [Math]::Abs($pixel.G - $color.G) + [Math]::Abs($pixel.B - $color.B) -lt 30) {
+                $found++; $sumX += $x; $sumY += $y
+            }
+        }
     }
+    $picture.Dispose()
+    $count = [Math]::Max(1, $found)
+    [pscustomobject] @{ Share = $found / $all; X = [int] ($left + $sumX / $count); Y = [int] ($top + $sumY / $count) }
+}
+
+# Which of these colors take up some space, each at least a hundredth of it.
+function Find-Colors([IntPtr] $Window, [int] $Control, [string[]] $Colors) {
+    $Colors | Where-Object { (Find-Color $Window $Control $_).Share -gt 0.01 }
+}
+
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class Display {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Mode {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+        public short SpecVersion, DriverVersion, Size, DriverExtra;
+        public int Fields, X, Y, Orientation, FixedOutput;
+        public short Color, Duplex, YResolution, TTOption, Collate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form;
+        public short LogPixels;
+        public int BitsPerPel, Width, Height, Flags, Frequency, A, B, C, D, E, F, G, H;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int number, ref Mode mode);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref Mode mode, IntPtr window, int flags, IntPtr extra);
+
+    // What a person would do in the settings: turn a monitor by so many quarters, choose its
+    // resolution, and move it to the left or right. Returns 0 if Windows agrees.
+    public static int Set(string device, int width, int height, int quarters, int left) {
+        Mode mode = new Mode();
+        mode.Size = (short) Marshal.SizeOf(typeof(Mode));
+        EnumDisplaySettings(device, -1, ref mode);
+        mode.Width = width; mode.Height = height; mode.Orientation = quarters; mode.X = left; mode.Y = 0;
+        mode.Fields = 0x20 | 0x80 | 0x80000 | 0x100000;
+        return ChangeDisplaySettingsEx(device, ref mode, IntPtr.Zero, 1, IntPtr.Zero);
+    }
+
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(int which, out int paths, out int modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(int which, ref int paths, [In, Out] int[] path, ref int modes, [In, Out] int[] mode, IntPtr topology);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo([In, Out] int[] question);
+    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo([In, Out] int[] change);
+
+    // The same for its scale, in steps from what Windows recommends: 100, 125, 150 %. This isn't
+    // documented, but it is how the settings do it.
+    public static int Scale(string device, int steps) {
+        int paths, modes;
+        GetDisplayConfigBufferSizes(2, out paths, out modes);
+        int[] path = new int[paths * 18], mode = new int[modes * 16];
+        QueryDisplayConfig(2, ref paths, path, ref modes, mode, IntPtr.Zero);
+        for (int i = 0; i < paths * 18; i += 18) {
+            int[] source = new int[21];
+            source[0] = 1; source[1] = 84; source[2] = path[i]; source[3] = path[i + 1]; source[4] = path[i + 2];
+            DisplayConfigGetDeviceInfo(source);
+            char[] name = new char[32];
+            Buffer.BlockCopy(source, 20, name, 0, 64);
+            if (new string(name).Split('\0')[0] != device) continue;
+            return DisplayConfigSetDeviceInfo(new int[] { -4, 24, path[i], path[i + 1], path[i + 2], steps });
+        }
+        return -1;
+    }
+
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+}
+'@
+
+# From left to right. .NET remembers the monitors of the beginning unless it is made to look again.
+function Get-Monitors {
+    [System.Windows.Forms.Screen].GetField('screens', 'NonPublic, Static').SetValue($null, $null)
+    [System.Windows.Forms.Screen]::AllScreens | Sort-Object { $_.Bounds.Left }
 }
 
 function Wait-Window([string] $Class) {
@@ -209,6 +315,13 @@ function Press-Keys([byte[]] $Keys) {
     [array]::Reverse($Keys)
     foreach ($key in $Keys) { [Native.Keyboard]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
     Start-Sleep 2
+}
+
+# Clicks on the title bar of a window, so that the keys are for it.
+function Enter-Window([IntPtr] $Window) {
+    $left, $top, $width, $null = [Ui]::Area($Window)
+    [Ui]::Mouse($left + $width / 3, $top + 12, $false)
+    Start-Sleep -Milliseconds 700 # Two clicks in a row would count as a double-click.
 }
 
 # Clicks through the pages that greet the user of a new computer, as a person would.

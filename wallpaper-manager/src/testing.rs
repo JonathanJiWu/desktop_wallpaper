@@ -1,15 +1,15 @@
 //! Stand-ins for the network and the disk, used by the unit tests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::app::{App, System};
-use crate::github::{GitHub, Http, Response};
+use crate::github::{GitHub, Http, Request, Response};
 use crate::monitor::Monitor;
 use crate::picture::Size;
 use crate::store::{Mode, Store};
@@ -36,12 +36,23 @@ impl Read for BreaksAtTheEnd {
     }
 }
 
+fn answer(status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) -> Reply {
+    let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    Reply::Answer { status, headers, body: body.into() }
+}
+
 /// Serves canned replies and remembers what was requested. Unknown addresses are a 404.
 #[derive(Default)]
 pub struct FakeHttp {
     replies: Mutex<HashMap<String, Vec<Reply>>>,
+    /// Replies that are given only once, and before all others.
+    once: Mutex<HashMap<String, VecDeque<Reply>>>,
+    /// The addresses, after the method if that isn't GET.
     pub requests: Mutex<Vec<String>>,
     pub sent_headers: Mutex<Vec<(String, String)>>,
+    pub sent_bodies: Mutex<Vec<Vec<u8>>>,
+    /// A repository that can be changed.
+    pub own: Mutex<Option<OwnRepo>>,
 }
 
 impl FakeHttp {
@@ -51,22 +62,24 @@ impl FakeHttp {
     }
 
     pub fn reply(&self, address: &str, status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) {
-        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        self.push(address, Reply::Answer { status, headers, body: body.into() });
+        self.push(address, answer(status, headers, body));
     }
 
-    /// Lets the connection break once before the reply that was already prepared.
+    pub fn reply_once(&self, address: &str, status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) {
+        self.push_once(address, answer(status, headers, body));
+    }
+
+    /// Lets the connection break once.
     pub fn break_once(&self, address: &str, start: &[u8]) {
-        self.push_first(address, Reply::Broken(start.into()));
+        self.push_once(address, Reply::Broken(start.into()));
     }
 
-    /// Refuses once before the reply that was already prepared.
     pub fn refuse_once(&self, address: &str) {
-        self.push_first(address, Reply::Answer { status: 404, headers: vec![], body: vec![] });
+        self.reply_once(address, 404, &[], "");
     }
 
-    fn push_first(&self, address: &str, reply: Reply) {
-        self.replies.lock().unwrap().get_mut(address).unwrap().insert(0, reply);
+    fn push_once(&self, address: &str, reply: Reply) {
+        self.once.lock().unwrap().entry(address.into()).or_default().push_back(reply);
     }
 
     pub fn offline(&self, address: &str) {
@@ -75,6 +88,7 @@ impl FakeHttp {
 
     pub fn forget(&self) {
         self.replies.lock().unwrap().clear();
+        self.once.lock().unwrap().clear();
         self.requests.lock().unwrap().clear();
     }
 
@@ -94,14 +108,24 @@ impl FakeHttp {
 }
 
 impl Http for FakeHttp {
-    fn get(&self, address: &str, headers: &[(&str, &str)]) -> Result<Response> {
-        self.requests.lock().unwrap().push(address.into());
+    fn send(&self, request: &Request) -> Result<Response> {
+        let Request { method, address, headers, .. } = request;
+        let address = if *method == "GET" { address.to_string() } else { format!("{method} {address}") };
+        self.requests.lock().unwrap().push(address.clone());
         self.sent_headers.lock().unwrap().extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        self.sent_bodies.lock().unwrap().push(request.body.into());
         let mut replies = self.replies.lock().unwrap();
-        let reply = match replies.get_mut(address) {
-            None => Reply::Answer { status: 404, headers: vec![], body: b"404: Not Found".to_vec() },
-            Some(queue) if queue.len() > 1 => queue.remove(0),
-            Some(queue) => queue[0].clone(),
+        let mut own = self.own.lock().unwrap();
+        let first = self.once.lock().unwrap().get_mut(&address).and_then(VecDeque::pop_front);
+        let reply = match (first, replies.get_mut(&address)) {
+            (Some(reply), _) => reply,
+            (_, Some(queue)) if queue.len() > 1 => queue.remove(0),
+            (_, Some(queue)) => queue[0].clone(),
+            (None, None) => {
+                let answer = own.as_mut().and_then(|own| own.answer(request));
+                let (status, body) = answer.unwrap_or((404, b"404: Not Found".to_vec()));
+                Reply::Answer { status, headers: vec![], body }
+            }
         };
         match reply {
             Reply::Broken(start) => {
@@ -112,6 +136,162 @@ impl Http for FakeHttp {
             Reply::Answer { status, headers, body } => {
                 Ok(Response { status, headers, body: Box::new(Cursor::new(body)) })
             }
+        }
+    }
+}
+
+/// The key that opens it.
+pub const KEY: &str = "good-key";
+
+/// The user's own repository on GitHub. It understands what the app does to add files, and
+/// remembers it.
+#[derive(Default)]
+pub struct OwnRepo {
+    pub name: String,
+    /// What every branch or commit has: the ids of the contents by their paths.
+    pub commits: HashMap<String, BTreeMap<String, String>>,
+    pub contents: HashMap<String, Vec<u8>>,
+    pub messages: Vec<String>,
+    /// The latest commit, unless the repository is empty.
+    pub head: Option<String>,
+    /// Someone else is faster this many times, and adds this file, if there is one.
+    pub races: usize,
+    pub rival: Option<(String, Vec<u8>)>,
+    /// Listings of everything are cut off.
+    pub is_huge: bool,
+    /// There is a second branch, called master, that always has the same.
+    pub has_master: bool,
+}
+
+impl OwnRepo {
+    pub fn new(name: &str, files: &[(&str, &[u8])]) -> Self {
+        let mut repo = OwnRepo { name: name.into(), ..OwnRepo::default() };
+        if !files.is_empty() {
+            let of_file = |(path, body): &(&str, &[u8])| (path.to_string(), repo.keep(body.to_vec()));
+            let tree = files.iter().map(of_file).collect();
+            repo.commit("Begin", tree);
+        }
+        repo
+    }
+
+    fn keep(&mut self, content: Vec<u8>) -> String {
+        let id = sha(&content);
+        self.contents.insert(id.clone(), content);
+        id
+    }
+
+    fn commit(&mut self, message: &str, tree: BTreeMap<String, String>) -> String {
+        self.messages.push(message.into());
+        let id = format!("commit{}", self.messages.len());
+        self.commits.insert(id.clone(), tree);
+        self.head = Some(id.clone());
+        id
+    }
+
+    /// The paths of all files at the latest commit.
+    pub fn files(&self) -> Vec<String> {
+        self.head.iter().flat_map(|head| self.commits[head].keys().cloned()).collect()
+    }
+
+    fn answer(&mut self, request: &Request) -> Option<(u16, Vec<u8>)> {
+        let is_known = request.headers.contains(&("Authorization", &format!("Bearer {KEY}")));
+        let respond = |status: u16, value: Value| Some((status, value.to_string().into_bytes()));
+        let empty = || respond(409, json!({ "message": "Git Repository is empty." }));
+        let given: Value = serde_json::from_slice(request.body).unwrap_or_default();
+        let text = |name: &str| given[name].as_str().unwrap_or_default().to_string();
+        if let Some(path) = request.address.strip_prefix(&format!("raw/{}/", self.name)) {
+            let (commit, path) = path.split_once('/')?;
+            let id = self.commits.get(commit)?.get(&url::decode(path))?;
+            return Some((200, self.contents[id].clone()));
+        }
+        let path = request.address.strip_prefix(&format!("api/repos/{}", self.name))?;
+        if request.method != "GET" && !is_known {
+            return respond(403, json!({ "message": "Resource not accessible by personal access token" }));
+        }
+        let head = self.head.clone();
+        match (request.method, path) {
+            ("GET", "") => respond(200, json!({ "default_branch": "main", "archived": false })),
+            ("GET", _) if head.is_none() => empty(),
+            ("GET", path) if path.starts_with("/git/trees/") => {
+                let (reference, everything) = match path["/git/trees/".len()..].split_once('?') {
+                    Some((reference, _)) => (url::decode(reference), true),
+                    None => (url::decode(&path["/git/trees/".len()..]), false),
+                };
+                // Folders go by the commit and their path.
+                let (commit, folder) = reference.split_once(':').unwrap_or((&reference, ""));
+                let is_branch = ["HEAD", "main"].contains(&commit) || (self.has_master && commit == "master");
+                let commit = if is_branch { head? } else { commit.into() };
+                let (mut tree, mut folders) = (Vec::new(), Vec::new());
+                for (path, id) in self.commits.get(&commit)? {
+                    let Some(path) = path.strip_prefix(folder) else { continue };
+                    match path.split_once('/').filter(|_| !everything) {
+                        None => tree.push(node(path, id, self.contents[id].len())),
+                        Some((name, _)) if folders.contains(&name) => {}
+                        Some((name, _)) => {
+                            folders.push(name);
+                            let id = format!("{commit}:{folder}{name}/");
+                            tree.push(json!({ "path": name, "mode": "040000", "type": "tree", "sha": id }));
+                        }
+                    }
+                }
+                let is_cut = self.is_huge && everything && folder.is_empty();
+                tree.truncate(if is_cut { 1 } else { tree.len() });
+                respond(200, json!({ "sha": commit, "tree": tree, "truncated": is_cut }))
+            }
+            ("GET", "/git/ref/heads/main") => respond(200, json!({ "object": { "sha": head } })),
+            ("GET", path) => {
+                let commit = path.strip_prefix("/git/commits/")?;
+                respond(200, json!({ "tree": { "sha": format!("tree of {commit}") } }))
+            }
+            ("PUT", path) => {
+                let path = url::decode(path.strip_prefix("/contents/")?);
+                assert!(head.is_none(), "only for the very first file");
+                let id = self.keep(crate::base64::decode(&text("content")));
+                self.commit(&text("message"), BTreeMap::from([(path, id)]));
+                respond(201, json!({}))
+            }
+            ("POST", _) if head.is_none() => empty(),
+            ("POST", "/git/blobs") => {
+                let content = text("content");
+                let content =
+                    if given["encoding"] == "base64" { crate::base64::decode(&content) } else { content.into() };
+                respond(201, json!({ "sha": self.keep(content) }))
+            }
+            ("POST", "/git/trees") => {
+                let base = text("base_tree");
+                let mut tree = self.commits.get(base.strip_prefix("tree of ")?)?.clone();
+                for entry in given["tree"].as_array()? {
+                    assert_eq!((&entry["mode"], &entry["type"]), (&json!("100644"), &json!("blob")));
+                    tree.insert(entry["path"].as_str()?.into(), entry["sha"].as_str()?.into());
+                }
+                let id = format!("new tree {}", self.commits.len());
+                self.commits.insert(id.clone(), tree);
+                respond(201, json!({ "sha": id }))
+            }
+            ("POST", "/git/commits") => {
+                let tree = self.commits.get(&text("tree"))?.clone();
+                let id = format!("new commit of {} {}", given["parents"][0].as_str()?, text("tree"));
+                self.commits.insert(id.clone(), tree);
+                self.messages.push(text("message"));
+                respond(201, json!({ "sha": id }))
+            }
+            ("PATCH", "/git/refs/heads/main") => {
+                if self.races > 0 {
+                    self.races -= 1;
+                    let mut tree = self.commits[&head?].clone();
+                    let mine = (format!("race-{}.txt", self.races), format!("race {}", self.races).into_bytes());
+                    let (path, content) = self.rival.take().unwrap_or(mine);
+                    let id = self.keep(content);
+                    tree.insert(path, id);
+                    self.messages.pop();
+                    self.commit("Someone else was faster", tree);
+                    return respond(422, json!({ "message": "Update is not a fast forward" }));
+                }
+                assert!(text("sha").starts_with(&format!("new commit of {} ", head?)), "not on top of the latest");
+                self.head = Some(text("sha"));
+                respond(200, json!({}))
+            }
+            _ => None,
         }
     }
 }
@@ -210,6 +390,7 @@ pub struct FakeSystem {
     pub background: AtomicBool,
     pub startup: AtomicBool,
     pub announcements: AtomicU32,
+    pub key: Mutex<Option<String>>,
 }
 
 impl System for FakeSystem {
@@ -263,6 +444,13 @@ impl System for FakeSystem {
     fn open_window(&self) -> Result<()> {
         Ok(())
     }
+    fn key(&self) -> Option<String> {
+        self.key.lock().unwrap().clone()
+    }
+    fn set_key(&self, key: Option<&str>) -> Result<()> {
+        *self.key.lock().unwrap() = key.map(String::from);
+        Ok(())
+    }
     fn now(&self) -> u64 {
         self.clock.load(Ordering::Relaxed)
     }
@@ -287,12 +475,14 @@ impl World {
 
     /// A fresh `App` each time, as if every call came from a new process.
     pub fn app(&self) -> App<'_> {
-        App {
+        let app = App {
             store: Store::new(self.dir.path().join("settings")),
             github: github(&self.http),
             system: &self.system,
             default_folder: self.dir.path().join("wallpapers"),
-        }
+        };
+        app.sign_in();
+        app
     }
 
     /// Publishes a repository with `count` images named after it.

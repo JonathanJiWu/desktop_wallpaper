@@ -1,6 +1,6 @@
 [package]
 name = "wallpaper-manager"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Tiny Windows 11 wallpaper manager for public GitHub wallpaper repositories"
@@ -17,6 +17,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Imaging",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",

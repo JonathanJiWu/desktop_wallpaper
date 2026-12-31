@@ -85,6 +85,46 @@ impl Source {
         Ok(Source { owner: owner.into(), repo: repo.into(), branch, folder })
     }
 
+    /// Understands the link of a single file. Returns its repository and its path in there.
+    pub fn parse_file(link: &str) -> Option<(Source, String)> {
+        let link = link.trim().trim_matches(['"', '\'', '<', '>']).split(['?', '#']).next()?;
+        let address = link.split_once("://").map_or(link, |(_, rest)| rest);
+        let (host, path) = address.split_once('/')?;
+        let mut parts = path.split('/').filter(|part| !part.is_empty());
+        let (owner, repo) = (parts.next()?, parts.next()?);
+        match host.to_ascii_lowercase().as_str() {
+            "github.com" | "www.github.com" => ["blob", "raw"].contains(&parts.next()?).then_some(())?,
+            "raw.githubusercontent.com" => {}
+            _ => return None,
+        }
+        let parts: Vec<_> = parts.collect();
+        // Sometimes GitHub writes branches like that.
+        let parts = parts.strip_prefix(&["refs", "heads"]).unwrap_or(&parts);
+        let (branch, path) = parts.split_first().filter(|(_, path)| !path.is_empty())?;
+        let source = Source::parse(&format!("https://github.com/{owner}/{repo}/tree/{branch}")).ok()?;
+        Some((source, url::decode(&path.join("/"))))
+    }
+
+    /// Whether whatever is in the other one is in this one, too.
+    pub fn covers(&self, other: &Source) -> bool {
+        let is_same = |ours: &str, theirs: &str| ours.eq_ignore_ascii_case(theirs);
+        let is_same_branch = match (&self.branch, &other.branch) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            // If only one is given, it is probably the default if it is one of the usual ones.
+            (Some(branch), None) | (None, Some(branch)) => ["main", "master"].contains(&branch.as_str()),
+            (None, None) => true,
+        };
+        is_same(&self.owner, &other.owner)
+            && is_same(&self.repo, &other.repo)
+            && is_same_branch
+            && (self.folder == other.folder || self.within(&other.folder).is_some())
+    }
+
+    /// The path of a file or folder from the folder of this source on. None if it isn't in there.
+    pub fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
+        if self.folder.is_empty() { Some(path) } else { path.strip_prefix(&self.folder)?.strip_prefix('/') }
+    }
+
     /// How the collection is called everywhere: `owner/repo`, `owner/repo/folder`,
     /// `owner/repo@branch`. The usual default branches aren't worth mentioning.
     pub fn name(&self) -> String {
@@ -192,6 +232,50 @@ mod tests {
         assert_eq!(source(Some("master"), "a/b").name(), "octo/walls/a/b");
         assert_eq!(source(Some("dev"), "").name(), "octo/walls@dev");
         assert_eq!(source(Some("dev"), "a").name(), "octo/walls@dev/a");
+    }
+
+    #[test]
+    fn links_of_single_files_are_understood() {
+        for (link, branch, path) in [
+            ("https://github.com/octo/walls/blob/main/nature/misty%20sea.png", Some("main"), "nature/misty sea.png"),
+            ("github.com/octo/walls/raw/dev/a.png?raw=true#top", Some("dev"), "a.png"),
+            ("<https://raw.githubusercontent.com/octo/walls/main/a/b.png>", Some("main"), "a/b.png"),
+            ("https://raw.githubusercontent.com/octo/walls/refs/heads/main/a.png", Some("main"), "a.png"),
+            ("https://github.com/octo/walls/blob/HEAD/a.png", None, "a.png"),
+        ] {
+            assert_eq!(Source::parse_file(link), Some((source(branch, ""), path.into())), "{link}");
+        }
+        for link in [
+            "octo/walls",
+            "https://github.com/octo/walls",
+            "https://github.com/octo/walls/tree/main/nature",
+            "https://github.com/octo/walls/blob/main",
+            "https://example.com/octo/walls/blob/main/a.png",
+            "https://github.com/octo/walls/blob/main/../../a.png/..x/b.png/",
+        ] {
+            assert!(Source::parse_file(link).is_none_or(|(_, path)| path.ends_with("b.png")), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_repository_covers_its_folders_but_not_other_branches() {
+        let all = source(None, "");
+        for (other, covered) in [
+            (source(None, "nature"), true),
+            (source(Some("main"), ""), true),
+            (source(Some("dev"), ""), false),
+            (Source { owner: "Octo".into(), ..source(None, "") }, true),
+            (Source { repo: "other".into(), ..source(None, "") }, false),
+        ] {
+            assert_eq!(all.covers(&other), covered, "{}", other.name());
+        }
+        let [main, master] = ["main", "master"].map(|branch| source(Some(branch), ""));
+        assert!(main.covers(&all) && !main.covers(&master), "a repository may have both");
+        let nature = source(None, "nature");
+        assert!(nature.covers(&nature) && nature.covers(&source(None, "nature/sea")));
+        assert!(!nature.covers(&all) && !nature.covers(&source(None, "nature2")));
+        assert_eq!((nature.within("nature/sea/a.png"), all.within("a.png")), (Some("sea/a.png"), Some("a.png")));
+        assert_eq!((nature.within("nature2/a.png"), nature.within("nature")), (None, None));
     }
 
     #[test]

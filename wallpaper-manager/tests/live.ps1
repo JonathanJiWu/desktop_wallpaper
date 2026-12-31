@@ -6,7 +6,8 @@
     Path of wallpaper.exe.
 
 .PARAMETER Repository
-    A repository with wallpapers. A private one needs WALLPAPER_GITHUB_TOKEN.
+    A repository with wallpapers, or a folder in it, such as owner/repository/folder. A private one needs
+    WALLPAPER_GITHUB_TOKEN.
 
 .PARAMETER Public
     A small public repository, which is read without a token, the way most people do it.
@@ -32,7 +33,7 @@ $ErrorActionPreference = 'Continue'
 function Test-Repository([string] $Link, [string] $Picture) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $answer = (& $Program add $Link 2>&1 | ForEach-Object { "$_" }) -join ' '
-    if ($answer -like '*hourly limit*') {
+    if ($answer -like '*limit for requests*') {
         # Computers in a data center share addresses, and the quota that comes with them.
         Note "SKIP  $Link`: $answer"
         return
@@ -47,6 +48,15 @@ function Test-Repository([string] $Link, [string] $Picture) {
     $answer = & $Program next
     Check "$answer" ($LASTEXITCODE -eq 0)
     if ($Picture) {
+        # A single one, and what GitHub says to a key that may only read.
+        $owner, $name, $folder = $Link -split '/', 3
+        $path = ("$folder/$(@($images)[0].name)".Trim('/') -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+        $answer = & $Program pick "https://github.com/$owner/$name/blob/HEAD/$path" to pc
+        $picked = & $Program list 'My wallpapers' --json | ConvertFrom-Json
+        Check "Pick $path`: $answer" ($answer -like 'Added 1 wallpaper to My wallpapers.' -and $picked.bytes -eq @($images)[0].bytes)
+        & $Program remove 'My wallpapers' | Out-Null
+        $answer = ('' | & $Program repository $Link 2>&1 | ForEach-Object { "$_" }) -join ' '
+        Check "Connect a repository with a key that may only read: $answer" ($LASTEXITCODE -eq 1 -and $answer -like "The key doesn't allow adding files to $Link*")
         Clear-Desktop
         & $Program open
         $window = Wait-Window WallpaperManagerWindow
@@ -57,25 +67,49 @@ function Test-Repository([string] $Link, [string] $Picture) {
         [Ui]::Type($dialog, $ids.Link, $Link)
         $watch.Restart()
         $listed = Wait-Until { [Ui]::Rows($dialog, $ids.Previews) -gt 0 } 20
-        # The middles of the first six pictures. Until they are loaded, there is a certain gray.
+        # Until a picture is loaded, there is a certain gray in its place.
         $loaded = Wait-Until {
-            $area = [Ui]::Area($dialog, $ids.Previews)
-            $list = Get-Screen (New-Object System.Drawing.Rectangle $area[0], $area[1], $area[2], $area[3])
-            $missing = foreach ($x in 90, 274, 458) { foreach ($y in 50, 157) { if ($list.GetPixel($x, $y).ToArgb() -eq 0xFFE4E4E4) { $x } } }
+            $left, $top, $width, $height = [Ui]::Area($dialog, $ids.Previews)
+            $list = Get-Screen (New-Object System.Drawing.Rectangle $left, $top, $width, $height)
+            $dots = foreach ($x in 1..39) { foreach ($y in 1..19) { $list.GetPixel([int] ($width * $x / 40), [int] ($height * $y / 20)).ToArgb() } }
             $list.Dispose()
-            -not $missing
+            @($dots -eq 0xFFE4E4E4).Count -lt 8
         } 60
         Check "Preview in $([int] $watch.Elapsed.TotalSeconds) s: $([Ui]::Text($dialog, $ids.Summary))" ($listed -and $loaded)
+        $memory = {
+            param($When)
+            $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            Note ('Memory {0}: {1:n1} MB private, so far at most {2:n1} MB' -f $When, ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
+        }
+        & $memory 'with all these pictures'
+        Wait-Until { [Ui]::Rows($dialog, $ids.Results) -gt 0 } 20 | Out-Null
+        foreach ($name in 'Home', 'Space', 'Right', 'Right', 'Space', 'Down', 'Space') { [Ui]::Press($dialog, $ids.Previews, $keys[$name]) }
+        $selected = Wait-Until { [Ui]::Text($dialog, $ids.Said) -like '3 selected, *' }
+        # Out of the way, and with it the name of the picture that it points to.
+        [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 0, 0
+        Start-Sleep 1
         Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-preview.png'))
-        $process = Get-Process WallpaperManager | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-        Note ('Memory of the window after the preview: {0:n1} MB private, at most {1:n1} MB' -f ($process.PrivateMemorySize64 / 1MB), ($process.PeakPagedMemorySize64 / 1MB))
+        [Ui]::Press($dialog, $ids.Previews, $keys.Enter)
+        $gallery = Wait-Window WallpaperManagerGallery
+        $shown = Wait-Until { [Ui]::Text($gallery, $ids.Caption) -like '* x *' } 30
+        Start-Sleep 1
+        Save-Screen (Join-Path $PWD ($Picture -replace '\.png$', '-gallery.png'))
+        Check "In full size: $([Ui]::Text($gallery, $ids.Caption))" ($selected -and $shown)
+        & $memory 'with one in full size'
+        [Ui]::Close($gallery)
+        Wait-Until { [Ui]::Window('WallpaperManagerGallery') -eq 0 } | Out-Null
         [Ui]::Close($dialog)
+        Wait-Until { [Ui]::Window('WallpaperManagerAdd') -eq 0 } | Out-Null
+        & $memory 'after browsing'
         [Ui]::Close($window)
         & $Program exit | Out-Null
     }
     & $Program remove $Link | Out-Null
 }
 
+# GitHub's machines have a small screen, unlike most people.
+$answer = [Display]::Set([System.Windows.Forms.Screen]::PrimaryScreen.DeviceName, 1920, 1080, 0, 0)
+Note "Screen $((Get-Monitors)[0].Bounds.Size), answer to a larger one: $answer"
 Test-Repository $Repository $Screenshot
 $token = $env:WALLPAPER_GITHUB_TOKEN
 $env:WALLPAPER_GITHUB_TOKEN = ''

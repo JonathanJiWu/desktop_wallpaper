@@ -36,6 +36,11 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// What there is to say while GitHub wants a break.
+pub fn a_break(minutes: u64) -> String {
+    format!("GitHub wants a break of {}. After that, it goes on.", count(minutes as usize, "minute"))
+}
+
 /// "1 wallpaper", "1,234 wallpapers".
 pub fn count(number: usize, thing: &str) -> String {
     format!("{} {thing}{}", grouped(number as u64), if number == 1 { "" } else { "s" })

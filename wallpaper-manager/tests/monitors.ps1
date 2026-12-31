@@ -29,69 +29,8 @@ function Tray { Get-Process WallpaperManager -ErrorAction Ignore | Where-Object 
 
 # --- Monitors ---
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class Display {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Mode {
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
-        public short SpecVersion, DriverVersion, Size, DriverExtra;
-        public int Fields, X, Y, Orientation, FixedOutput;
-        public short Color, Duplex, YResolution, TTOption, Collate;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form;
-        public short LogPixels;
-        public int BitsPerPel, Width, Height, Flags, Frequency, A, B, C, D, E, F, G, H;
-    }
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int number, ref Mode mode);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref Mode mode, IntPtr window, int flags, IntPtr extra);
-
-    // What a person would do in the settings: turn a monitor by so many quarters, choose its
-    // resolution, and move it to the left or right. Returns 0 if Windows agrees.
-    public static int Set(string device, int width, int height, int quarters, int left) {
-        Mode mode = new Mode();
-        mode.Size = (short) Marshal.SizeOf(typeof(Mode));
-        EnumDisplaySettings(device, -1, ref mode);
-        mode.Width = width; mode.Height = height; mode.Orientation = quarters; mode.X = left; mode.Y = 0;
-        mode.Fields = 0x20 | 0x80 | 0x80000 | 0x100000;
-        return ChangeDisplaySettingsEx(device, ref mode, IntPtr.Zero, 1, IntPtr.Zero);
-    }
-
-    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(int which, out int paths, out int modes);
-    [DllImport("user32.dll")] static extern int QueryDisplayConfig(int which, ref int paths, [In, Out] int[] path, ref int modes, [In, Out] int[] mode, IntPtr topology);
-    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo([In, Out] int[] question);
-    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo([In, Out] int[] change);
-
-    // The same for its scale, in steps from what Windows recommends: 100, 125, 150 %. This isn't
-    // documented, but it is how the settings do it.
-    public static int Scale(string device, int steps) {
-        int paths, modes;
-        GetDisplayConfigBufferSizes(2, out paths, out modes);
-        int[] path = new int[paths * 18], mode = new int[modes * 16];
-        QueryDisplayConfig(2, ref paths, path, ref modes, mode, IntPtr.Zero);
-        for (int i = 0; i < paths * 18; i += 18) {
-            int[] source = new int[21];
-            source[0] = 1; source[1] = 84; source[2] = path[i]; source[3] = path[i + 1]; source[4] = path[i + 2];
-            DisplayConfigGetDeviceInfo(source);
-            char[] name = new char[32];
-            Buffer.BlockCopy(source, 20, name, 0, 64);
-            if (new string(name).Split('\0')[0] != device) continue;
-            return DisplayConfigSetDeviceInfo(new int[] { -4, 24, path[i], path[i + 1], path[i + 2], steps });
-        }
-        return -1;
-    }
-
-    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-}
-'@
 # Otherwise Windows would tell this script that a monitor with a larger scale has fewer pixels.
 [Display]::SetThreadDpiAwarenessContext([IntPtr] -4) | Out-Null
-
-# From left to right. .NET remembers the monitors of the beginning unless it is made to look again.
-function Get-Monitors {
-    [System.Windows.Forms.Screen].GetField('screens', 'NonPublic, Static').SetValue($null, $null)
-    [System.Windows.Forms.Screen]::AllScreens | Sort-Object { $_.Bounds.Left }
-}
 
 function Connect-Monitor {
     $script:plug = Start-Process "$Driver\IddSampleApp.exe" -PassThru -WindowStyle Minimized
@@ -304,6 +243,33 @@ try {
     $status = [Ui]::Text($window, $ids.Status)
     Check 'The window tells what is on both' ($status -like 'Now showing wide/red.png (octo/mixed) and wide/yellow.png (octo/mixed)') $status
     Save-Monitors "$Output\window-on-the-second.png"
+
+    # The windows that it opens are there, too, and use all of that monitor.
+    $bounds = (Get-Monitors | Where-Object { -not $_.Primary }).Bounds
+    $whole = "$($bounds.Left) $($bounds.Top) $($bounds.Width) $($bounds.Height)"
+    [Ui]::Click($window, $ids.Add)
+    $dialog = Wait-Window WallpaperManagerAdd
+    [Ui]::Type($dialog, $ids.Link, 'octo/mixed')
+    $shown = Wait-Until { @(Find-Colors $dialog $ids.Previews @($pictures.Values)).Count -ge 6 }
+    $left, $top, $width, $height = [Ui]::Area($dialog)
+    $isThere = $left -ge $bounds.Left -and $left + $width -le $bounds.Right -and $width * $height -gt 0.75 * $bounds.Width * $bounds.Height
+    Save-Monitors "$Output\browse-on-the-second.png"
+    Check 'The window for browsing is on that monitor and as large' ($shown -and $isThere) "$left $top $width $height of $whole"
+    Enter-Window $dialog
+    Press-Keys $keys.F11
+    $full = "$([Ui]::Area($dialog))"
+    Press-Keys $keys.F11
+    Check 'F11 makes it cover that monitor' ($full -eq $whole -and "$([Ui]::Area($dialog))" -eq "$left $top $width $height") $full
+    $name = @($pictures.Values) | Where-Object { $_ -in (Find-Colors $dialog $ids.Previews @($pictures.Values)) } | Select-Object -First 1
+    $spot = Find-Color $dialog $ids.Previews $name
+    [Ui]::DoubleClick($spot.X, $spot.Y)
+    $gallery = Wait-Window WallpaperManagerGallery
+    $large = Wait-Until { (Find-Color $gallery 0 $name).Share -gt 0.25 }
+    Save-Monitors "$Output\gallery-on-the-second.png"
+    Check 'A wallpaper in full size covers that monitor' ($large -and "$([Ui]::Area($gallery))" -eq $whole) "$([Ui]::Area($gallery)), $([Ui]::Text($gallery, $ids.Caption))"
+    Press-Keys $keys.Escape
+    [Ui]::Click($dialog, $ids.Cancel)
+    Wait-Until { [Ui]::Window('WallpaperManagerAdd') -eq 0 } | Out-Null
     [Ui]::Close($window)
 }
 catch {

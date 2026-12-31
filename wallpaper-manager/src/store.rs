@@ -39,6 +39,28 @@ impl Mode {
     }
 }
 
+/// Where wallpapers go that are picked one by one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Destination {
+    #[default]
+    Both,
+    Pc,
+    Repository,
+}
+
+impl Destination {
+    pub const ALL: [Destination; 3] = [Destination::Both, Destination::Pc, Destination::Repository];
+
+    pub fn is_on_pc(self) -> bool {
+        self != Destination::Repository
+    }
+
+    pub fn is_in_repository(self) -> bool {
+        self != Destination::Pc
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -49,6 +71,10 @@ pub struct Settings {
     pub limit_mb: Option<u32>,
     /// Where wallpapers are kept; null for the default.
     pub folder: Option<PathBuf>,
+    /// The user's own repository, or a folder in it, where wallpapers can be added; null if there
+    /// is none.
+    pub repository: Option<Source>,
+    pub add_to: Destination,
     pub collections: Vec<Collection>,
 }
 
@@ -60,14 +86,21 @@ impl Default for Settings {
             mode: Mode::Fill,
             limit_mb: Some(2048),
             folder: None,
+            repository: None,
+            add_to: Destination::Both,
             collections: Vec::new(),
         }
     }
 }
 
+/// The collection of the wallpapers that are only on this PC.
+pub const MY_WALLPAPERS: &str = "My wallpapers";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Collection {
-    pub source: Source,
+    /// Null for the user's own wallpapers, which have been picked one by one.
+    #[serde(default)]
+    pub source: Option<Source>,
     /// Name of its folder within the download folder.
     pub dir: String,
     pub enabled: bool,
@@ -78,7 +111,7 @@ pub struct Collection {
 
 impl Collection {
     pub fn name(&self) -> String {
-        self.source.name()
+        self.source.as_ref().map_or(MY_WALLPAPERS.into(), Source::name)
     }
 }
 
@@ -169,7 +202,7 @@ mod tests {
 
     fn collection() -> Collection {
         let source = Source::parse("https://github.com/octo/walls/tree/main/nature").unwrap();
-        Collection { source, dir: "octo__walls__nature".into(), enabled: true, total: 12 }
+        Collection { source: Some(source), dir: "octo__walls__nature".into(), enabled: true, total: 12 }
     }
 
     #[test]
@@ -180,6 +213,7 @@ mod tests {
         assert_eq!(settings.mode, Mode::Fill);
         assert_eq!(settings.limit_mb, Some(2048));
         assert_eq!((settings.folder, settings.collections), (None, vec![]));
+        assert_eq!((settings.repository, settings.add_to), (None, Destination::Both));
         assert_eq!(state, State::default());
     }
 
@@ -211,6 +245,23 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("settings/settings.json")).unwrap();
         assert!(text.contains(r#""source": "https://github.com/octo/walls/tree/main/nature""#), "{text}");
         assert!(text.contains(r#""mode": "fill""#), "{text}");
+    }
+
+    #[test]
+    fn the_own_wallpapers_and_repository_are_saved_like_everything_else() {
+        let dir = TempDir::new();
+        let own = Collection { source: None, dir: MY_WALLPAPERS.into(), enabled: true, total: 0 };
+        let repository = Source::parse("octocat/walls/tree/main/best").ok();
+        let change = |settings: &mut Settings, _: &mut State| {
+            settings.collections.push(own.clone());
+            settings.repository = repository.clone();
+            settings.add_to = Destination::Pc;
+            Ok(())
+        };
+        store(&dir).update(change).unwrap();
+        let (settings, _) = store(&dir).load().unwrap();
+        assert_eq!((settings.repository, settings.add_to), (repository, Destination::Pc));
+        assert_eq!((settings.collections[0].name().as_str(), &settings.collections[0]), ("My wallpapers", &own));
     }
 
     #[test]

@@ -155,6 +155,8 @@ function Uninstall-WallpaperManager {
         $chosen = (& $command status --json | ConvertFrom-Json).folder
         $collections = & $command list --json | ConvertFrom-Json
         & $command startup off | Out-Null
+        # That also takes the key for the user's repository out of Windows' Credential Manager.
+        & $command repository none | Out-Null
         if ($DeleteWallpapers) {
             # The program knows which files it has downloaded and leaves all others alone.
             foreach ($collection in $collections) { & $command remove $collection.name }
