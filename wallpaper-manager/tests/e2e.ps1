@@ -594,6 +594,10 @@ try {
     Check '9. repository none forgets the repository and the key' ($gone -and $LASTEXITCODE -eq 1 -and $answer -like "*no longer connected*haven't connected*") $answer
     $answer = 'good-key' | Try-Wallpaper repository me/walls
     Check '9. repository connects it again' ($LASTEXITCODE -eq 0 -and $answer -like '*settings/personal-access-tokens/new?*Connected. Wallpapers you pick are added to me/walls/wallpapers.' -and (& $kept)) $answer
+    $answer = 'good-key' | Try-Wallpaper repository me/old-walls
+    $answer += ' ' + (Try-Wallpaper pick https://github.com/octo/colors/blob/main/blue.bmp to repository)
+    Check '9. A repository that has another name by now is still found' ($answer -like '*Added 1 wallpaper to me/old-walls/wallpapers on GitHub.' -and
+        (Test-Path "$repositories\me\walls\wallpapers\blue.bmp")) $answer
     wallpaper remove 'My wallpapers' | Out-Null
     Wait-Until { [Ui]::Rows($window, $ids.Collections) -eq 2 } | Out-Null
 

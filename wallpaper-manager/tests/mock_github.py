@@ -3,7 +3,7 @@
     python mock_github.py <directory> <port> [seconds to wait before sending a file]
 
 Point the app at it with WALLPAPER_GITHUB_SERVER=http://127.0.0.1:<port>. With the key "good-key",
-files can also be added to the repositories.
+files can also be added to the repositories. me/walls was once called me/old-walls.
 """
 
 import base64
@@ -86,7 +86,19 @@ def change(repository, method, path, given):
 class GitHub(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def has_moved(self):
+        """Sends whoever uses the old name of a repository on to where it is now."""
+        if "/me/old-walls" not in self.path:
+            return False
+        self.send_response(301 if self.command == "GET" else 307)
+        self.send_header("Location", f"http://{self.headers['Host']}{self.path.replace('/me/old-walls', '/me/walls')}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_GET(self):
+        if self.has_moved():
+            return
         status, content = 404, b'{"message": "Not Found"}'
         match unquote(urlsplit(self.path).path).strip("/").split("/"):
             case ["api", "repos", owner, name] if (ROOT / owner / name).is_dir():
@@ -108,6 +120,8 @@ class GitHub(BaseHTTPRequestHandler):
 
     def do_POST(self):
         given = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.has_moved():
+            return
         path = unquote(urlsplit(self.path).path).strip("/").split("/")
         status, answer = 404, {"message": "Not Found"}
         if path[:2] == ["api", "repos"] and (ROOT / path[2] / path[3]).is_dir():

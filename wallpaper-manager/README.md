@@ -71,7 +71,8 @@ or type words to search for. Then there are three things you can do:
 - **Add the whole repository.** It becomes a collection that **Refresh** keeps up to date.
 
 On this PC, single wallpapers are in the collection **My wallpapers**. If you have added your own repository as a
-collection, those that also go to GitHub are there instead, so that you don't see them twice.
+collection, and it is within the size limit, those that also go to GitHub are there instead, so that you don't see them
+twice.
 
 ### Your own repository
 
