@@ -238,7 +238,7 @@ Measured by the scripts in `tests` on Windows Server 2025, which has the same co
 | Tray icon, waiting for the next change | 2.0 to 2.2 MB of private memory, 0 ms of processor time in 45 s |
 | One change of wallpaper | 16 to 47 ms of processor time, on one monitor or two |
 | Window | About 10 MB, given back when it is closed |
-| Browsing this repository, with 16 large pictures in view | Up to 140 MB while they are loading, then 46 MB, or 67 MB with one in full size |
+| Browsing this repository, with 16 large pictures in view | Up to 160 MB while they are loading, then 46 MB, or 67 MB with one in full size |
 
 The memory for browsing is given back when that window is closed. On Windows 11 for ARM processors, Windows has to
 translate the programs. The tray icon then takes 12 to 14 MB and the window 26 MB, and browsing about 20 MB more than
