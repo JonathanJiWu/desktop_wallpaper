@@ -1,28 +1,65 @@
 //! Small previews, decoded in the background and only while they can be seen.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::{mem, ptr, slice, thread};
 
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::*;
-use windows::core::Result;
 
 use wallpaper_manager::win::Com;
-use wallpaper_manager::{Error, picture};
+use wallpaper_manager::{Error, Result};
+
+use crate::decode::{Decoder, Size};
+use crate::ui;
 
 /// Gets the content of an image file, wherever it is. Runs on another thread.
-pub type Reader = Box<dyn FnOnce() -> wallpaper_manager::Result<Vec<u8>> + Send>;
+pub type Reader = Box<dyn FnOnce() -> Result<Arc<Vec<u8>>> + Send>;
 
 /// Gets the finished thumbnails, on other threads.
 type Deliver = Arc<dyn Fn(Thumbnail) + Send + Sync>;
 
+/// The files that have been loaded lately, so that none has to be loaded again just because it is to
+/// be shown in another size.
+#[derive(Default)]
+pub struct Contents(Mutex<VecDeque<(String, Arc<Vec<u8>>)>>);
+
+/// How much is kept, in bytes.
+const MOST_KEPT: usize = 96 << 20;
+
+impl Contents {
+    /// Returns what is there, or else loads and keeps it.
+    pub fn get(&self, name: &str, load: impl FnOnce() -> Result<Vec<u8>>) -> Result<Arc<Vec<u8>>> {
+        if let Some(content) = self.find(name) {
+            return Ok(content);
+        }
+        let content = Arc::new(load()?);
+        let mut kept = self.0.lock().unwrap();
+        kept.push_back((name.into(), content.clone()));
+        let mut size: usize = kept.iter().map(|(_, content)| content.len()).sum();
+        while size > MOST_KEPT {
+            size -= kept.pop_front().map_or(size, |(_, content)| content.len());
+        }
+        Ok(content)
+    }
+
+    pub fn find(&self, name: &str) -> Option<Arc<Vec<u8>>> {
+        let mut kept = self.0.lock().unwrap();
+        let index = kept.iter().position(|(other, _)| other == name)?;
+        // What was used last is the last to go.
+        let found = kept.remove(index)?;
+        let content = found.1.clone();
+        kept.push_back(found);
+        Some(content)
+    }
+}
+
 pub struct Thumbnails {
     images: Cell<HIMAGELIST>,
-    size: Cell<(i32, i32)>,
+    size: Cell<Size>,
+    /// What can be seen beside pictures that aren't as wide as the others.
+    ground: Cell<[u8; 4]>,
     cache: RefCell<Cache>,
     workers: usize,
     deliver: Deliver,
@@ -58,14 +95,15 @@ struct Work {
 struct Request {
     name: String,
     read: Reader,
-    size: (i32, i32),
+    size: Size,
+    ground: [u8; 4],
 }
 
 pub struct Thumbnail {
     pub name: String,
-    size: (i32, i32),
+    size: Size,
     /// Blue, green, red and opacity of every pixel.
-    pixels: wallpaper_manager::Result<Vec<u8>>,
+    pixels: Result<Vec<u8>>,
     /// The number of the queue it comes from.
     origin: u32,
 }
@@ -109,6 +147,7 @@ impl Thumbnails {
         Thumbnails {
             images: Cell::default(),
             size: Cell::default(),
+            ground: Cell::default(),
             cache: RefCell::default(),
             workers,
             deliver,
@@ -125,16 +164,21 @@ impl Thumbnails {
         self.cache.borrow_mut().broken.clear();
     }
 
+    pub fn size(&self) -> Size {
+        self.size.get()
+    }
+
     /// Starts over with thumbnails of another size. The caller owns the returned image list.
     pub fn resize(&self, width: i32, height: i32) -> HIMAGELIST {
         // SAFETY: creates a new list.
         let images = unsafe { ImageList_Create(width, height, ILC_COLOR32, 1, 32) };
         self.images.set(images);
         self.size.set((width, height));
+        self.ground.set(ui::shade(15));
         *self.cache.borrow_mut() = Cache { names: vec![None], ..Cache::default() };
         // SAFETY: the list is ours.
         let _ = unsafe { ImageList_SetImageCount(images, 1) };
-        self.put(0, &[0xE4, 0xE4, 0xE4, 0xFF].repeat((width * height) as usize));
+        self.put(0, &ui::shade(27).repeat((width * height) as usize));
         images
     }
 
@@ -151,6 +195,12 @@ impl Thumbnails {
         let cache = self.cache.borrow();
         let placeholder = cache.broken.contains_key(name).then_some(0);
         cache.places.get(name).map(|place| *place as i32).or(placeholder)
+    }
+
+    /// Draws what is in a place of the image list.
+    pub fn draw(&self, place: i32, canvas: HDC, left: i32, top: i32) {
+        // SAFETY: the list exists since `resize`.
+        let _ = unsafe { ImageList_Draw(self.images.get(), place, canvas, left, top, ILD_NORMAL) };
     }
 
     /// Says which images can be seen. Those without a thumbnail are loaded, and nothing else.
@@ -172,7 +222,8 @@ impl Thumbnails {
             !cache.places.contains_key(name) && !cache.broken.contains_key(name) && !work.under_way.contains(name)
         };
         let missing = visible.into_iter().filter(|(name, _)| is_missing(name));
-        let mut wanted: Vec<_> = missing.map(|(name, read)| Request { name, read, size: self.size.get() }).collect();
+        let (size, ground) = (self.size.get(), self.ground.get());
+        let mut wanted: Vec<_> = missing.map(|(name, read)| Request { name, read, size, ground }).collect();
         wanted.reverse(); // The workers take them from the end.
         work.wanted = wanted;
         queue.changed.notify_all();
@@ -250,10 +301,7 @@ impl Thumbnails {
 
 fn work(queue: &Queue, deliver: &dyn Fn(Thumbnail)) {
     let _com = Com::new();
-    // SAFETY: COM is initialised on this thread.
-    let factory: Result<IWICImagingFactory> =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
-    let Ok(factory) = factory else { return };
+    let Ok(decoder) = Decoder::new() else { return };
     loop {
         let mut work = queue.work.lock().unwrap();
         let request = loop {
@@ -267,67 +315,23 @@ fn work(queue: &Queue, deliver: &dyn Fn(Thumbnail)) {
         };
         work.under_way.insert(request.name.clone());
         drop(work);
-        let decode =
-            |content: Vec<u8>| decode(&factory, &content, request.size).map_err(|error| Error::new(error.message()));
-        let pixels = (request.read)().and_then(decode);
-        deliver(Thumbnail { name: request.name, size: request.size, pixels, origin: queue.number });
+        let Request { name, read, size, ground } = request;
+        let pixels = read().and_then(|content| make_small(&decoder, &content, size, ground));
+        deliver(Thumbnail { name, size, pixels, origin: queue.number });
     }
 }
-
-/// What is behind upright pictures.
-const BACKGROUND: [u8; 4] = [0xF0, 0xF0, 0xF0, 0xFF];
 
 /// Decodes an image and makes it as small as the thumbnail. A wide one covers it, even if a bit of
 /// it is cut off. Of an upright or an extremely wide one, that would leave too little, so it is
 /// shown whole.
-fn decode(factory: &IWICImagingFactory, content: &[u8], (width, height): (i32, i32)) -> Result<Vec<u8>> {
-    // Windows shows photos the way the camera was held.
-    let quarters = picture::quarters(content);
-    let turned = |(width, height): (i32, i32)| if quarters % 2 == 1 { (height, width) } else { (width, height) };
-    // SAFETY: `content` outlives the stream, and `pixels` has the size that CopyPixels is told.
-    let (pixels, saved) = unsafe {
-        let stream = factory.CreateStream()?;
-        stream.InitializeFromMemory(content)?;
-        let decoder = factory.CreateDecoderFromStream(&stream, ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        let frame = decoder.GetFrame(0)?;
-        let (mut full_width, mut full_height) = (0, 0);
-        frame.GetSize(&mut full_width, &mut full_height)?;
-        let full = (full_width as i32, full_height as i32);
-        let (shown_width, shown_height) = turned(full);
-        let factors = (f64::from(width) / f64::from(shown_width), f64::from(height) / f64::from(shown_height));
-        let ratio = f64::from(shown_width) / f64::from(shown_height);
-        let scale = if (1.0..20.0).contains(&ratio) { factors.0.max(factors.1) } else { factors.0.min(factors.1) };
-        let scaled = |length: i32| ((f64::from(length) * scale).round() as i32).max(1);
-        let saved = (scaled(full.0), scaled(full.1));
-
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(&frame, saved.0 as u32, saved.1 as u32, WICBitmapInterpolationModeFant)?;
-        let converter = factory.CreateFormatConverter()?;
-        let (format, dither, palette) =
-            (&GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom);
-        converter.Initialize(&scaler, format, dither, None, 0.0, palette)?;
-        let mut pixels = vec![0; (saved.0 * saved.1 * 4) as usize];
-        converter.CopyPixels(ptr::null(), saved.0 as u32 * 4, &mut pixels)?;
-        (pixels, saved)
+fn make_small(decoder: &Decoder, content: &[u8], size: Size, ground: [u8; 4]) -> Result<Vec<u8>> {
+    let scale = |full: Size| {
+        let factors = (f64::from(size.0) / f64::from(full.0), f64::from(size.1) / f64::from(full.1));
+        let ratio = f64::from(full.0) / f64::from(full.1);
+        if (1.0..20.0).contains(&ratio) { factors.0.max(factors.1) } else { factors.0.min(factors.1) }
     };
-
-    // Turn it, and put it in the middle.
-    let shown = turned(saved);
-    let mut thumbnail = BACKGROUND.repeat((width * height) as usize);
-    for (index, pixel) in (0..).zip(thumbnail.as_chunks_mut::<4>().0) {
-        let (x, y) = (index % width + (shown.0 - width) / 2, index / width + (shown.1 - height) / 2);
-        if (0..shown.0).contains(&x) && (0..shown.1).contains(&y) {
-            let (column, row) = match quarters {
-                1 => (y, saved.1 - 1 - x),
-                2 => (saved.0 - 1 - x, saved.1 - 1 - y),
-                3 => (saved.0 - 1 - y, x),
-                _ => (x, y),
-            };
-            let start = ((row * saved.0 + column) * 4) as usize;
-            pixel.copy_from_slice(&pixels[start..start + 4]);
-        }
-    }
-    Ok(thumbnail)
+    let picture = decoder.decode(content, scale).map_err(|error| Error::new(error.message()))?;
+    Ok(picture.centered(size, ground))
 }
 
 #[cfg(test)]
@@ -336,51 +340,17 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::decode;
+    use crate::decode::tests::{bitmap, letters};
 
-    /// The smallest image there is: one red pixel.
-    fn red() -> Vec<u8> {
-        let mut bitmap = b"BM\x3A\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
-        bitmap.resize(54, 0);
-        bitmap.extend([0, 0, 0xFF, 0]);
-        bitmap
-    }
-
-    /// A bitmap of 24 bits per pixel from rows of colors, in which every letter is a pixel.
-    fn bitmap(rows: &[&str]) -> Vec<u8> {
-        let (width, height) = (rows[0].len(), rows.len());
-        let mut bitmap = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
-        bitmap.extend((width as i32).to_le_bytes());
-        bitmap.extend((-(height as i32)).to_le_bytes());
-        bitmap.extend([1, 0, 24, 0]);
-        bitmap.resize(54, 0);
-        for row in rows {
-            let colors = row.bytes().map(|color| match color {
-                b'r' => [0, 0, 0xFF],
-                b'g' => [0, 0xFF, 0],
-                b'b' => [0xFF, 0, 0],
-                _ => unreachable!(),
-            });
-            bitmap.extend(colors.flatten());
-            bitmap.resize(54 + (bitmap.len() - 54).next_multiple_of(4), 0);
-        }
-        bitmap
-    }
-
-    /// The thumbnail in the same way. What is behind a picture is a dot.
-    fn thumbnail_of(content: &[u8], size: (i32, i32)) -> Vec<String> {
+    /// The thumbnail as rows of letters. What is behind a picture is a dot.
+    fn thumbnail_of(content: &[u8], size: Size) -> Vec<String> {
         let _com = Com::new();
-        // SAFETY: COM is initialised.
-        let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
-        let pixels = decode(&factory, content, size).unwrap();
-        let to_letter = |pixel: &[u8]| match pixel {
-            // Photos are never exact.
-            [..9, ..9, 0xF7..=0xFF, 0xFF] => 'r',
-            [..9, 0xF7..=0xFF, ..9, 0xFF] => 'g',
-            [0xF7..=0xFF, ..9, ..9, 0xFF] => 'b',
-            [0xF0, 0xF0, 0xF0, 0xFF] => '.',
-            _ => '?',
-        };
-        pixels.chunks(size.0 as usize * 4).map(|row| row.chunks(4).map(to_letter).collect()).collect()
+        letters(&make_small(&Decoder::new().unwrap(), content, size, [0xF0, 0xF0, 0xF0, 0xFF]).unwrap(), size.0)
+    }
+
+    fn red() -> Arc<Vec<u8>> {
+        Arc::new(decode::tests::red())
     }
 
     #[test]
@@ -398,22 +368,6 @@ mod tests {
         assert_eq!(thumbnail_of(&bitmap(&tall), (3, 2)), [".r.", ".r."]);
     }
 
-    #[test]
-    fn photos_are_turned_the_way_the_camera_was_held() {
-        // Saved as a wide picture, red on the left and blue on the right.
-        let mut photo = include_bytes!("../../../tests/photo.jpg").to_vec();
-        let held = photo.windows(8).position(|bytes| bytes == [0, 3, 0, 0, 0, 1, 0, 6]).unwrap() + 7;
-        for (number, expected) in [
-            (6, ["...rr...", "...rr...", "...bb...", "...bb..."]),
-            (8, ["...bb...", "...bb...", "...rr...", "...rr..."]),
-            (3, ["bbbbrrrr"; 4]),
-            (1, ["rrrrbbbb"; 4]),
-        ] {
-            photo[held] = number;
-            assert_eq!(thumbnail_of(&photo, (8, 4)), expected, "{number}");
-        }
-    }
-
     fn thumbnails(workers: usize) -> (Thumbnails, Receiver<Thumbnail>) {
         let (deliver, delivered) = channel();
         let thumbnails = Thumbnails::new(workers, move |thumbnail| _ = deliver.send(thumbnail));
@@ -427,7 +381,7 @@ mod tests {
     }
 
     /// As if the current workers had delivered it.
-    fn deliver(thumbnails: &Thumbnails, name: &str, pixels: wallpaper_manager::Result<Vec<u8>>) -> bool {
+    fn deliver(thumbnails: &Thumbnails, name: &str, pixels: Result<Vec<u8>>) -> bool {
         let origin = thumbnails.queue.borrow().number;
         thumbnails.store(Thumbnail { name: name.into(), size: (2, 1), pixels, origin })
     }
@@ -518,6 +472,26 @@ mod tests {
             assert_eq!(thumbnails.store(wait(&delivered)), name == "cancelled");
         }
         assert_eq!((thumbnails.place("cancelled"), thumbnails.place("failed")), (None, Some(0)));
+    }
+
+    #[test]
+    fn contents_are_loaded_once_and_the_oldest_make_room() {
+        let contents = Contents::default();
+        let loads = Cell::new(0);
+        let get = |name: &str, size: usize| {
+            let load = || {
+                loads.set(loads.get() + 1);
+                Ok(vec![0; size])
+            };
+            contents.get(name, load).unwrap().len()
+        };
+        assert_eq!((get("a", 40 << 20), get("b", 40 << 20), get("a", 1)), (40 << 20, 40 << 20, 40 << 20));
+        assert_eq!(loads.get(), 2);
+        get("c", 40 << 20);
+        assert_eq!((get("a", 1), get("c", 1), loads.get()), (40 << 20, 40 << 20, 3), "b had to go");
+        assert_eq!((get("b", 5), get("huge", 200 << 20), get("b", 6)), (5, 200 << 20, 6), "too large to be kept");
+        assert!(contents.get("d", || Err(Error::Cancelled)).is_err());
+        assert_eq!(get("d", 7), 7, "a failure isn't kept");
     }
 
     #[test]

@@ -7,7 +7,13 @@
 #![allow(non_snake_case)] // The program is called WallpaperManager.exe.
 
 #[cfg(windows)]
-mod add_dialog;
+mod browse;
+#[cfg(windows)]
+mod connect;
+#[cfg(windows)]
+mod decode;
+#[cfg(windows)]
+mod gallery;
 #[cfg(windows)]
 mod thumbnails;
 #[cfg(windows)]

@@ -1,5 +1,6 @@
 //! The little that is needed on top of the Windows API to have windows.
 
+use std::cell::Cell;
 use std::ffi::{OsString, c_void};
 use std::ops::Range;
 use std::os::windows::ffi::OsStringExt;
@@ -14,6 +15,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -44,6 +46,7 @@ pub fn create_window<T: Handler>(
     unsafe {
         let class_info = WNDCLASSW {
             lpfnWndProc: Some(window_procedure::<T>),
+            cbWndExtra: size_of::<isize>() as i32, // For `FOCUS`.
             hInstance: instance(),
             hIcon: LoadIconW(Some(instance()), ICON)?,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -77,6 +80,9 @@ pub fn set_handler<T: Handler>(window: HWND, handler: &T) {
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, handler as *const T as isize) };
 }
 
+/// Where a window keeps the control that had the keyboard before another window came to the front.
+const FOCUS: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(0);
+
 unsafe extern "system" fn window_procedure<T: Handler>(
     window: HWND,
     message: u32,
@@ -86,8 +92,21 @@ unsafe extern "system" fn window_procedure<T: Handler>(
     // SAFETY: the pointer is null or was set by `set_handler`, whose caller keeps it alive.
     unsafe {
         let handler = GetWindowLongPtrW(window, GWLP_USERDATA) as *const T;
-        if message == WM_NCDESTROY {
-            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        match message {
+            WM_NCDESTROY => _ = SetWindowLongPtrW(window, GWLP_USERDATA, 0),
+            WM_ACTIVATE if wparam.0 as u32 & 0xFFFF == WA_INACTIVE => {
+                let focus = GetFocus();
+                let is_ours = IsChild(window, focus).as_bool();
+                SetWindowLongPtrW(window, FOCUS, if is_ours { focus.0 as isize } else { 0 });
+            }
+            // Windows would leave it at that, and then no control would have the keyboard.
+            WM_SETFOCUS => {
+                let focus = HWND(SetWindowLongPtrW(window, FOCUS, 0) as *mut c_void);
+                if IsChild(window, focus).as_bool() && IsWindowEnabled(focus).as_bool() {
+                    let _ = SetFocus(Some(focus));
+                }
+            }
+            _ => {}
         }
         match handler.as_ref().and_then(|handler| handler.message(message, wparam, lparam)) {
             Some(result) => result,
@@ -106,6 +125,120 @@ pub fn run_messages(dialog: Option<HWND>) {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+        }
+    }
+}
+
+/// Shows a window in front of its owner, which has to wait, until `done` is set, and then ends it.
+/// `focus` gets the keyboard at first. `take_key` hears of every message before it is handled in the
+/// usual way, and returns true if that isn't necessary any more.
+pub fn run_dialog(window: HWND, owner: HWND, focus: HWND, done: &Cell<bool>, take_key: impl Fn(&MSG) -> bool) {
+    hide_cues(window);
+    let mut message = MSG::default();
+    // SAFETY: the usual message loop. The callers own both windows.
+    unsafe {
+        let _ = EnableWindow(owner, false);
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = SetForegroundWindow(window);
+        let _ = SetFocus(Some(focus));
+        while !done.get() && GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if !take_key(&message) && !IsDialogMessageW(window, &message).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if message.message == WM_QUIT {
+            // The main window was closed meanwhile. Its own loop has to hear about that, too.
+            PostQuitMessage(0);
+        }
+        // In this order the owner comes to the front again rather than another program.
+        let _ = EnableWindow(owner, true);
+        let _ = DestroyWindow(window);
+        let _ = SetForegroundWindow(owner);
+    }
+}
+
+/// Shows underlined letters and where the keyboard is only once someone uses the keyboard.
+pub fn hide_cues(window: HWND) {
+    send(window, WM_CHANGEUISTATE, UIS_INITIALIZE as usize, 0);
+}
+
+/// Whether a control should show that it has the keyboard.
+pub fn shows_focus(control: HWND) -> bool {
+    // SAFETY: plain query.
+    let has_focus = unsafe { GetFocus() } == control;
+    has_focus && send(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
+}
+
+/// Gives controls their places, all at once and without copying pixels that may already belong to
+/// another one. Lengths are in units of 1/96 inch, whatever the screen.
+pub struct Layout {
+    window: HWND,
+    dpi: i32,
+    batch: Cell<HDWP>,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Layout {
+    pub fn new(window: HWND, dpi: u32) -> Self {
+        let (mut area, dpi) = (RECT::default(), dpi as i32);
+        // SAFETY: plain calls with our own window.
+        let batch = unsafe {
+            let _ = GetClientRect(window, &mut area);
+            BeginDeferWindowPos(32).unwrap_or_default()
+        };
+        let units = |pixels: i32| pixels * 96 / dpi;
+        Layout { window, dpi, batch: Cell::new(batch), width: units(area.right), height: units(area.bottom) }
+    }
+
+    pub fn place(&self, id: i32, x: i32, y: i32, width: i32, height: i32) {
+        let scaled = |length: i32| length * self.dpi / 96;
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+        // SAFETY: moves one of our controls.
+        let batch = unsafe {
+            let control = GetDlgItem(Some(self.window), id).unwrap_or_default();
+            let (x, y, width, height) = (scaled(x), scaled(y), scaled(width), scaled(height));
+            DeferWindowPos(self.batch.get(), control, None, x, y, width, height, flags)
+        };
+        self.batch.set(batch.unwrap_or_default());
+    }
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        // SAFETY: the batch is ours.
+        let _ = unsafe { EndDeferWindowPos(self.batch.get()) };
+    }
+}
+
+/// Switches between an ordinary window and one that covers its whole monitor.
+#[derive(Default)]
+pub struct FullScreen(Cell<Option<(WINDOWPLACEMENT, isize)>>);
+
+impl FullScreen {
+    pub fn is_on(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub fn toggle(&self, window: HWND) {
+        let keep = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+        // SAFETY: plain calls with our own window; the struct has the size it claims.
+        unsafe {
+            if let Some((place, style)) = self.0.take() {
+                SetWindowLongPtrW(window, GWL_STYLE, style);
+                let _ = SetWindowPlacement(window, &place);
+                let _ = SetWindowPos(window, None, 0, 0, 0, 0, keep | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+                return;
+            }
+            let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            let _ = GetWindowPlacement(window, &mut place);
+            let style = GetWindowLongPtrW(window, GWL_STYLE);
+            self.0.set(Some((place, style)));
+            let frame = WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE;
+            SetWindowLongPtrW(window, GWL_STYLE, style & !(frame.0 as isize));
+            let RECT { left, top, right, bottom } = monitor_of(window).rcMonitor;
+            let _ = SetWindowPos(window, Some(HWND_TOP), left, top, right - left, bottom - top, keep);
         }
     }
 }
@@ -167,9 +300,25 @@ pub fn add_control(window: HWND, id: i32, class: PCWSTR, text: PCWSTR, style: u3
     };
 }
 
+/// Whether a key was held down when the message was sent that is being handled.
+pub fn is_down(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: plain query.
+    unsafe { GetKeyState(key.0.into()) < 0 }
+}
+
 pub fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     // SAFETY: callers pass what the message asks for; pointers only to live data.
     unsafe { SendMessageW(window, message, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }.0
+}
+
+/// Sends a message on to all controls of a window, which wouldn't hear about it otherwise.
+pub fn pass_on(window: HWND, message: u32) {
+    unsafe extern "system" fn pass_on(control: HWND, message: LPARAM) -> BOOL {
+        send(control, message.0 as u32, 0, 0);
+        true.into()
+    }
+    // SAFETY: the callback runs only during the call.
+    let _ = unsafe { EnumChildWindows(Some(window), Some(pass_on), LPARAM(message as isize)) };
 }
 
 pub fn text_of(window: HWND) -> String {
@@ -256,6 +405,11 @@ pub fn list_selected(list: HWND) -> Option<usize> {
     usize::try_from(send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)).ok()
 }
 
+/// The row or picture where the keyboard is.
+pub fn list_focused(list: HWND) -> Option<usize> {
+    usize::try_from(send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize)).ok()
+}
+
 /// Shows a text in the middle of an empty list, as the answer to LVN_GETEMPTYMARKUP.
 ///
 /// # Safety
@@ -268,6 +422,18 @@ pub unsafe fn list_empty_text(lparam: LPARAM, text: &str) -> LRESULT {
         copy_text(text, PWSTR(markup.szMarkup.as_mut_ptr()), markup.szMarkup.len() as i32);
     }
     LRESULT(1)
+}
+
+/// A shade between the background of lists (0) and their text (255), whatever the colors of Windows
+/// are at the moment. As blue, green, red and opacity.
+pub fn shade(weight: u32) -> [u8; 4] {
+    // SAFETY: plain queries.
+    let (ground, text) = unsafe { (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)) };
+    let mix = |shift: u32| {
+        let (ground, text) = (ground >> shift & 0xFF, text >> shift & 0xFF);
+        ((ground * (255 - weight) + text * weight) / 255) as u8
+    };
+    [mix(16), mix(8), mix(0), 0xFF]
 }
 
 /// The font Windows uses for its own dialogs, and a heavier one for headings.
