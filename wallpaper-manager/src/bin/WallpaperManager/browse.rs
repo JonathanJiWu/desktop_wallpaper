@@ -905,7 +905,8 @@ impl Browser<'_> {
         if images.is_empty() {
             return;
         }
-        if self.destination().is_in_repository() && self.app.settings().repository.is_none() {
+        let is_connected = self.app.settings().repository.is_some() && self.app.github.key().is_some();
+        if self.destination().is_in_repository() && !is_connected {
             // The first time, the program has to know which repository that is.
             match connect::ask(self.window, self.app, true) {
                 Answer::Connected => self.look_at_repository(),

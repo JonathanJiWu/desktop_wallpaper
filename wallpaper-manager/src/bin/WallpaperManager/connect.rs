@@ -88,10 +88,12 @@ pub fn ask(owner: HWND, app: &'static App<'static>, is_needed: bool) -> Answer {
         send(connect.item(LINK), CB_ADDSTRING, 0, ui::wide(&name).as_ptr() as isize);
     }
     set_text(connect.item(LINK), current.as_deref().unwrap_or_default());
-    let hint = if current.is_some() { w!("Only for a new key") } else { w!("github_pat_...") };
+    let has_key = app.github.key().is_some();
+    let hint = if has_key { w!("Only for a new key") } else { w!("github_pat_...") };
     send(connect.item(KEY), EM_SETCUEBANNER, 1, hint.0 as isize);
     ui::set_handler(window, &connect);
-    ui::run_dialog(window, owner, connect.item(LINK), &connect.done, |_| false);
+    let missing = if current.is_some() && !has_key { KEY } else { LINK };
+    ui::run_dialog(window, owner, connect.item(missing), &connect.done, |_| false);
     connect.answer.into_inner()
 }
 
