@@ -70,6 +70,9 @@ impl App<'_> {
         loop {
             match body.read(&mut part).map_err(|error| Error::Offline(error.to_string()))? {
                 // Whatever its name says. Nothing else is given to the decoders of Windows.
+                0 if content.len() as u64 != size => {
+                    return Err(Error::Offline("the connection broke".into()));
+                }
                 0 if !looks_like_image(&content) => return Err(Error::new(format!("{} isn't an image.", image.path))),
                 0 => return Ok(content),
                 _ if !still() => return Err(Error::Cancelled),

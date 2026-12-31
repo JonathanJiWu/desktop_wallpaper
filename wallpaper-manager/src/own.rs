@@ -29,13 +29,17 @@ pub type Known<'a> = &'a dyn Fn(&RemoteImage) -> Option<Arc<Vec<u8>>>;
 /// What came of it.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Added {
-    /// The places, and how many wallpapers are new there.
-    pub places: Vec<(String, usize)>,
-    /// The ids of those that have arrived, whether they are new there or not.
+    /// The user's repository, and how many wallpapers are new there.
+    pub on_github: Option<(String, usize)>,
+    /// The same for the places on this PC.
+    pub on_pc: Vec<(String, usize)>,
+    /// The ids of those that have arrived everywhere, whether they are new there or not.
     pub arrived: Vec<String>,
+    /// How many couldn't be loaded, and what was wrong with the first of them.
     pub failed: usize,
-    /// The first thing that went wrong, or that someone has stopped it.
     pub error: Option<Error>,
+    /// What has ended it before all were done.
+    pub end: Option<Error>,
 }
 
 /// So much and so many are delivered at a time. That is what may have to be sent again if something goes
@@ -52,9 +56,8 @@ impl App<'_> {
     pub fn add_choice(&self, choice: &Choice, known: Known, on_event: OnEvent, cancel: &AtomicBool) -> Result<Added> {
         let mut added = Added::default();
         match self.deliver(choice, known, &mut added, on_event, cancel) {
-            Err(error) if added.places.is_empty() => return Err(error),
-            Err(error) => _ = added.error.get_or_insert(error),
-            Ok(()) => {}
+            Err(error) if added.on_github.is_none() && added.on_pc.is_empty() => return Err(error),
+            result => added.end = result.err(),
         }
         Ok(added)
     }
@@ -94,18 +97,19 @@ impl App<'_> {
         let (mut size, mut done_bytes) = (0, 0);
         for (number, image) in (1..).zip(images) {
             go_on()?;
+            // The first file in an empty repository gets there on its own, which can't be stopped.
+            let mut is_there = false;
             match self.fetch(source, commit, image, known, cancel) {
                 Ok(content) => {
                     loaded.push(image.sha.clone());
                     done_bytes += content.len() as u64;
                     size += content.len();
-                    let mut name = image.path.rsplit('/').next().unwrap_or_default().to_string();
+                    let name = image.path.rsplit('/').next().unwrap_or_default().to_string();
                     if let Some(upload) = &mut upload {
-                        let (path, is_new) = upload.add(&name, &content, &message(source, commit, &[image]))?;
-                        if is_new {
+                        is_there = upload.is_empty();
+                        if upload.add(&name, &content, &message(source, commit, &[image]))? {
                             uploaded.push(image);
                         }
-                        name = path;
                     }
                     if to.is_on_pc() {
                         batch.push(Arrival { name, content });
@@ -119,16 +123,19 @@ impl App<'_> {
             }
             on_event(Event::Progress { done: number, to_download: count, bytes: done_bytes });
 
-            if number == count || size > BATCH.0 || loaded.len() >= BATCH.1 {
-                go_on()?;
+            if number == count || is_there || size > BATCH.0 || loaded.len() >= BATCH.1 {
+                if !is_there {
+                    go_on()?;
+                }
                 if let (Some(upload), Some(repository)) = (&mut upload, &repository) {
-                    upload.commit(&message(source, commit, &uploaded))?;
-                    added.note(format!("{} on GitHub", repository.name()), uploaded.len());
+                    let new = upload.commit(&message(source, commit, &uploaded))?;
+                    let name = format!("{} on GitHub", repository.name());
+                    added.on_github.get_or_insert((name, 0)).1 += new;
                     uploaded.clear();
                 }
                 if !batch.is_empty() {
-                    let (place, new) = self.receive(repository.as_ref(), std::mem::take(&mut batch))?;
-                    added.note(place, new);
+                    let path_of = |id: &str| upload.as_ref()?.path_of(id).map(String::from);
+                    self.receive(repository.as_ref(), std::mem::take(&mut batch), &path_of, added)?;
                 }
                 added.arrived.append(&mut loaded);
                 size = 0;
@@ -165,37 +172,56 @@ impl App<'_> {
         unreachable!("the last attempt returns")
     }
 
-    /// Puts files into the collection of the user's repository, where a refresh will expect them,
-    /// or else among the wallpapers that are only on this PC. Returns what to call that place, and
-    /// how many are new there.
-    fn receive(&self, repository: Option<&Source>, mut files: Vec<Arrival>) -> Result<(String, usize)> {
+    /// Puts files where they belong on this PC: into the collection of the user's repository, if a
+    /// refresh will expect and keep them there, or else among the wallpapers that are only on this PC.
+    /// `path_of` says where the repository has the content with an id.
+    fn receive(
+        &self,
+        repository: Option<&Source>,
+        files: Vec<Arrival>,
+        path_of: &dyn Fn(&str) -> Option<String>,
+        added: &mut Added,
+    ) -> Result<()> {
         let settings = self.store.load()?.0;
+        let bytes = files.iter().map(|file| file.content.len() as u64).sum();
         let place = repository.and_then(|repository| collection_of(&settings, repository));
-        let (collection, name) = match place {
-            Some((collection, source)) => {
-                for file in &mut files {
-                    file.name = file.name[source.folder.len()..].trim_start_matches('/').into();
-                }
-                (collection.clone(), "this PC".into())
+        let place = place.filter(|(collection, _)| self.has_room(&settings, collection, bytes));
+        let (mut expected, mut others) = (Vec::new(), Vec::new());
+        for Arrival { name, content } in files {
+            let path = place.and_then(|(_, source)| Some(source.within(&path_of(&git_id(&content))?)?.to_string()));
+            match path {
+                Some(name) => expected.push(Arrival { name, content }),
+                None => others.push(Arrival { name, content }),
             }
-            None => {
-                for file in &mut files {
-                    file.name = file.name.rsplit('/').next().unwrap_or_default().into();
-                }
-                (self.my_wallpapers()?, MY_WALLPAPERS.into())
-            }
+        }
+        let put = |collection: &Collection, files: &[Arrival]| {
+            sync::put(&self.folder(&settings).join(&collection.dir), files)
         };
-        let count = sync::put(&self.folder(&settings).join(&collection.dir), &files)?;
-        if collection.source.is_some() {
+        if let (Some((collection, _)), false) = (place, expected.is_empty()) {
+            let count = put(collection, &expected)?;
+            added.note("this PC", count);
             // GitHub has them, too, which the next refresh would find out anyway.
-            self.change_collection(&collection, |collection| collection.total += count)?;
+            self.change_collection(collection, |collection| collection.total += count)?;
+        }
+        if !others.is_empty() {
+            let count = put(&self.my_wallpapers()?, &others)?;
+            added.note(MY_WALLPAPERS, count);
         }
         if settings.slideshow && self.has_gaps() {
             self.fill_gaps();
         }
         self.measure();
         self.system.announce();
-        Ok((name, count))
+        Ok(())
+    }
+
+    /// Whether a refresh would keep everything if so many bytes more came into a collection. Beyond the
+    /// limit, it is the refresh that chooses what stays.
+    fn has_room(&self, settings: &Settings, collection: &Collection, bytes: u64) -> bool {
+        let Some(limit) = settings.limit_mb else { return true };
+        let images = self.images(settings, collection);
+        let used: u64 = images.iter().map(|image| image.size).sum();
+        images.len() >= collection.total && used + bytes <= u64::from(limit) << 20
     }
 
     /// The collection of the wallpapers that are only on this PC. Creates it if necessary.
@@ -283,17 +309,18 @@ impl App<'_> {
 }
 
 impl Added {
-    fn note(&mut self, place: String, count: usize) {
-        match self.places.iter_mut().find(|(known, _)| *known == place) {
+    fn note(&mut self, place: &str, count: usize) {
+        match self.on_pc.iter_mut().find(|(known, _)| known == place) {
             Some((_, sum)) => *sum += count,
-            None => self.places.push((place, count)),
+            None => self.on_pc.push((place.into(), count)),
         }
     }
 
     /// Says it in a sentence or two.
     pub fn text(&self) -> String {
-        let new: Vec<_> = self.places.iter().filter(|(_, count)| *count > 0).collect();
-        let most = new.iter().map(|(_, count)| *count).max().unwrap_or(0);
+        let new: Vec<_> = self.on_github.iter().chain(&self.on_pc).filter(|(_, count)| *count > 0).collect();
+        let on_pc = self.on_pc.iter().map(|(_, count)| *count).sum();
+        let most = self.on_github.as_ref().map_or(0, |(_, count)| *count).max(on_pc);
         let mut sentences = Vec::new();
         if let Some(((first, count), others)) = new.split_first() {
             let mut sentence = format!("Added {} to {first}", text::count(*count, "wallpaper"));
@@ -309,12 +336,12 @@ impl Added {
             (_, 0) => sentences.push("You have these wallpapers already.".into()),
             (known, _) => sentences.push(format!("You had {} already.", text::grouped(known as u64))),
         }
-        match &self.error {
+        if let Some(error) = &self.error {
+            sentences.push(format!("{} failed: {error}", text::grouped(self.failed as u64)));
+        }
+        match &self.end {
             // That was no accident.
             Some(Error::Cancelled) => sentences.push("Stopped.".into()),
-            Some(error) if self.failed > 0 => {
-                sentences.push(format!("{} failed: {error}", text::grouped(self.failed as u64)));
-            }
             Some(error) => sentences.push(format!("Then something went wrong: {error}")),
             None => {}
         }
@@ -523,7 +550,8 @@ mod tests {
     fn one_that_fails_does_not_keep_the_others() {
         let world = connected(&[("old.png", &image(1, 900))]);
         let mut choice = choice(&world, &[1, 2, 3], Destination::Both);
-        world.http.refuse_once("raw/octo/art/c0ffee/octo-art-2.png");
+        // With the key and without it.
+        (0..2).for_each(|_| world.http.refuse_once("raw/octo/art/c0ffee/octo-art-2.png"));
         choice.images[2].sha = "of something else".into();
         let progress = std::sync::Mutex::new(Vec::new());
         let note = |event| progress.lock().unwrap().push(event);
@@ -600,7 +628,7 @@ mod tests {
         };
         limit("60");
         let added = world.app().add_choice(&choice, &|_| None, &note, &cancel).unwrap();
-        assert_eq!((added.places.len(), added.arrived.len(), added.error), (2, 3, None));
+        assert_eq!((added.on_github.unwrap().1, added.on_pc[0].1, added.arrived.len(), added.end), (3, 3, 3, None));
         assert_eq!(on_github(&world).len(), 4);
         assert!(events.lock().unwrap().contains(&Event::Break { minutes: 1 }));
     }
@@ -626,7 +654,7 @@ mod tests {
         for (to, commits) in [(Destination::Repository, 1 + 3), (Destination::Both, 1 + 3)] {
             let numbers: Vec<_> = (0..450).collect();
             let added = pick(&world, &numbers, to);
-            assert_eq!((added.arrived.len(), added.error), (450, None));
+            assert_eq!((added.arrived.len(), added.end), (450, None));
             assert_eq!(world.http.own.lock().unwrap().as_ref().unwrap().messages.len(), commits, "{to:?}");
         }
         assert_eq!((on_github(&world).len(), on_pc(&world)[0].1.len()), (451, 450));
@@ -698,7 +726,7 @@ mod tests {
         let added = world.app().add_choice(&choice, &|_| None, &stop, &cancel).unwrap();
         assert_eq!(added.text(), "Added 200 wallpapers to me/walls on GitHub and to My wallpapers. Stopped.");
         let first: Vec<_> = choice.images[..200].iter().map(|image| image.sha.clone()).collect();
-        assert_eq!((added.arrived, added.error), (first, Some(Error::Cancelled)));
+        assert_eq!((added.arrived, added.end), (first, Some(Error::Cancelled)));
         assert_eq!((on_github(&world).len(), on_pc(&world)[0].1.len()), (201, 200));
     }
 
@@ -715,25 +743,135 @@ mod tests {
 
     #[test]
     fn results_read_naturally() {
-        let added = |places: &[(&str, usize)], arrived, failed, error: Option<&str>| {
-            let places = places.iter().map(|(place, count)| (place.to_string(), *count)).collect();
-            Added { places, arrived: vec![String::new(); arrived], failed, error: error.map(Error::new) }.text()
+        let added = |on_github: usize, on_pc: &[(&str, usize)], arrived| Added {
+            on_github: Some(("me/walls on GitHub".into(), on_github)),
+            on_pc: on_pc.iter().map(|(place, count)| (place.to_string(), *count)).collect(),
+            arrived: vec![String::new(); arrived],
+            ..Added::default()
         };
-        let github = "me/walls on GitHub";
-        for (expected, text) in [
+        for (expected, added) in [
             (
                 "Added 1 wallpaper to me/walls on GitHub and 3 to this PC. You had 1 already.",
-                added(&[(github, 1), ("this PC", 3)], 4, 0, None),
+                added(1, &[("this PC", 3)], 4),
             ),
-            ("Added 2 wallpapers to this PC.", added(&[(github, 0), ("this PC", 2)], 2, 0, None)),
-            ("You have these wallpapers already.", added(&[(github, 0), ("this PC", 0)], 5, 0, None)),
+            ("Added 2 wallpapers to this PC.", added(0, &[("this PC", 2)], 2)),
             (
-                "Added 2 wallpapers to me/walls on GitHub. Then something went wrong: The disk is full.",
-                added(&[(github, 2)], 2, 0, Some("The disk is full.")),
+                "Added 2 wallpapers to this PC and 1 to My wallpapers.",
+                added(0, &[("this PC", 2), (MY_WALLPAPERS, 1)], 3),
             ),
-            ("1 failed: No.", added(&[], 0, 1, Some("No."))),
+            ("You have these wallpapers already.", added(0, &[("this PC", 0)], 5)),
+            (
+                "Added 2 wallpapers to me/walls on GitHub. 1 failed: No. Then something went wrong: The disk is full.",
+                Added { failed: 1, error: Some(Error::new("No.")), end: Some(Error::DiskFull), ..added(2, &[], 0) },
+            ),
+            ("1 failed: No.", Added { failed: 1, error: Some(Error::new("No.")), ..Added::default() }),
         ] {
-            assert_eq!(text, expected);
+            assert_eq!(added.text(), expected);
         }
+    }
+
+    // --- What a review has found ---
+
+    #[test]
+    fn a_picture_elsewhere_in_the_repository_goes_to_my_wallpapers() {
+        let (elsewhere, twice) = (image(8001, 2000), image(8002, 2000));
+        let own = [("a.png", elsewhere.as_slice()), ("b/twice.png", &twice), ("best/twice.png", &twice)];
+        let world =
+            connected(&[&own[..], &[("best/old.png", &image(1, 900)), ("best/older.png", &image(2, 900))]].concat());
+        connect(&world.app(), "me/walls/best", None).unwrap();
+        world.app().add("me/walls/best", None, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let added = pick(&world, &[1, 2, 3], Destination::Both);
+        assert_eq!(
+            added.text(),
+            "Added 1 wallpaper to me/walls/best on GitHub and to this PC and to My wallpapers. You had 1 already."
+        );
+        let own = pc("me/walls/best", &["octo-art-3.png", "old.png", "older.png", "twice.png"]);
+        assert_eq!(on_pc(&world), [pc("My wallpapers", &["octo-art-1.png"]), own]);
+    }
+
+    #[test]
+    fn a_refresh_keeps_what_has_just_been_added() {
+        // The repository is far larger than the limit, so only some of it is on this PC.
+        let files: Vec<_> = (0..40).map(|n| (format!("{n}.png"), image(n, 100_000))).collect();
+        let world = connected(&files.iter().map(|(name, body)| (name.as_str(), body.as_slice())).collect::<Vec<_>>());
+        world.app().set_limit(Some(1)).unwrap();
+        world.app().add("me/walls", None, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(on_pc(&world)[0].1.len() < 15);
+        let added = pick(&world, &[1, 2, 3, 4, 5], Destination::Both);
+        assert_eq!(added.text(), "Added 5 wallpapers to me/walls on GitHub and to My wallpapers.");
+        let own = |world: &World| {
+            let all = on_pc(world).into_iter().flat_map(|(_, images)| images);
+            all.filter(|image| image.starts_with("octo-art")).count()
+        };
+        let collection = world.app().find("me/walls").unwrap();
+        world.app().refresh(&collection, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(own(&world), 5, "each of them once, wherever it is: {:?}", on_pc(&world));
+    }
+
+    #[test]
+    fn a_refresh_asks_for_the_list_only_when_nothing_can_be_added_any_more() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        world.app().add("me/walls", None, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let collection = world.app().find("me/walls").unwrap();
+        let dir = world.app().folder(&world.app().settings()).join(&collection.dir);
+        let _busy = crate::files::try_lock(&dir.join(".lock")).unwrap();
+        world.http.requests.lock().unwrap().clear();
+        assert!(world.app().refresh(&collection, &|_| {}, &AtomicBool::new(false)).is_err());
+        assert_eq!(world.http.requests_containing("/git/trees/"), 0);
+    }
+
+    #[test]
+    fn half_a_picture_from_git_lfs_is_not_added() {
+        let world = world(&[]);
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a2146\nsize 9000\n";
+        world.http.forget();
+        world.http.repo("octo/art", &[("big.png", pointer.as_bytes())]);
+        let choice = choice(&world, &[0], Destination::Pc);
+        let media = "media/octo/art/c0ffee/big.png";
+        world.http.reply(media, 200, &[], image(1, 5000));
+        assert!(matches!(add(&world, &choice, &|_| None), Err(Error::Offline(_))));
+        assert_eq!((on_pc(&world), world.http.requests_containing(media)), (vec![], 3));
+        world.http.reply_once(media, 200, &[], image(1, 9000));
+        assert_eq!(add(&world, &choice, &|_| None).unwrap().text(), "Added 1 wallpaper to My wallpapers.");
+    }
+
+    #[test]
+    fn stopping_right_after_the_first_file_of_an_empty_repository_tells_that_it_is_there() {
+        let world = connected(&[]);
+        let (choice, cancel) = (choice(&world, &[1, 2, 3], Destination::Both), AtomicBool::new(false));
+        let stop = |event| cancel.store(matches!(event, Event::Progress { done: 1, .. }), Ordering::Relaxed);
+        let added = world.app().add_choice(&choice, &|_| None, &stop, &cancel).unwrap();
+        assert_eq!(added.text(), "Added 1 wallpaper to me/walls on GitHub and to My wallpapers. Stopped.");
+        assert_eq!((on_github(&world).len(), on_pc(&world)[0].1.len(), added.arrived.len()), (1, 1, 1));
+    }
+
+    #[test]
+    fn all_that_goes_wrong_is_reported() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        let choice = choice(&world, &[1, 2, 3], Destination::Both);
+        (0..2).for_each(|_| world.http.refuse_once("raw/octo/art/c0ffee/octo-art-1.png"));
+        // Where the folder for My wallpapers should be, there is a file.
+        let folder = world.app().folder(&world.app().settings());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("My wallpapers"), "in the way").unwrap();
+        let text = add(&world, &choice, &|_| None).unwrap().text();
+        assert!(text.starts_with("Added 2 wallpapers to me/walls on GitHub. 1 failed: "), "{text}");
+        assert!(text.contains(". Then something went wrong: "), "{text}");
+    }
+
+    #[test]
+    fn wallpapers_that_another_repository_has_too_stay_where_they_are() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        pick(&world, &[1, 2], Destination::Pc);
+        world.app().add("octo/art", None, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(on_pc(&world)[0], pc("My wallpapers", &["octo-art-1.png", "octo-art-2.png"]));
+    }
+
+    #[test]
+    fn the_key_can_be_forgotten_even_if_the_settings_have_a_mistake() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        std::fs::write(world.dir.path().join("settings/settings.json"), "{ oops").unwrap();
+        assert!(world.app().disconnect().is_err());
+        assert_eq!(*world.system.key.lock().unwrap(), None);
     }
 }

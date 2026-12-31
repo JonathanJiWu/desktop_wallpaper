@@ -494,11 +494,12 @@ impl Browser<'_> {
             return false;
         }
         match VIRTUAL_KEY(message.wParam.0 as u16) {
-            // The usual handling would do nothing while the button for that is disabled.
-            VK_RETURN if message.hwnd == self.item(LINK) => {
-                let is_shown = self.wanted() == *self.source.borrow();
-                self.command(if is_shown { self.default_button() } else { ADD }, BN_CLICKED);
-            }
+            // A repository is shown first. Only then, something can be added.
+            VK_RETURN if message.hwnd == self.item(LINK) => match self.wanted() {
+                Some(source) if Some(&source) != self.source.borrow().as_ref() => self.look(),
+                Some(_) => self.command(self.default_button(), BN_CLICKED),
+                None => self.command(SEARCH, BN_CLICKED),
+            },
             VK_RETURN if message.hwnd == self.item(PREVIEWS) => self.view(),
             VK_F11 => self.toggle_full_screen(),
             VK_ESCAPE if self.full_screen.is_on() => self.toggle_full_screen(),
@@ -956,6 +957,10 @@ impl Browser<'_> {
         let images = self.chosen_images(&preview);
         if images.is_empty() {
             return;
+        }
+        if self.app.github.key().is_none() {
+            // Perhaps the repository has been connected with the command line in the meantime.
+            self.app.sign_in();
         }
         let is_connected = self.app.settings().repository.is_some() && self.app.github.key().is_some();
         if self.destination().is_in_repository() && !is_connected {

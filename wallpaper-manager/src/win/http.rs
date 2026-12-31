@@ -53,6 +53,9 @@ fn open_session() -> Result<Handle> {
         let session =
             Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000).map_err(offline)?;
+        // Windows would send a key along to wherever a redirect leads.
+        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+        WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never)).map_err(offline)?;
         for (option, value) in [
             (WINHTTP_OPTION_DECOMPRESSION, WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE),
             (WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_PROTOCOL_FLAG_HTTP2),
@@ -274,14 +277,14 @@ mod tests {
     }
 
     #[test]
-    fn redirects_are_followed() {
-        let (target, _server) = serve(vec![reply("200 OK", "", b"here")]);
-        let (address, _redirect) =
-            serve(vec![reply("301 Moved Permanently", &format!("Location: {target}/new\r\n"), b"")]);
+    fn where_a_redirect_leads_is_for_the_caller_to_decide() {
+        let moved = reply("301 Moved Permanently", "Location: http://127.0.0.1:9/new\r\n", b"moved");
+        let (address, _server) = serve(vec![moved]);
         let mut response = get(&WinHttp::default(), &format!("{address}/old"), &[]).unwrap();
         let mut body = String::new();
         response.body.read_to_string(&mut body).unwrap();
-        assert_eq!((response.status, body.as_str()), (200, "here"));
+        assert_eq!((response.status, body.as_str()), (301, "moved"));
+        assert!(response.headers.contains(&("Location".into(), "http://127.0.0.1:9/new".into())));
     }
 
     #[test]

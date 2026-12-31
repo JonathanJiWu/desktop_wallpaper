@@ -126,7 +126,7 @@ impl App<'_> {
             Ok(collection)
         })?;
         self.system.announce();
-        let report = self.sync(&collection, &source, listing, on_event, cancel)?;
+        let report = self.sync(&collection, &source, Some(listing), on_event, cancel)?;
         collection.total = report.total;
         Ok((collection, report))
     }
@@ -138,14 +138,14 @@ impl App<'_> {
             let total = self.images(&self.store.load()?.0, collection).len();
             return Ok(Report { total, ..Report::default() });
         };
-        self.sync(collection, source, self.github.list_images(source)?, on_event, cancel)
+        self.sync(collection, source, None, on_event, cancel)
     }
 
     fn sync(
         &self,
         collection: &Collection,
         source: &Source,
-        listing: Listing,
+        listing: Option<Listing>,
         on_event: OnEvent,
         cancel: &AtomicBool,
     ) -> Result<Report> {
@@ -243,7 +243,7 @@ impl App<'_> {
     }
 
     /// Moves the downloaded wallpapers to another folder and keeps them there from now on.
-    pub fn set_folder(&self, folder: &Path) -> Result<()> {
+    pub fn set_folder(&self, folder: &Path, cancel: &AtomicBool) -> Result<()> {
         if !folder.is_absolute() {
             return Err(Error::new("Give the full path of the folder, for example D:\\Wallpapers."));
         }
@@ -266,7 +266,8 @@ impl App<'_> {
             return self.change_settings(|settings| settings.folder = Some(folder.into()));
         }
         for (index, collection) in settings.collections.iter().enumerate() {
-            let result = sync::check_idle(&old.join(&collection.dir)).and_then(|()| {
+            let go_on = if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
+            let result = go_on.and_then(|()| sync::check_idle(&old.join(&collection.dir))).and_then(|()| {
                 files::move_tree(&old.join(&collection.dir), &folder.join(&collection.dir)).map_err(failed)
             });
             if result.is_err() {
@@ -865,7 +866,10 @@ mod tests {
         world.add("cat/pics", 2);
         let current = world.current();
         let elsewhere = world.dir.path().join("else/where");
-        world.app().set_folder(&elsewhere).unwrap();
+        let before = world.app().settings();
+        assert_eq!(world.app().set_folder(&elsewhere, &AtomicBool::new(true)), Err(Error::Cancelled));
+        assert_eq!(world.app().settings(), before, "stopped before anything was moved");
+        world.app().set_folder(&elsewhere, &NO).unwrap();
         let settings = world.app().settings();
         assert_eq!(world.app().folder(&settings), elsewhere);
         assert_eq!(settings.collections.iter().map(|c| world.app().images(&settings, c).len()).sum::<usize>(), 5);
@@ -873,8 +877,8 @@ mod tests {
         assert_eq!(world.current(), current);
         world.app().next().unwrap();
         assert!(world.system.shown.lock().unwrap().last().unwrap().0.starts_with(&elsewhere));
-        world.app().set_folder(&elsewhere).unwrap();
-        assert!(world.app().set_folder(Path::new("relative")).is_err());
+        world.app().set_folder(&elsewhere, &NO).unwrap();
+        assert!(world.app().set_folder(Path::new("relative"), &NO).is_err());
     }
 
     #[test]
@@ -884,7 +888,7 @@ mod tests {
         let same = world.dir.path().join("wallpapers/../wallpapers/.");
         #[cfg(windows)]
         let same = PathBuf::from(same.to_string_lossy().to_uppercase());
-        world.app().set_folder(&same).unwrap();
+        world.app().set_folder(&same, &NO).unwrap();
         let settings = world.app().settings();
         let images = world.app().images(&settings, &settings.collections[0]);
         assert_eq!(images.iter().map(|image| image.size).collect::<Vec<_>>(), [2000, 2000, 2000]);
@@ -895,7 +899,7 @@ mod tests {
         let world = World::new();
         world.add("octo/walls", 3);
         for inside in ["wallpapers/octo__walls", "wallpapers/octo__walls/deep/er"] {
-            assert!(world.app().set_folder(&world.dir.path().join(inside)).is_err(), "{inside}");
+            assert!(world.app().set_folder(&world.dir.path().join(inside), &NO).is_err(), "{inside}");
         }
         let settings = world.app().settings();
         assert_eq!((world.app().images(&settings, &settings.collections[0]).len(), settings.folder), (3, None));
@@ -909,7 +913,7 @@ mod tests {
         let target = world.dir.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("cat__pics"), "a file where a folder should go").unwrap();
-        assert!(world.app().set_folder(&target).is_err());
+        assert!(world.app().set_folder(&target, &NO).is_err());
         let settings = world.app().settings();
         assert_eq!(settings.folder, None);
         assert_eq!(settings.collections.iter().map(|c| world.app().images(&settings, c).len()).sum::<usize>(), 5);

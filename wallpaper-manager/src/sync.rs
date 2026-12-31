@@ -205,12 +205,16 @@ impl Progress {
 }
 
 impl Job<'_> {
-    pub fn run(&self, listing: Listing) -> Result<Report> {
+    /// Without a listing, it asks for one.
+    pub fn run(&self, listing: Option<Listing>) -> Result<Report> {
         if self.cancelled() {
             return Err(Error::Cancelled);
         }
         fs::create_dir_all(self.dir).map_err(|error| files::cannot_save(self.dir, error))?;
         let _lock = lock(self.dir)?;
+        // Only now, or else something could have been added since, on GitHub and here, that isn't in it
+        // and would be deleted.
+        let listing = listing.map_or_else(|| self.github.list_images(self.source), Ok)?;
         delete_partial_downloads(self.dir);
         let before = Manifest::load(self.dir)?;
         if self.dir.join(NOTES).exists() {
@@ -522,7 +526,11 @@ pub fn put(dir: &Path, arrivals: &[Arrival]) -> Result<usize> {
                     fs::create_dir_all(target.parent().unwrap_or(dir))?;
                     files::replace(&part, &target)
                 };
-                save().map_err(|error| files::cannot_save(&target, error))?;
+                save().map_err(|error| {
+                    // It may be what fills the disk, and there must be room for the manifest.
+                    let _ = fs::remove_file(&part);
+                    files::cannot_save(&target, error)
+                })?;
                 count += 1;
             } else if !has_content(&target, &id) {
                 // The user's own, so try another name.
@@ -693,7 +701,7 @@ mod tests {
             let listing = github.list_images(&source)?;
             let job =
                 Job { github: &github, source: &source, dir: self.dir.path(), limit: self.limit, on_event, cancel };
-            job.run(listing)
+            job.run(Some(listing))
         }
 
         fn images(&self) -> Vec<String> {
@@ -735,6 +743,16 @@ mod tests {
         assert_eq!(fixture.read(&name), image(3, 2000));
         remove(dir).unwrap();
         assert_eq!(fixture.images(), Vec::<String>::new(), "they count as downloaded");
+    }
+
+    #[test]
+    fn a_single_file_that_cannot_be_put_in_its_place_leaves_nothing_behind() {
+        let fixture = Fixture::new();
+        let dir = fixture.dir.path();
+        std::fs::write(dir.join("best"), "in the way").unwrap();
+        assert!(put(dir, &arrivals(&[("sky.png", 1), ("best/sea.png", 2), ("sun.png", 3)])).is_err());
+        assert!(!fixture.dir.files().iter().any(|file| file.ends_with(".part")), "{:?}", fixture.dir.files());
+        assert_eq!(ids(dir), HashSet::from([sha(&image(1, 2000))]), "the first one is on record");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::github::{GitHub, Response, is_wallpaper, parse};
+use crate::github::{GitHub, Node, Response, is_wallpaper, parse};
 use crate::hash::git_id;
 use crate::names::unique_local_path;
 use crate::source::Source;
@@ -25,13 +25,16 @@ pub struct Upload<'a> {
     wait: Wait<'a>,
     key: String,
     branch: String,
-    /// Where the images are that the repository has, by the ids of their contents.
+    /// The latest commit that is known. None if the repository is still empty.
+    latest: Option<String>,
+    /// Where the images are, including the new ones, by the ids of their contents.
     known: HashMap<String, String>,
     /// What is in the folder, in lower case, because Windows wouldn't tell "Sky" from "sky".
     taken: HashSet<String>,
-    /// The paths and ids of the new files.
+    /// The ids and paths of the new files.
     entries: Vec<(String, String)>,
-    is_empty: bool,
+    /// How many have got there without a commit from here.
+    ahead: usize,
 }
 
 #[derive(Deserialize)]
@@ -39,19 +42,6 @@ struct About {
     default_branch: String,
     #[serde(default)]
     archived: bool,
-}
-
-#[derive(Deserialize)]
-struct Files {
-    tree: Vec<File>,
-}
-
-#[derive(Deserialize)]
-struct File {
-    path: String,
-    #[serde(rename = "type")]
-    kind: String,
-    sha: String,
 }
 
 #[derive(Deserialize)]
@@ -85,10 +75,11 @@ impl<'a> GitHub<'a> {
             wait,
             key,
             branch: String::new(),
+            latest: None,
             known: HashMap::new(),
             taken: HashSet::new(),
             entries: Vec::new(),
-            is_empty: false,
+            ahead: 0,
         };
         let response = upload.send("GET", "", None)?;
         if response.status == 404 {
@@ -100,97 +91,154 @@ impl<'a> GitHub<'a> {
             return Err(Error::new(format!("{} is archived, so nothing can be added to it.", source.name())));
         }
         upload.branch = source.branch.clone().unwrap_or(about.default_branch);
-
-        let address = format!("/git/trees/{}?recursive=1", url::encode(&upload.branch));
-        let response = upload.send("GET", &address, None)?;
-        match response.status {
-            200 => {}
-            409 => {
-                upload.is_empty = true;
-                return Ok(upload);
-            }
-            _ => return Err(upload.refusal(response)),
-        }
-        for File { path, kind, sha } in parse::<Files>(response)?.tree {
-            if let Some(name) = upload.name_in_folder(&path) {
-                upload.taken.insert(name.to_lowercase());
-            }
-            if kind == "blob" && is_wallpaper(&path) {
-                upload.known.insert(sha, path);
-            }
+        if let Some(latest) = upload.ask_for_latest()? {
+            upload.learn(latest)?;
         }
         Ok(upload)
     }
 }
 
 impl Upload<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.latest.is_none()
+    }
+
+    /// Where the repository has the image with this id, or will have it.
+    pub fn path_of(&self, id: &str) -> Option<&str> {
+        self.known.get(id).map(String::as_str)
+    }
+
     /// Finds out whether the key allows to add something, by means of a file that nobody will see.
     pub fn check(&self) -> Result<()> {
         // There is no such way for an empty repository.
-        if !self.is_empty {
+        if !self.is_empty() {
             self.ask("POST", "/git/blobs", Some(json!({ "content": "", "encoding": "utf-8" })))?;
         }
         Ok(())
     }
 
-    /// Adds a file unless the repository has it already. Returns its path there and whether it is
-    /// new. The message is for the case that this has to be a commit of its own.
-    pub fn add(&mut self, name: &str, content: &[u8], message: &str) -> Result<(String, bool)> {
+    /// The latest commit, or None if there is none yet.
+    fn ask_for_latest(&self) -> Result<Option<String>> {
+        let response = self.send("GET", &format!("/git/ref/heads/{}", url::encode_path(&self.branch)), None)?;
+        match response.status {
+            409 => Ok(None),
+            404 => {
+                let Source { owner, repo, .. } = self.source;
+                Err(Error::new(format!("{owner}/{repo} has no branch \"{}\".", self.branch)))
+            }
+            _ => Ok(Some(parse::<Reference>(self.accept(response)?)?.object.sha)),
+        }
+    }
+
+    /// Finds out what the repository has at its latest commit.
+    fn learn(&mut self, latest: String) -> Result<()> {
+        let (_, nodes) = self.github.list(self.source, &latest, &|address| self.request("GET", address, &[]))?;
+        self.known.clear();
+        self.taken.clear();
+        for Node { path, kind, sha, .. } in nodes {
+            let inside = self.source.within(&path);
+            if let Some(name) = inside.filter(|name| !name.contains('/')) {
+                self.taken.insert(name.to_lowercase());
+            }
+            // An image may be there several times. The one in the folder is the one that counts.
+            let (is_inside, is_image) = (inside.is_some(), is_wallpaper(inside.unwrap_or(&path)));
+            if kind == "blob" && is_image && (is_inside || !self.known.contains_key(&sha)) {
+                self.known.insert(sha, path);
+            }
+        }
+        self.latest = Some(latest);
+        Ok(())
+    }
+
+    /// Adds a file unless the repository has it already, and returns whether it is new. The message is
+    /// for the case that this has to be a commit of its own.
+    pub fn add(&mut self, name: &str, content: &[u8], message: &str) -> Result<bool> {
         if content.len() > LARGEST {
             return Err(Error::new(format!("{name} is too large for GitHub, which takes files of up to 100 MB.")));
         }
         let id = git_id(content);
-        if let Some(path) = self.known.get(&id) {
-            return Ok((path.clone(), false));
+        if self.known.contains_key(&id) {
+            return Ok(false);
         }
-        let name = unique_local_path(name, &id, &mut self.taken);
-        let folder = &self.source.folder;
-        let path = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+        let path = self.free_path(name, &id);
         let content = base64::encode(content);
-        if self.is_empty {
+        if self.is_empty() {
             // The only way to begin a repository.
             let mut file = json!({ "message": message, "content": content });
             if let Some(branch) = &self.source.branch {
                 file["branch"] = json!(branch);
             }
             self.ask("PUT", &format!("/contents/{}", url::encode_path(&path)), Some(file))?;
-            self.is_empty = false;
+            // There is a commit now. The next one looks at what is in it.
+            self.latest = Some(String::new());
+            self.known.insert(id, path);
+            self.ahead += 1;
         } else {
-            let blob: Object =
-                parse(self.ask("POST", "/git/blobs", Some(json!({ "content": content, "encoding": "base64" })))?)?;
-            self.entries.push((path.clone(), blob.sha));
+            let file = json!({ "content": content, "encoding": "base64" });
+            let blob: Object = parse(self.ask("POST", "/git/blobs", Some(file))?)?;
+            if blob.sha != id {
+                return Err(Error::new(format!("{name} was altered on the way to GitHub.")));
+            }
+            self.known.insert(id.clone(), path.clone());
+            self.entries.push((id, path));
         }
-        self.known.insert(id, path.clone());
-        Ok((path, true))
+        Ok(true)
     }
 
-    /// Makes everything visible that has been added since the last time.
-    pub fn commit(&mut self, message: &str) -> Result<()> {
-        if self.entries.is_empty() {
-            return Ok(());
-        }
-        let entry =
-            |(path, sha): &(String, String)| json!({ "path": path, "mode": "100644", "type": "blob", "sha": sha });
-        let entries: Vec<_> = self.entries.iter().map(entry).collect();
+    /// A path in the folder that no other file has.
+    fn free_path(&mut self, name: &str, id: &str) -> String {
+        let name = unique_local_path(name, id, &mut self.taken);
+        let folder = &self.source.folder;
+        if folder.is_empty() { name } else { format!("{folder}/{name}") }
+    }
+
+    /// Makes everything visible that has been added since the last time. Returns how many files that is.
+    pub fn commit(&mut self, message: &str) -> Result<usize> {
         let branch = url::encode_path(&self.branch);
-        for attempt in 1.. {
-            let latest: Reference = parse(self.ask("GET", &format!("/git/ref/heads/{branch}"), None)?)?;
-            let parent = latest.object.sha;
-            let commit: Commit = parse(self.ask("GET", &format!("/git/commits/{parent}"), None)?)?;
+        let mut attempt = 1;
+        while !self.entries.is_empty() {
+            let latest = self.ask_for_latest()?;
+            let latest = latest.ok_or_else(|| Error::new(format!("{} is empty again.", self.source.name())))?;
+            if self.latest.as_ref() != Some(&latest) {
+                self.make_way(latest.clone())?;
+                if self.entries.is_empty() {
+                    break;
+                }
+            }
+            let commit: Commit = parse(self.ask("GET", &format!("/git/commits/{latest}"), None)?)?;
+            let entry =
+                |(id, path): &(String, String)| json!({ "path": path, "mode": "100644", "type": "blob", "sha": id });
+            let entries: Vec<_> = self.entries.iter().map(entry).collect();
             let tree = json!({ "base_tree": commit.tree.sha, "tree": entries });
             let tree: Object = parse(self.ask("POST", "/git/trees", Some(tree))?)?;
-            let commit = json!({ "message": message, "tree": tree.sha, "parents": [parent] });
+            let commit = json!({ "message": message, "tree": tree.sha, "parents": [latest] });
             let commit: Object = parse(self.ask("POST", "/git/commits", Some(commit))?)?;
             let address = format!("/git/refs/heads/{branch}");
             let response = self.send("PATCH", &address, Some(json!({ "sha": commit.sha })))?;
             match response.status {
                 200..300 => {
-                    self.entries.clear();
-                    break;
+                    self.latest = Some(commit.sha);
+                    self.ahead += self.entries.drain(..).count();
                 }
                 // Someone else has added something in the meantime. So once more, on top of that.
                 409 | 422 if attempt < 4 => std::thread::sleep(self.github.retry_delay),
                 _ => return Err(self.refusal(response)),
+            }
+            attempt += 1;
+        }
+        Ok(std::mem::take(&mut self.ahead))
+    }
+
+    /// Someone else has changed the repository. A name that was free may be taken by now, and one of the
+    /// new files may be there already.
+    fn make_way(&mut self, latest: String) -> Result<()> {
+        let entries = std::mem::take(&mut self.entries);
+        self.learn(latest)?;
+        for (id, path) in entries {
+            if !self.known.contains_key(&id) {
+                let path = self.free_path(path.rsplit('/').next().unwrap_or(&path), &id);
+                self.known.insert(id.clone(), path.clone());
+                self.entries.push((id, path));
             }
         }
         Ok(())
@@ -216,18 +264,14 @@ impl Upload<'_> {
         }
     }
 
-    /// The name of a file or folder that is directly in the folder where the new files go.
-    fn name_in_folder<'p>(&self, path: &'p str) -> Option<&'p str> {
-        let folder = &self.source.folder;
-        let name = if folder.is_empty() { path } else { path.strip_prefix(folder)?.strip_prefix('/')? };
-        (!name.contains('/')).then_some(name)
-    }
-
     fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<Response> {
         let Source { owner, repo, .. } = self.source;
         let address = format!("{}/repos/{owner}/{repo}{path}", self.github.api);
-        let body = body.map(|body| body.to_string()).unwrap_or_default();
-        let send = || self.github.send(method, &address, Some(&self.key), body.as_bytes());
+        self.request(method, &address, body.map(|body| body.to_string()).unwrap_or_default().as_bytes())
+    }
+
+    fn request(&self, method: &str, address: &str, body: &[u8]) -> Result<Response> {
+        let send = || self.github.send(method, address, Some(&self.key), body);
         for _ in 0..3 {
             match send() {
                 Err(Error::RateLimited { minutes: Some(minutes) }) => (self.wait)(minutes)?,
@@ -298,10 +342,12 @@ mod tests {
         let github = with_key(&http);
         let source = Source::parse("me/walls/best").unwrap();
         let mut upload = github.upload(&source, NEVER).unwrap();
-        assert_eq!(upload.add("sea.png", &image(2, 900), "").unwrap(), ("best/sea.png".into(), true));
-        assert_eq!(upload.add("sky.png", &image(3, 900), "").unwrap(), ("best/sky.png".into(), true));
+        assert!(
+            upload.add("sea.png", &image(2, 900), "").unwrap() && upload.add("sky.png", &image(3, 900), "").unwrap()
+        );
         assert_eq!(files(&http), ["README.md", "best/old.png"], "nothing can be seen yet");
-        upload.commit("Add 2 wallpapers").unwrap();
+        assert_eq!(upload.commit("Add 2 wallpapers").unwrap(), 2);
+        assert_eq!(upload.path_of(&git_id(&image(3, 900))), Some("best/sky.png"));
         assert_eq!(files(&http), ["README.md", "best/old.png", "best/sea.png", "best/sky.png"]);
         assert_eq!(messages(&http), ["Begin", "Add 2 wallpapers"]);
         let own = http.own.lock().unwrap();
@@ -315,9 +361,32 @@ mod tests {
         let github = with_key(&http);
         let source = Source::parse("me/walls").unwrap();
         let mut upload = github.upload(&source, NEVER).unwrap();
-        assert_eq!(upload.add("other name.png", &image(1, 900), "").unwrap(), ("best/old.png".into(), false));
-        upload.commit("Nothing").unwrap();
-        assert_eq!(messages(&http), ["Begin"]);
+        assert!(!upload.add("other name.png", &image(1, 900), "").unwrap());
+        assert_eq!(upload.path_of(&git_id(&image(1, 900))), Some("best/old.png"));
+        assert_eq!((upload.commit("Nothing").unwrap(), messages(&http)), (0, vec!["Begin".into()]));
+    }
+
+    #[test]
+    fn of_several_places_the_one_in_the_folder_counts() {
+        let same = image(1, 900);
+        let http = host(&[("a/same.png", &same), ("best/same.png", &same), ("z/same.png", &same)]);
+        let github = with_key(&http);
+        let path_of = |link: &str| {
+            let source = Source::parse(link).unwrap();
+            github.upload(&source, NEVER).unwrap().path_of(&git_id(&same)).map(String::from)
+        };
+        assert_eq!(path_of("me/walls/best").as_deref(), Some("best/same.png"));
+        assert_eq!(path_of("me/walls/new").as_deref(), Some("a/same.png"), "it is there, wherever that is");
+    }
+
+    #[test]
+    fn a_folder_may_begin_with_a_dot() {
+        let http = host(&[(".config/walls/a.png", &image(1, 900)), (".github/b.png", &image(2, 900))]);
+        let github = with_key(&http);
+        let source = Source::parse("https://github.com/me/walls/tree/main/.config/walls").unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
+        assert!(!upload.add("again.png", &image(1, 900), "").unwrap());
+        assert!(upload.add("b.png", &image(2, 900), "").unwrap(), "that one is for the project");
     }
 
     #[test]
@@ -326,8 +395,9 @@ mod tests {
         let github = with_key(&http);
         let source = Source::parse("me/walls").unwrap();
         let mut upload = github.upload(&source, NEVER).unwrap();
-        let (first, _) = upload.add("sky.png", &image(2, 900), "").unwrap();
-        let (second, _) = upload.add("what?.png", &image(3, 900), "").unwrap();
+        upload.add("sky.png", &image(2, 900), "").unwrap();
+        upload.add("what?.png", &image(3, 900), "").unwrap();
+        let [first, second] = [2, 3].map(|n| upload.path_of(&git_id(&image(n, 900))).unwrap().to_string());
         assert_eq!(first, format!("sky-{}.png", &git_id(&image(2, 900))[..8]));
         assert_eq!(second, "what_.png", "Windows has to like the name, too");
         upload.commit("Add 2").unwrap();
@@ -342,9 +412,10 @@ mod tests {
         let mut upload = github.upload(&source, NEVER).unwrap();
         upload.check().unwrap();
         for n in 1..4 {
+            assert_eq!(upload.is_empty(), n == 1);
             upload.add(&format!("{n}.png"), &image(n, 900), "First").unwrap();
         }
-        upload.commit("Others").unwrap();
+        assert_eq!(upload.commit("Others").unwrap(), 3);
         assert_eq!(files(&http), ["1.png", "2.png", "3.png"]);
         assert_eq!(messages(&http), ["First", "Others"]);
     }
@@ -387,6 +458,77 @@ mod tests {
     }
 
     #[test]
+    fn what_someone_else_adds_at_the_same_time_is_never_replaced() {
+        let http = host(&[("old.png", &image(1, 900))]);
+        let github = with_key(&http);
+        let source = Source::parse("me/walls").unwrap();
+        let rival = |name: &str, n: usize| {
+            let mut own = http.own.lock().unwrap();
+            let own = own.as_mut().unwrap();
+            (own.races, own.rival) = (1, Some((name.into(), image(n, 900))));
+        };
+        let content_of = |path: &str| {
+            let own = http.own.lock().unwrap();
+            let own = own.as_ref().unwrap();
+            own.contents[&own.commits[own.head.as_ref().unwrap()][path]].clone()
+        };
+        // Another picture with the same name.
+        let mut upload = github.upload(&source, NEVER).unwrap();
+        upload.add("Sky.png", &image(2, 900), "").unwrap();
+        rival("sky.png", 3);
+        assert_eq!(upload.commit("Add 1").unwrap(), 1);
+        let path = upload.path_of(&git_id(&image(2, 900))).unwrap().to_string();
+        assert_eq!(path, format!("Sky-{}.png", &git_id(&image(2, 900))[..8]));
+        assert_eq!((content_of("sky.png"), content_of(&path)), (image(3, 900), image(2, 900)));
+        // The same picture with another name.
+        upload.add("sea.png", &image(4, 900), "").unwrap();
+        rival("ocean.png", 4);
+        assert_eq!(upload.commit("Add 1").unwrap(), 0, "there is nothing left to add");
+        assert_eq!(upload.path_of(&git_id(&image(4, 900))), Some("ocean.png"));
+        assert!(!files(&http).contains(&"sea.png".into()));
+    }
+
+    #[test]
+    fn in_a_very_large_repository_nothing_is_overlooked() {
+        let http = host(&[("best/a.png", &image(1, 900)), ("best/sky.png", &image(2, 900)), ("x.png", &image(3, 900))]);
+        http.own.lock().unwrap().as_mut().unwrap().is_huge = true;
+        let github = with_key(&http);
+        let source = Source::parse("me/walls/best").unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
+        assert!(!upload.add("again.png", &image(1, 900), "").unwrap());
+        upload.add("sky.png", &image(4, 900), "").unwrap();
+        upload.commit("Add 1").unwrap();
+        assert_eq!(files(&http).len(), 4, "none was replaced: {:?}", files(&http));
+    }
+
+    #[test]
+    fn a_branch_that_is_missing_is_not_blamed_on_the_key() {
+        let http = host(&[("old.png", &image(1, 900))]);
+        let source = Source::parse("https://github.com/me/walls/tree/new").unwrap();
+        let error = with_key(&http).upload(&source, NEVER).err().unwrap().to_string();
+        assert_eq!(error, "me/walls has no branch \"new\".");
+    }
+
+    #[test]
+    fn a_repository_may_have_another_name_by_now() {
+        let http = host(&[("old.png", &image(1, 900))]);
+        let blob = json!({ "sha": git_id(&image(2, 900)) }).to_string();
+        http.reply("POST api/repos/me/walls/git/blobs", 307, &[("Location", "api/repositories/7/git/blobs")], "");
+        http.reply("POST api/repositories/7/git/blobs", 201, &[], blob);
+        let (github, source) = (with_key(&http), Source::parse("me/walls").unwrap());
+        assert!(github.upload(&source, NEVER).unwrap().add("new.png", &image(2, 900), "").unwrap());
+    }
+
+    #[test]
+    fn a_file_that_does_not_arrive_as_it_was_is_an_error() {
+        let http = host(&[("old.png", &image(1, 900))]);
+        http.reply("POST api/repos/me/walls/git/blobs", 201, &[], r#"{ "sha": "of something else" }"#);
+        let (github, source) = (with_key(&http), Source::parse("me/walls").unwrap());
+        let error = github.upload(&source, NEVER).unwrap().add("new.png", &image(2, 900), "").unwrap_err();
+        assert!(error.to_string().contains("altered"), "{error}");
+    }
+
+    #[test]
     fn github_gets_the_break_it_wants() {
         let http = host(&[("old.png", &image(1, 900))]);
         let (github, source) = (with_key(&http), Source::parse("me/walls").unwrap());
@@ -399,7 +541,7 @@ mod tests {
         let blobs = "POST api/repos/me/walls/git/blobs";
         http.reply_once(blobs, 403, &[("Retry-After", "60")], "");
         http.reply_once(blobs, 429, &[("Retry-After", "100")], "");
-        assert!(upload.add("new.png", &image(2, 900), "").unwrap().1);
+        assert!(upload.add("new.png", &image(2, 900), "").unwrap());
         http.reply_once("PATCH api/repos/me/walls/git/refs/heads/main", 403, &[("Retry-After", "1")], "");
         upload.commit("Add 1").unwrap();
         assert_eq!((breaks.take(), files(&http)), (vec![1, 2, 1], vec!["new.png".into(), "old.png".into()]));

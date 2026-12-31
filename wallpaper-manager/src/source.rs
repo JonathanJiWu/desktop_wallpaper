@@ -108,13 +108,21 @@ impl Source {
     /// Whether whatever is in the other one is in this one, too.
     pub fn covers(&self, other: &Source) -> bool {
         let is_same = |ours: &str, theirs: &str| ours.eq_ignore_ascii_case(theirs);
-        // As in the name, the usual default branches count as not given.
-        let branch = |source: &Source| source.branch.clone().filter(|branch| !["main", "master"].contains(&&**branch));
-        let is_inside = |folder: &str| other.folder.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
+        let is_same_branch = match (&self.branch, &other.branch) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            // If only one is given, it is probably the default if it is one of the usual ones.
+            (Some(branch), None) | (None, Some(branch)) => ["main", "master"].contains(&branch.as_str()),
+            (None, None) => true,
+        };
         is_same(&self.owner, &other.owner)
             && is_same(&self.repo, &other.repo)
-            && branch(self) == branch(other)
-            && (self.folder.is_empty() || self.folder == other.folder || is_inside(&self.folder))
+            && is_same_branch
+            && (self.folder == other.folder || self.within(&other.folder).is_some())
+    }
+
+    /// The path of a file or folder from the folder of this source on. None if it isn't in there.
+    pub fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
+        if self.folder.is_empty() { Some(path) } else { path.strip_prefix(&self.folder)?.strip_prefix('/') }
     }
 
     /// How the collection is called everywhere: `owner/repo`, `owner/repo/folder`,
@@ -261,9 +269,13 @@ mod tests {
         ] {
             assert_eq!(all.covers(&other), covered, "{}", other.name());
         }
+        let [main, master] = ["main", "master"].map(|branch| source(Some(branch), ""));
+        assert!(main.covers(&all) && !main.covers(&master), "a repository may have both");
         let nature = source(None, "nature");
         assert!(nature.covers(&nature) && nature.covers(&source(None, "nature/sea")));
         assert!(!nature.covers(&all) && !nature.covers(&source(None, "nature2")));
+        assert_eq!((nature.within("nature/sea/a.png"), all.within("a.png")), (Some("sea/a.png"), Some("a.png")));
+        assert_eq!((nature.within("nature2/a.png"), nature.within("nature")), (None, None));
     }
 
     #[test]

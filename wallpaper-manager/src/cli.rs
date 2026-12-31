@@ -123,7 +123,9 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
         return Err(usage());
     }
 
-    if !["open", "exit", "startup"].contains(&command) {
+    // The key can be forgotten in any case, for example while the program is uninstalled.
+    let is_goodbye = command == "repository" && given.eq_ignore_ascii_case("none");
+    if !["open", "exit", "startup"].contains(&command) && !is_goodbye {
         // Better no answer than one as if there were no collections.
         app.store.load()?;
     }
@@ -208,7 +210,7 @@ fn execute(args: &[String], app: &App, terminal: &mut Terminal) -> Result<(), Fa
                 // "D:\\Wallpapers\\" arrives with the closing quote, which the backslash protects.
                 let folder = std::path::absolute(Path::new(given.trim_end_matches('"')))
                     .map_err(|error| Error::new(error.to_string()))?;
-                app.set_folder(&folder)?;
+                app.set_folder(&folder, terminal.cancel)?;
             }
             writeln!(out, "Wallpapers are kept in {}", app.folder(&app.settings()).display())?;
         }
@@ -287,13 +289,16 @@ fn pick(app: &App, args: &[&str], terminal: &mut Terminal) -> Result<(), Failure
     let help = "Give the link of a single picture, as your browser shows it: \
                 https://github.com/owner/repository/blob/main/picture.jpg";
     let (source, path) = Source::parse_file(&link.join(" ")).ok_or_else(|| Failure::Usage(help.into()))?;
-    let (listing, _) = app.github.glance(&source)?;
+    // Only its folder, which is quicker if the repository is very large, and whose name may begin with a
+    // dot.
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
+    let listing = app.github.list_images(&Source { folder, ..source.clone() })?;
     let image = listing.images.into_iter().find(|image| image.path == path);
     let image = image.ok_or_else(|| Error::new(format!("{} has no wallpaper called {path}.", source.name())))?;
     let choice = Choice { source, commit: listing.commit, images: vec![image], to };
     let added =
         with_progress(&path, false, terminal, |on_event, cancel| app.add_choice(&choice, &|_| None, on_event, cancel))?;
-    if added.error.is_some() {
+    if added.error.is_some() || added.end.is_some() {
         writeln!(terminal.err, "{}", added.text())?;
         return Err(Failure::Reported);
     }
@@ -754,8 +759,31 @@ mod tests {
             ok(&world, "repository me/walls/new"),
             "Connected. Wallpapers you pick are added to me/walls/new.\n"
         );
+        // Where they go if nothing is said is what was chosen last.
+        world.app().set_destination(Destination::Repository).unwrap();
+        let other = PICTURE.replace("-1.png", "-2.png");
+        assert_eq!(ok(&world, &format!("pick {other}")), "Added 1 wallpaper to me/walls/new on GitHub.\n");
         assert!(ok(&world, "repository none").contains("no longer connected"));
         assert_eq!((world.app().settings().repository, world.app().github.key()), (None, None));
+    }
+
+    #[test]
+    fn the_key_can_be_forgotten_whatever_the_settings_say() {
+        let world = world();
+        *world.http.own.lock().unwrap() = Some(OwnRepo::new("me/walls", &[("a.png", &image(1, 900))]));
+        assert_eq!(run_with_secret(&world, "repository me/walls", KEY).code, 0);
+        std::fs::write(world.dir.path().join("settings/settings.json"), "{ oops").unwrap();
+        assert!(run(&world, "repository").err.contains("mistake"));
+        assert_eq!(run(&world, "repository none").code, 1, "it still says that there is one");
+        assert_eq!(world.app().github.key(), None);
+    }
+
+    #[test]
+    fn a_wallpaper_can_be_picked_from_a_folder_with_a_dot() {
+        let world = world();
+        world.http.repo("octo/dots", &[(".config/walls/sea.png", &image(1, 900)), ("README.md", b"Hi")]);
+        let link = "https://github.com/octo/dots/blob/HEAD/.config/walls/sea.png";
+        assert_eq!(ok(&world, &format!("pick {link} to pc")), "Added 1 wallpaper to My wallpapers.\n");
     }
 
     #[test]

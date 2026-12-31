@@ -264,14 +264,16 @@ fn work(app: &App, queue: Receiver<(Job, Stop)>, tell: impl Fn(Update) + Sync) {
                             let arrived: HashSet<_> = added.arrived.iter().collect();
                             missing.retain(|id| !arrived.contains(id));
                         }
-                        match added.error {
-                            None | Some(Error::Cancelled) => Ok(added.text()),
-                            Some(_) => Err(Error::new(added.text())),
+                        match (&added.error, &added.end) {
+                            (None, None | Some(Error::Cancelled)) => Ok(added.text()),
+                            _ => Err(Error::new(added.text())),
                         }
                     })
                 }
                 Job::Refresh(collection) => app.refresh(&collection, &on_event, cancel).and_then(report),
-                Job::Move(folder) => app.set_folder(&folder).map(|()| format!("Wallpapers are now kept in {name}")),
+                Job::Move(folder) => {
+                    app.set_folder(&folder, cancel).map(|()| format!("Wallpapers are now kept in {name}"))
+                }
             }
         };
         tell(Update::Done { result, important, news: news.get(), added, picked });

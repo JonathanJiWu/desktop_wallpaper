@@ -10,8 +10,12 @@ use crate::{Error, Result, url};
 
 /// The one network operation the app needs. Implemented with WinHTTP on Windows.
 pub trait Http: Sync {
+    /// Doesn't follow redirects, because it can't know who may see the headers.
     fn send(&self, request: &Request) -> Result<Response>;
 }
+
+/// Reads an address, with whatever key is right for that.
+type Get<'g> = &'g dyn Fn(&str) -> Result<Response>;
 
 pub struct Request<'a> {
     pub method: &'a str,
@@ -27,9 +31,12 @@ pub struct Response {
 }
 
 impl Response {
+    fn header(&self, header: &str) -> Option<&str> {
+        self.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(header)).map(|(_, value)| value.trim())
+    }
+
     fn number(&self, header: &str) -> Option<u64> {
-        let (_, value) = self.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(header))?;
-        value.trim().parse().ok()
+        self.header(header)?.parse().ok()
     }
 
     pub(crate) fn bytes(mut self) -> Result<Vec<u8>> {
@@ -112,15 +119,24 @@ impl<'a> GitHub<'a> {
     /// Finds the images without downloading anything else: one request returns the names, sizes
     /// and content ids of every file.
     pub fn list_images(&self, source: &Source) -> Result<Listing> {
-        let mut nodes = Vec::new();
-        let commit = self.collect(source, source.branch.as_deref().unwrap_or("HEAD"), "", &mut nodes)?;
+        let (commit, nodes) =
+            self.list(source, source.branch.as_deref().unwrap_or("HEAD"), &|address| self.get(address))?;
         Ok(Listing { commit, images: images_of(source, nodes)? })
+    }
+
+    /// Everything in a repository, or at least in the folder of the source and on the way there, and
+    /// the commit that `reference` stands for.
+    pub(crate) fn list(&self, source: &Source, reference: &str, get: Get) -> Result<(String, Vec<Node>)> {
+        let mut nodes = Vec::new();
+        let commit = self.collect(source, reference, "", get, &mut nodes)?;
+        Ok((commit, nodes))
     }
 
     /// The same with a single request. GitHub cuts off very long listings. If this was one, the
     /// second value is false.
     pub fn glance(&self, source: &Source) -> Result<(Listing, bool)> {
-        let Tree { sha, tree, truncated } = self.tree(source, source.branch.as_deref().unwrap_or("HEAD"), true)?;
+        let reference = source.branch.as_deref().unwrap_or("HEAD");
+        let Tree { sha, tree, truncated } = self.tree(source, reference, true, &|address| self.get(address))?;
         let too_large = |_| Error::new(format!("{} is too large for a preview.", source.name()));
         let images = images_of(source, tree);
         let images = if truncated { images.map_err(too_large)? } else { images? };
@@ -129,27 +145,34 @@ impl<'a> GitHub<'a> {
 
     /// Gathers everything below `reference` and returns the commit it stands for. GitHub cuts off
     /// very long listings; those are fetched again one folder at a time.
-    fn collect(&self, source: &Source, reference: &str, prefix: &str, nodes: &mut Vec<Node>) -> Result<String> {
-        let mut tree = self.tree(source, reference, true)?;
+    fn collect(
+        &self,
+        source: &Source,
+        reference: &str,
+        prefix: &str,
+        get: Get,
+        nodes: &mut Vec<Node>,
+    ) -> Result<String> {
+        let mut tree = self.tree(source, reference, true, get)?;
         let truncated = tree.truncated;
         if truncated {
-            tree = self.tree(source, reference, false)?;
+            tree = self.tree(source, reference, false, get)?;
         }
         for mut node in tree.tree {
             node.path = format!("{prefix}{}", node.path);
             if truncated && node.kind == "tree" && on_the_way(&node.path, &source.folder) {
-                self.collect(source, &node.sha, &format!("{}/", node.path), nodes)?;
+                self.collect(source, &node.sha, &format!("{}/", node.path), get, nodes)?;
             }
             nodes.push(node);
         }
         Ok(tree.sha)
     }
 
-    fn tree(&self, source: &Source, reference: &str, recursive: bool) -> Result<Tree> {
+    fn tree(&self, source: &Source, reference: &str, recursive: bool, get: Get) -> Result<Tree> {
         let Source { owner, repo, .. } = source;
         let query = if recursive { "?recursive=1" } else { "" };
         let address = format!("{}/repos/{owner}/{repo}/git/trees/{}{query}", self.api, url::encode(reference));
-        let response = self.get(&address)?;
+        let response = get(&address)?;
         let what = match &source.branch {
             Some(branch) => format!("Branch \"{branch}\" of {owner}/{repo}"),
             None => format!("{owner}/{repo}"),
@@ -215,16 +238,38 @@ impl<'a> GitHub<'a> {
         let key = if self.token.is_none() && is_good { self.key() } else { None };
         if key.is_some() {
             let response = self.send("GET", address, key.as_deref(), &[])?;
-            if response.status != 401 {
-                return Ok(response);
+            match response.status {
+                401 => self.key_refused.store(true, Ordering::Relaxed),
+                // Some organizations don't accept every kind of key, even for what everyone can read,
+                // and where the files are, a key that isn't good any more leads to a 404.
+                403 | 404 => {}
+                _ => return Ok(response),
             }
-            self.key_refused.store(true, Ordering::Relaxed);
         }
         self.send("GET", address, self.token.as_deref(), &[])
     }
 
-    /// Sends a request, trying again a moment later if GitHub or the connection hiccups.
+    /// Sends a request and follows it to wherever GitHub sends it, for example because a repository
+    /// has another name by now. The key is only for GitHub itself.
     pub(crate) fn send(&self, method: &str, address: &str, key: Option<&str>, body: &[u8]) -> Result<Response> {
+        let mut address = address.to_string();
+        for _ in 0..5 {
+            let is_ours = [&self.api, &self.raw, &self.media]
+                .into_iter()
+                .any(|base| address.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/')));
+            let response = self.send_to(method, &address, key.filter(|_| is_ours), body)?;
+            let next = match response.status {
+                301 | 302 | 307 | 308 => response.header("Location").and_then(|next| join(&address, next)),
+                _ => return Ok(response),
+            };
+            address = next.ok_or_else(|| Error::new("GitHub sent an answer that makes no sense. Try again later."))?;
+        }
+        Err(Error::new("GitHub sends the program round in circles. Try again later."))
+    }
+
+    /// Sends a request to one address, trying again a moment later if GitHub or the connection
+    /// hiccups.
+    fn send_to(&self, method: &str, address: &str, key: Option<&str>, body: &[u8]) -> Result<Response> {
         let bearer = key.map(|key| format!("Bearer {key}"));
         let headers: Vec<_> = bearer.iter().map(|value| ("Authorization", value.as_str())).collect();
         let request = Request { method, address, headers: &headers, body };
@@ -237,6 +282,18 @@ impl<'a> GitHub<'a> {
         }
         check_rate_limit(self.http.send(&request)?)
     }
+}
+
+/// The address that a redirect leads to. None if it makes no sense, or if it is less secure.
+fn join(address: &str, next: &str) -> Option<String> {
+    let next = match next.strip_prefix('/') {
+        Some(path) => {
+            let (scheme, rest) = address.split_once("://")?;
+            format!("{scheme}://{}/{path}", rest.split('/').next()?)
+        }
+        None => next.into(),
+    };
+    (next.starts_with("https://") || !address.starts_with("https://")).then_some(next)
 }
 
 /// The images that a collection consists of.
@@ -269,12 +326,12 @@ struct Tree {
 }
 
 #[derive(Deserialize)]
-struct Node {
-    path: String,
+pub(crate) struct Node {
+    pub path: String,
     mode: String,
     #[serde(rename = "type")]
-    kind: String,
-    sha: String,
+    pub kind: String,
+    pub sha: String,
     #[serde(default)]
     size: u64,
 }
@@ -587,6 +644,47 @@ mod tests {
         github.set_key(Some("new key".into()));
         github.list_images(&walls()).unwrap();
         assert_eq!(sent().collect::<Vec<_>>(), ["Bearer new key"]);
+    }
+
+    #[test]
+    fn a_key_that_an_organization_does_not_want_is_left_out() {
+        let http = FakeHttp::default();
+        http.repo("octo/walls", &[("a.png", &image(1, 2000))]);
+        let github = github(&http);
+        github.set_key(Some("key".into()));
+        let sent = || std::mem::take(&mut *http.sent_headers.lock().unwrap()).len();
+        for _ in 0..2 {
+            http.reply_once(TREE, 403, &[], r#"{ "message": "octo forbids access via a fine-grained key" }"#);
+            github.list_images(&walls()).unwrap();
+            assert_eq!((sent(), http.requests.lock().unwrap().drain(..).count()), (1, 2), "elsewhere it is good");
+        }
+    }
+
+    #[test]
+    fn it_goes_where_github_sends_it_but_takes_the_key_only_to_github() {
+        let http = FakeHttp::default();
+        let github = github(&http);
+        http.reply("POST api/repos/old/name", 307, &[("Location", "api/repositories/7")], "");
+        http.reply("POST api/repositories/7", 301, &[("location", "apical/7")], "");
+        http.reply("POST apical/7", 201, &[], "done");
+        let response = github.send("POST", "api/repos/old/name", Some("key"), b"content").unwrap();
+        assert_eq!((response.status, response.bytes().unwrap().as_slice()), (201, b"done".as_slice()));
+        assert_eq!(*http.sent_bodies.lock().unwrap(), [b"content"; 3]);
+        assert_eq!(http.sent_headers.lock().unwrap().len(), 2, "not to the last one");
+
+        http.reply("api/circle", 302, &[("Location", "api/circle")], "");
+        assert!(github.send("GET", "api/circle", None, &[]).err().unwrap().to_string().contains("circles"));
+        http.reply("api/nowhere", 302, &[], "");
+        assert!(github.send("GET", "api/nowhere", None, &[]).err().unwrap().to_string().contains("no sense"));
+    }
+
+    #[test]
+    fn redirects_can_be_short_but_not_less_secure() {
+        let joined = |next: &str| join("https://api.github.com/repos/a/b?c", next);
+        assert_eq!(joined("/repositories/7").as_deref(), Some("https://api.github.com/repositories/7"));
+        assert_eq!(joined("https://github.com/x").as_deref(), Some("https://github.com/x"));
+        assert_eq!(joined("http://api.github.com/x"), None);
+        assert_eq!(join("http://127.0.0.1:80/a", "/b").as_deref(), Some("http://127.0.0.1:80/b"));
     }
 
     #[test]

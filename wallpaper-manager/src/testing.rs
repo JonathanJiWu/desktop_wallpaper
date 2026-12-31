@@ -50,6 +50,7 @@ pub struct FakeHttp {
     /// The addresses, after the method if that isn't GET.
     pub requests: Mutex<Vec<String>>,
     pub sent_headers: Mutex<Vec<(String, String)>>,
+    pub sent_bodies: Mutex<Vec<Vec<u8>>>,
     /// A repository that can be changed.
     pub own: Mutex<Option<OwnRepo>>,
 }
@@ -112,6 +113,7 @@ impl Http for FakeHttp {
         let address = if *method == "GET" { address.to_string() } else { format!("{method} {address}") };
         self.requests.lock().unwrap().push(address.clone());
         self.sent_headers.lock().unwrap().extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        self.sent_bodies.lock().unwrap().push(request.body.into());
         let mut replies = self.replies.lock().unwrap();
         let mut own = self.own.lock().unwrap();
         let first = self.once.lock().unwrap().get_mut(&address).and_then(VecDeque::pop_front);
@@ -152,8 +154,11 @@ pub struct OwnRepo {
     pub messages: Vec<String>,
     /// The latest commit, unless the repository is empty.
     pub head: Option<String>,
-    /// Someone else is faster this many times.
+    /// Someone else is faster this many times, and adds this file, if there is one.
     pub races: usize,
+    pub rival: Option<(String, Vec<u8>)>,
+    /// Listings of everything are cut off.
+    pub is_huge: bool,
 }
 
 impl OwnRepo {
@@ -205,10 +210,30 @@ impl OwnRepo {
         match (request.method, path) {
             ("GET", "") => respond(200, json!({ "default_branch": "main", "archived": false })),
             ("GET", _) if head.is_none() => empty(),
-            ("GET", "/git/trees/HEAD?recursive=1" | "/git/trees/main?recursive=1") => {
-                let of_file = |(path, id): (&String, &String)| node(path, id, self.contents[id].len());
-                let tree: Vec<_> = self.commits[&head.clone()?].iter().map(of_file).collect();
-                respond(200, json!({ "sha": head, "tree": tree, "truncated": false }))
+            ("GET", path) if path.starts_with("/git/trees/") => {
+                let (reference, everything) = match path["/git/trees/".len()..].split_once('?') {
+                    Some((reference, _)) => (url::decode(reference), true),
+                    None => (url::decode(&path["/git/trees/".len()..]), false),
+                };
+                // Folders go by the commit and their path.
+                let (commit, folder) = reference.split_once(':').unwrap_or((&reference, ""));
+                let commit = if ["HEAD", "main"].contains(&commit) { head? } else { commit.into() };
+                let (mut tree, mut folders) = (Vec::new(), Vec::new());
+                for (path, id) in self.commits.get(&commit)? {
+                    let Some(path) = path.strip_prefix(folder) else { continue };
+                    match path.split_once('/').filter(|_| !everything) {
+                        None => tree.push(node(path, id, self.contents[id].len())),
+                        Some((name, _)) if folders.contains(&name) => {}
+                        Some((name, _)) => {
+                            folders.push(name);
+                            let id = format!("{commit}:{folder}{name}/");
+                            tree.push(json!({ "path": name, "mode": "040000", "type": "tree", "sha": id }));
+                        }
+                    }
+                }
+                let is_cut = self.is_huge && everything && folder.is_empty();
+                tree.truncate(if is_cut { 1 } else { tree.len() });
+                respond(200, json!({ "sha": commit, "tree": tree, "truncated": is_cut }))
             }
             ("GET", "/git/ref/heads/main") => respond(200, json!({ "object": { "sha": head } })),
             ("GET", path) => {
@@ -251,8 +276,10 @@ impl OwnRepo {
                 if self.races > 0 {
                     self.races -= 1;
                     let mut tree = self.commits[&head?].clone();
-                    let id = self.keep(format!("race {}", self.races).into_bytes());
-                    tree.insert(format!("race-{}.txt", self.races), id);
+                    let mine = (format!("race-{}.txt", self.races), format!("race {}", self.races).into_bytes());
+                    let (path, content) = self.rival.take().unwrap_or(mine);
+                    let id = self.keep(content);
+                    tree.insert(path, id);
                     self.messages.pop();
                     self.commit("Someone else was faster", tree);
                     return respond(422, json!({ "message": "Update is not a fast forward" }));

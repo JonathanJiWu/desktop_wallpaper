@@ -256,6 +256,8 @@ impl Handler for Gallery<'_> {
                 self.step(-(turned / WHEEL_DELTA as i32) as isize);
             }
             WM_TIMER => self.rest(),
+            // While there is a message in front, the mouse doesn't bring back its pointer.
+            WM_ENABLE => self.stay_awake(),
             // Without a pointer, only the picture is left.
             WM_SETCURSOR if !self.has_bar.get() => {
                 // SAFETY: plain call.
