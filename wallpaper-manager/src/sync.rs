@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -490,7 +490,7 @@ pub fn scan(dir: &Path) -> Vec<LocalImage> {
 pub struct Arrival {
     /// Where it should go within the collection.
     pub name: String,
-    pub content: Vec<u8>,
+    pub content: Arc<Vec<u8>>,
 }
 
 /// Puts files into a collection, except those it has already. Returns how many are new.
@@ -711,7 +711,10 @@ mod tests {
 
     /// Files to put into a collection, each with a name and a number that decides its content.
     fn arrivals(files: &[(&str, usize)]) -> Vec<Arrival> {
-        files.iter().map(|(name, number)| Arrival { name: name.to_string(), content: image(*number, 2000) }).collect()
+        files
+            .iter()
+            .map(|(name, number)| Arrival { name: name.to_string(), content: Arc::new(image(*number, 2000)) })
+            .collect()
     }
 
     #[test]

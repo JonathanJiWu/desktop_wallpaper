@@ -291,7 +291,8 @@ fn pick(app: &App, args: &[&str], terminal: &mut Terminal) -> Result<(), Failure
     let image = listing.images.into_iter().find(|image| image.path == path);
     let image = image.ok_or_else(|| Error::new(format!("{} has no wallpaper called {path}.", source.name())))?;
     let choice = Choice { source, commit: listing.commit, images: vec![image], to };
-    let added = with_progress(&path, false, terminal, |on_event, cancel| app.add_choice(&choice, on_event, cancel))?;
+    let added =
+        with_progress(&path, false, terminal, |on_event, cancel| app.add_choice(&choice, &|_| None, on_event, cancel))?;
     if added.error.is_some() {
         writeln!(terminal.err, "{}", added.text())?;
         return Err(Failure::Reported);

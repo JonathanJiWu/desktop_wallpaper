@@ -2,6 +2,7 @@
 //! a repository of the user's own, or to both.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -22,6 +23,9 @@ pub struct Choice {
     pub to: Destination,
 }
 
+/// Finds the content of an image if it has been loaded already, for example to show it.
+pub type Known<'a> = &'a dyn Fn(&RemoteImage) -> Option<Arc<Vec<u8>>>;
+
 /// What came of it.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Added {
@@ -40,9 +44,9 @@ const BATCH: usize = 100 << 20;
 impl App<'_> {
     /// Adds single wallpapers of a repository to the user's own. Fails only if nothing has been
     /// added.
-    pub fn add_choice(&self, choice: &Choice, on_event: OnEvent, cancel: &AtomicBool) -> Result<Added> {
+    pub fn add_choice(&self, choice: &Choice, known: Known, on_event: OnEvent, cancel: &AtomicBool) -> Result<Added> {
         let mut added = Added::default();
-        match self.deliver(choice, &mut added, on_event, cancel) {
+        match self.deliver(choice, known, &mut added, on_event, cancel) {
             Err(error) if added.places.is_empty() => return Err(error),
             Err(error) => _ = added.error.get_or_insert(error),
             Ok(()) => {}
@@ -50,7 +54,14 @@ impl App<'_> {
         Ok(added)
     }
 
-    fn deliver(&self, choice: &Choice, added: &mut Added, on_event: OnEvent, cancel: &AtomicBool) -> Result<()> {
+    fn deliver(
+        &self,
+        choice: &Choice,
+        known: Known,
+        added: &mut Added,
+        on_event: OnEvent,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         let Choice { source, commit, images, to } = choice;
         let repository = match self.store.load()?.0.repository {
             _ if !to.is_in_repository() => None,
@@ -63,8 +74,10 @@ impl App<'_> {
         let (count, bytes) = (images.len(), images.iter().map(|image| image.size).sum());
         on_event(Event::Found { total: count, to_download: count, bytes });
         let (mut batch, mut size, mut done_bytes, mut uploaded) = (Vec::new(), 0, 0, Vec::new());
+        let go_on = || if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
         for (number, image) in (1..).zip(images) {
-            match self.fetch(source, commit, image, cancel) {
+            go_on()?;
+            match self.fetch(source, commit, image, known, cancel) {
                 Ok(content) => {
                     added.loaded += 1;
                     done_bytes += content.len() as u64;
@@ -90,6 +103,7 @@ impl App<'_> {
             on_event(Event::Progress { done: number, to_download: count, bytes: done_bytes });
 
             if number == count || size > BATCH {
+                go_on()?;
                 if let (Some(upload), Some(repository)) = (&mut upload, &repository) {
                     upload.commit(&message(source, commit, &uploaded))?;
                     added.note(format!("{} on GitHub", repository.name()), uploaded.len());
@@ -105,18 +119,29 @@ impl App<'_> {
         Ok(())
     }
 
-    /// Loads an image and makes sure that it is the one that GitHub has listed.
-    fn fetch(&self, source: &Source, commit: &str, image: &RemoteImage, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    /// Loads an image unless it is known, and makes sure that it is the one that GitHub has listed.
+    fn fetch(
+        &self,
+        source: &Source,
+        commit: &str,
+        image: &RemoteImage,
+        known: Known,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<Vec<u8>>> {
+        // The id of an image in Git LFS is that of its pointer.
+        let is_right = |content: &[u8]| image.size <= MAX_LFS_POINTER || git_id(content) == image.sha;
+        if let Some(content) = known(image).filter(|content| is_right(content)) {
+            return Ok(content);
+        }
         let still = || !cancel.load(Ordering::Relaxed);
         for attempt in 1.. {
             match self.load_up_to(u64::MAX, source, commit, image, &still) {
                 Err(Error::Offline(_)) if attempt < 3 && still() => thread::sleep(self.github.retry_delay * attempt),
-                // The id of an image in Git LFS is that of its pointer.
-                Ok(content) if image.size > MAX_LFS_POINTER && git_id(&content) != image.sha => {
+                Ok(content) if !is_right(&content) => {
                     let problem = "the download was incomplete or altered on the way.";
                     return Err(Error::new(format!("{}: {problem}", image.path)));
                 }
-                result => return result,
+                result => return result.map(Arc::new),
             }
         }
         unreachable!("the last attempt returns")
@@ -334,7 +359,11 @@ mod tests {
     }
 
     fn pick(world: &World, numbers: &[usize], to: Destination) -> Added {
-        world.app().add_choice(&choice(world, numbers, to), &|_| {}, &AtomicBool::new(false)).unwrap()
+        add(world, &choice(world, numbers, to), &|_| None).unwrap()
+    }
+
+    fn add(world: &World, choice: &Choice, known: Known) -> Result<Added> {
+        world.app().add_choice(choice, known, &|_| {}, &AtomicBool::new(false))
     }
 
     fn on_github(world: &World) -> Vec<String> {
@@ -445,11 +474,11 @@ mod tests {
         let world = connected(&[("old.png", &image(1, 900))]);
         *world.system.key.lock().unwrap() = Some("expired".into());
         let choice = choice(&world, &[1], Destination::Both);
-        let error = world.app().add_choice(&choice, &|_| {}, &AtomicBool::new(false)).unwrap_err().to_string();
+        let error = add(&world, &choice, &|_| None).unwrap_err().to_string();
         assert!(error.contains("The key doesn't allow"), "{error}");
         assert_eq!((on_pc(&world), on_github(&world)), (vec![], vec!["old.png".into()]));
         world.app().disconnect().unwrap();
-        let error = world.app().add_choice(&choice, &|_| {}, &AtomicBool::new(false)).unwrap_err().to_string();
+        let error = add(&world, &choice, &|_| None).unwrap_err().to_string();
         assert!(error.contains("haven't connected"), "{error}");
         assert_eq!(*world.system.key.lock().unwrap(), None);
     }
@@ -462,7 +491,7 @@ mod tests {
         choice.images[2].sha = "of something else".into();
         let progress = std::sync::Mutex::new(Vec::new());
         let note = |event| progress.lock().unwrap().push(event);
-        let added = world.app().add_choice(&choice, &note, &AtomicBool::new(false)).unwrap();
+        let added = world.app().add_choice(&choice, &|_| None, &note, &AtomicBool::new(false)).unwrap();
         let text = added.text();
         assert!(text.starts_with("Added 1 wallpaper to me/walls on GitHub and to My wallpapers. 2 failed: "), "{text}");
         assert_eq!(on_github(&world), ["octo-art-1.png", "old.png"]);
@@ -487,8 +516,41 @@ mod tests {
                 cancel.store(true, Ordering::Relaxed);
             }
         };
-        assert_eq!(world.app().add_choice(&choice, &stop, &cancel), Err(Error::Cancelled));
+        for known in [None, Some(())] {
+            cancel.store(false, Ordering::Relaxed);
+            let known = |wanted: &RemoteImage| {
+                let number = choice.images.iter().position(|image| image == wanted).unwrap() + 1;
+                known.map(|()| Arc::new(image(8000 + number, 2000)))
+            };
+            world.http.requests.lock().unwrap().clear();
+            assert_eq!(world.app().add_choice(&choice, &known, &stop, &cancel), Err(Error::Cancelled));
+            assert_eq!((on_pc(&world), on_github(&world)), (vec![], vec!["old.png".into()]));
+            assert_eq!(world.http.requests_containing("/git/blobs"), 2, "nothing is sent after that");
+        }
+    }
+
+    #[test]
+    fn stopping_at_the_last_moment_is_still_possible() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        let cancel = AtomicBool::new(false);
+        let stop = |event| cancel.store(matches!(event, Event::Progress { done: 2, .. }), Ordering::Relaxed);
+        let choice = choice(&world, &[1, 2], Destination::Both);
+        assert_eq!(world.app().add_choice(&choice, &|_| None, &stop, &cancel), Err(Error::Cancelled));
         assert_eq!((on_pc(&world), on_github(&world)), (vec![], vec!["old.png".into()]));
+    }
+
+    #[test]
+    fn what_is_known_is_not_loaded_again() {
+        let world = world(&[]);
+        let choice = choice(&world, &[1, 2], Destination::Pc);
+        // One is there, of the other only the beginning.
+        let known = |wanted: &RemoteImage| {
+            let content = image(8001, 2000);
+            Some(Arc::new(if *wanted == choice.images[0] { content } else { content[..100].to_vec() }))
+        };
+        assert_eq!(add(&world, &choice, &known).unwrap().text(), "Added 2 wallpapers to My wallpapers.");
+        assert_eq!(world.http.requests_containing("raw/"), 1);
+        assert_eq!(world.app().own_ids(), HashSet::from([1, 2].map(|n| sha(&image(8000 + n, 2000)))));
     }
 
     #[test]
