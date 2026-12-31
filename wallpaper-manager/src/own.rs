@@ -223,13 +223,14 @@ impl App<'_> {
     /// the link names no folder, the one with its wallpapers is found.
     pub fn connect(&self, link: &str, key: Option<&str>) -> Result<Source> {
         let mut source = Source::parse(link)?;
+        let key = key.map(clean_key).transpose()?;
         let check = |source: &Source| {
             let upload = self.github.upload(source)?;
             upload.check()?;
             Ok(if source.folder.is_empty() { upload.main_folder() } else { source.folder.clone() })
         };
         if let Some(key) = key {
-            self.github.set_key(Some(key.trim().into()));
+            self.github.set_key(Some(key.into()));
         }
         match check(&source) {
             Ok(folder) => source.folder = folder,
@@ -239,7 +240,7 @@ impl App<'_> {
             }
         }
         if let Some(key) = key {
-            self.system.set_key(Some(key.trim()))?;
+            self.system.set_key(Some(key))?;
         }
         self.change_settings(|settings| settings.repository = Some(source.clone()))?;
         Ok(source)
@@ -298,6 +299,16 @@ impl Added {
         }
         sentences.join(" ")
     }
+}
+
+/// The key without what may be around it when it is pasted, or piped by PowerShell, which puts an
+/// invisible character in front.
+fn clean_key(key: &str) -> Result<&str> {
+    let key = key.trim_matches(|letter: char| letter.is_whitespace() || letter == '\u{feff}');
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Error::new("That isn't a key from GitHub. It has only letters, digits and underscores."));
+    }
+    Ok(key)
 }
 
 /// The collection on this PC that has what is in a repository, if there is one.
@@ -566,7 +577,7 @@ mod tests {
         let old = image(1, 900);
         let world = world(&[("wallpapers/a.png", &old), ("README.md", b"Hi")]);
         let app = world.app();
-        let source = app.connect(" https://github.com/me/walls ", Some(" good-key\r\n")).unwrap();
+        let source = app.connect(" https://github.com/me/walls ", Some("\u{feff} good-key\r\n")).unwrap();
         assert_eq!(source.name(), "me/walls/wallpapers");
         assert_eq!((app.settings().repository, app.github.key().as_deref()), (Some(source), Some(KEY)));
         assert_eq!(world.system.key.lock().unwrap().as_deref(), Some(KEY));
@@ -580,6 +591,9 @@ mod tests {
         let before = world.app().settings();
         for (link, key, hint) in [
             ("me/walls", Some("wrong"), "The key doesn't allow"),
+            ("me/walls", Some("two words"), "isn't a key"),
+            ("me/walls", Some("schlüssel"), "isn't a key"),
+            ("me/walls", Some("\u{feff}\r\n"), "isn't a key"),
             ("me/unknown", None, "wasn't found on GitHub"),
             ("my walls", None, "isn't a GitHub repository"),
         ] {
