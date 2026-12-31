@@ -204,6 +204,15 @@ try {
     Press-Keys $keys.Escape
     $after = [Ui]::Area($dialog)
     Check 'Browse: F11 makes it cover the screen, Escape ends that' ($covers -and $shown -and "$after" -eq "$before") "$after"
+    [Ui]::Maximize($dialog)
+    Start-Sleep 1
+    $maximized = [Ui]::Area($dialog)
+    foreach ($time in 1..2) { Press-Keys $keys.F11 }
+    $again = [Ui]::Area($dialog)
+    [Ui]::Restore($dialog)
+    Start-Sleep 1
+    $after = [Ui]::Area($dialog)
+    Check 'Browse: F11 twice leaves a maximized window as it was' ("$again" -eq "$maximized" -and "$maximized" -ne "$before" -and "$after" -eq "$before") "$maximized, $again, $after"
     Wait-Until { @(Find-Colors $dialog $ids.Previews $colors).Count -eq 3 } | Out-Null
     $spot = Find-Color $dialog $ids.Previews Orange
     [Ui]::DoubleClick($spot.X, $spot.Y)
@@ -212,6 +221,15 @@ try {
     $caption = [Ui]::Text($gallery, $ids.Caption)
     Save-Screen "$Output\gallery.png"
     Check 'Gallery: a double-click shows a picture across the screen' ($large -and $caption -like 'a/b/orange.png  |  1600 x 900  |  * of 3') $caption
+    # Neither a caption nor a button that can't be used is a part of the picture.
+    foreach ($name in 'Caption', 'Onwards') {
+        Press-Keys $keys.End
+        $left, $top, $width, $height = [Ui]::Area($gallery, $ids[$name])
+        [Ui]::Mouse($left + $width / 2, $top + $height / 2, $false)
+        Start-Sleep -Milliseconds 700
+    }
+    Check 'Gallery: clicks beside the picture leave it alone' ([Ui]::Text($gallery, $ids.Zoom) -eq '&Actual size') "$([Ui]::Text($gallery, $ids.Caption)), $([Ui]::Text($gallery, $ids.Zoom))"
+    while ([Ui]::Text($gallery, $ids.Caption) -notlike 'a/b/orange.png*' -and $places++ -lt 3) { Press-Keys $keys.Up }
     [Ui]::Click($gallery, $ids.Zoom)
     # The picture is 1600 pixels wide.
     $expected = if ($screen.Bounds.Width -lt 1600) { 0.9 } else { 0.6 }
@@ -490,11 +508,13 @@ try {
     # When nobody moves the mouse, only the picture is left.
     $alone = Wait-Until { -not [Ui]::IsVisible($gallery, $ids.Act) }
     Save-Screen "$Output\gallery-of-collection.png"
+    Press-Keys $keys.Tab
+    $back = [Ui]::IsVisible($gallery, $ids.Act)
     Press-Keys $keys.Escape
     $closed = [Ui]::Window('WallpaperManagerGallery') -eq 0
     Check 'Window: Full size shows a wallpaper across the screen, and the next one' ($shown -and $first -ne $second) "$first, $second"
     Check 'Window: from there, it can be set as wallpaper' ($set -and $caption -like '*on the desktop') $caption
-    Check 'Window: the buttons go away after a while, and Escape closes it' ($alone -and $closed) "gone: $alone, closed: $closed"
+    Check 'Window: the buttons go away after a while, Tab brings them back, Escape closes it' ($alone -and $back -and $closed) "gone: $alone, back: $back, closed: $closed"
 
     # Single wallpapers, picked while browsing. The first ones are only for this PC.
     $picks = 'Cyan', 'Gold', 'Lime', 'Magenta'

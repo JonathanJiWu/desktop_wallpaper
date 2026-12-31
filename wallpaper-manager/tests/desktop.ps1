@@ -73,13 +73,13 @@ $ids = @{
     # The window for browsing
     Link = 201; Results = 204; Summary = 206; About = 207; Previews = 208; FullScreen = 209; To = 212; AddChosen = 213; Said = 214
     # One wallpaper across the whole screen
-    Caption = 302; Act = 303; Zoom = 304
+    Onwards = 301; Caption = 302; Act = 303; Zoom = 304
     # The user's own repository
     OwnLink = 402; Key = 404; Problem = 407
     Ok = 1; Cancel = 2; Yes = 6
 }
 $keys = @{
-    Enter = 0x0D; Ctrl = 0x11; Alt = 0x12; Escape = 0x1B; Space = 0x20; End = 0x23; Home = 0x24
+    Tab = 0x09; Enter = 0x0D; Ctrl = 0x11; Alt = 0x12; Escape = 0x1B; Space = 0x20; End = 0x23; Home = 0x24
     Up = 0x26; Right = 0x27; Down = 0x28; A = 0x41; T = 0x54; F11 = 0x7A
 }
 
@@ -125,6 +125,8 @@ public static class Ui {
     public static string InFront { get { return Name(GetForegroundWindow()); } }
     public static bool IsDesktop(IntPtr window) { return Name(window).StartsWith("Progman") || Name(window).StartsWith("WorkerW"); }
     public static void Minimize(IntPtr window) { ShowWindow(window, 6); }
+    public static void Maximize(IntPtr window) { ShowWindow(window, 3); }
+    public static void Restore(IntPtr window) { ShowWindow(window, 9); }
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     public static void Move(IntPtr window, int x, int y) { SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, 0x15); }
     // What Windows sends when a person wakes the computer: two messages in quick succession.
