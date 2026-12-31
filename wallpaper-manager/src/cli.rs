@@ -386,6 +386,9 @@ fn with_progress<T>(
                 write!(out, "\r{:<78}\r", format!("{name}: {done} of {to_download}, {}", text::size(bytes)))
                     .and_then(|()| out.flush())
             }
+            Event::Break { minutes } if interactive => {
+                write!(out, "\r{:<78}\r", text::a_break(minutes)).and_then(|()| out.flush())
+            }
             _ => Ok(()),
         };
     };

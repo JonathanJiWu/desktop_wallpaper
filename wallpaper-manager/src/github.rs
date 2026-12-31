@@ -299,17 +299,32 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(response: Response) -> Resul
         .map_err(|_| Error::new("GitHub sent an answer that makes no sense. Try again later."))
 }
 
-fn check_rate_limit(response: Response) -> Result<Response> {
+/// GitHub limits how much someone may ask in an hour, and also how much at a time.
+fn check_rate_limit(mut response: Response) -> Result<Response> {
     let used_up = response.number("X-RateLimit-Remaining") == Some(0);
     let retry_after = response.number("Retry-After");
-    if response.status != 429 && !(response.status == 403 && (used_up || retry_after.is_some())) {
+    let is_limit = match response.status {
+        429 => true,
+        403 if used_up || retry_after.is_some() => true,
+        // It may still be one, but then only the text says so.
+        403 => {
+            let mut content = Vec::new();
+            response.body.read_to_end(&mut content).map_err(|error| Error::Offline(error.to_string()))?;
+            let is_limit = String::from_utf8_lossy(&content).contains("rate limit");
+            response.body = Box::new(Cursor::new(content));
+            is_limit
+        }
+        _ => false,
+    };
+    if !is_limit {
         return Ok(response);
     }
     let until_reset = || {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         Some(response.number("X-RateLimit-Reset")?.saturating_sub(now))
     };
-    let seconds = retry_after.or_else(until_reset);
+    // If GitHub doesn't say for how long, it wants a break of at least a minute.
+    let seconds = retry_after.or_else(|| if used_up { until_reset() } else { Some(60) });
     Err(Error::RateLimited { minutes: seconds.map(|seconds| seconds.div_ceil(60).max(1)) })
 }
 
@@ -478,6 +493,19 @@ mod tests {
         assert_eq!(error_for(403, &headers), Error::RateLimited { minutes: Some(15) });
         assert_eq!(error_for(429, &headers), Error::RateLimited { minutes: Some(15) });
         assert_eq!(error_for(429, &[("Retry-After", "60")]), Error::RateLimited { minutes: Some(1) });
+        // Too much at a time, though the hour has plenty left.
+        let headers = [("X-RateLimit-Remaining", "4000"), ("X-RateLimit-Reset", reset.as_str())];
+        assert_eq!(error_for(429, &headers), Error::RateLimited { minutes: Some(1) });
+    }
+
+    #[test]
+    fn a_limit_may_be_mentioned_only_in_words() {
+        let refused =
+            |text: &str| Response { status: 403, headers: vec![], body: Box::new(Cursor::new(text.to_string())) };
+        let limit = r#"{ "message": "You have exceeded a secondary rate limit. Please wait a few minutes." }"#;
+        assert_eq!(check_rate_limit(refused(limit)).err(), Some(Error::RateLimited { minutes: Some(1) }));
+        let other = r#"{ "message": "Resource not accessible by personal access token" }"#;
+        assert_eq!(check_rate_limit(refused(other)).unwrap().bytes().unwrap(), other.as_bytes());
     }
 
     #[test]
@@ -551,8 +579,7 @@ mod tests {
         assert_eq!(sent().collect::<Vec<_>>(), ["Bearer key"], "because it is allowed more often");
 
         // It has expired, but anyone can see this repository.
-        http.refuse_once(TREE);
-        http.replace_status(TREE, 401);
+        http.reply_once(TREE, 401, &[], "");
         github.list_images(&walls()).unwrap();
         assert_eq!((sent().count(), http.requests_containing(TREE)), (1, 3), "once with it, once without");
         github.list_images(&walls()).unwrap();

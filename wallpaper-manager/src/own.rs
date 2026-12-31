@@ -38,8 +38,13 @@ pub struct Added {
     pub error: Option<Error>,
 }
 
-/// This much is kept in memory before it is delivered, in bytes.
-const BATCH: usize = 100 << 20;
+/// So much and so many are delivered at a time. That is what may have to be sent again if something goes
+/// wrong.
+const BATCH: (usize, usize) = (100 << 20, 200);
+
+/// GitHub wants a break after about 80 new files in a minute. If it is longer than so many minutes, the
+/// limit for the hour is used up, and nobody wants to wait for that.
+const LONGEST_BREAK: u64 = 5;
 
 impl App<'_> {
     /// Adds single wallpapers of a repository to the user's own. Fails only if nothing has been
@@ -68,19 +73,32 @@ impl App<'_> {
             None => return Err(Error::new("You haven't connected a repository of your own yet.")),
             repository => repository,
         };
+        let go_on = || if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
+        let wait = |minutes: u64| {
+            if minutes > LONGEST_BREAK {
+                return Err(Error::RateLimited { minutes: Some(minutes) });
+            }
+            on_event(Event::Break { minutes });
+            for _ in 0..minutes * 60 * 4 {
+                go_on()?;
+                thread::sleep(self.github.retry_delay / 4);
+            }
+            Ok(())
+        };
         // Before anything is downloaded, because the key may no longer be good.
-        let mut upload = repository.as_ref().map(|repository| self.github.upload(repository)).transpose()?;
+        let mut upload = repository.as_ref().map(|repository| self.github.upload(repository, &wait)).transpose()?;
 
         let (count, bytes) = (images.len(), images.iter().map(|image| image.size).sum());
         on_event(Event::Found { total: count, to_download: count, bytes });
-        let (mut batch, mut size, mut done_bytes, mut uploaded) = (Vec::new(), 0, 0, Vec::new());
-        let go_on = || if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
+        let (mut batch, mut uploaded) = (Vec::new(), Vec::new());
+        let (mut size, mut done_bytes) = (0, 0);
         for (number, image) in (1..).zip(images) {
             go_on()?;
             match self.fetch(source, commit, image, known, cancel) {
                 Ok(content) => {
                     added.loaded += 1;
                     done_bytes += content.len() as u64;
+                    size += content.len();
                     let mut name = image.path.rsplit('/').next().unwrap_or_default().to_string();
                     if let Some(upload) = &mut upload {
                         let (path, is_new) = upload.add(&name, &content, &message(source, commit, &[image]))?;
@@ -90,7 +108,6 @@ impl App<'_> {
                         name = path;
                     }
                     if to.is_on_pc() {
-                        size += content.len();
                         batch.push(Arrival { name, content });
                     }
                 }
@@ -102,7 +119,7 @@ impl App<'_> {
             }
             on_event(Event::Progress { done: number, to_download: count, bytes: done_bytes });
 
-            if number == count || size > BATCH {
+            if number == count || size > BATCH.0 || batch.len().max(uploaded.len()) >= BATCH.1 {
                 go_on()?;
                 if let (Some(upload), Some(repository)) = (&mut upload, &repository) {
                     upload.commit(&message(source, commit, &uploaded))?;
@@ -112,8 +129,8 @@ impl App<'_> {
                 if !batch.is_empty() {
                     let (place, new) = self.receive(repository.as_ref(), std::mem::take(&mut batch))?;
                     added.note(place, new);
-                    size = 0;
                 }
+                size = 0;
             }
         }
         Ok(())
@@ -225,7 +242,8 @@ impl App<'_> {
         let mut source = Source::parse(link)?;
         let key = key.map(clean_key).transpose()?;
         let check = |source: &Source| {
-            let upload = self.github.upload(source)?;
+            // Someone is looking at the dialog and wants an answer.
+            let upload = self.github.upload(source, &|minutes| Err(Error::RateLimited { minutes: Some(minutes) }))?;
             upload.check()?;
             Ok(if source.folder.is_empty() { upload.main_folder() } else { source.folder.clone() })
         };
@@ -562,6 +580,49 @@ mod tests {
         assert_eq!(add(&world, &choice, &known).unwrap().text(), "Added 2 wallpapers to My wallpapers.");
         assert_eq!(world.http.requests_containing("raw/"), 1);
         assert_eq!(world.app().own_ids(), HashSet::from([1, 2].map(|n| sha(&image(8000 + n, 2000)))));
+    }
+
+    #[test]
+    fn it_goes_on_after_the_break_that_github_wants() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        let choice = choice(&world, &[1, 2, 3], Destination::Both);
+        let (cancel, events) = (AtomicBool::new(false), std::sync::Mutex::new(Vec::new()));
+        let note = |event| events.lock().unwrap().push(event);
+        let limit = |seconds: &str| {
+            world.http.reply_once("POST api/repos/me/walls/git/blobs", 403, &[("Retry-After", seconds)], "");
+        };
+        limit("60");
+        let added = world.app().add_choice(&choice, &|_| None, &note, &cancel).unwrap();
+        assert_eq!((added.places.len(), added.loaded, added.error), (2, 3, None));
+        assert_eq!(on_github(&world).len(), 4);
+        assert!(events.lock().unwrap().contains(&Event::Break { minutes: 1 }));
+    }
+
+    #[test]
+    fn nobody_waits_for_an_hour_or_against_their_will() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        let (choice, cancel) = (choice(&world, &[1, 2], Destination::Both), AtomicBool::new(false));
+        let blobs = "POST api/repos/me/walls/git/blobs";
+        let stop = |event| cancel.store(matches!(event, Event::Break { .. }), Ordering::Relaxed);
+        for (seconds, expected) in [("3000", Error::RateLimited { minutes: Some(50) }), ("60", Error::Cancelled)] {
+            world.http.reply_once(blobs, 403, &[("Retry-After", seconds)], "");
+            assert_eq!(world.app().add_choice(&choice, &|_| None, &stop, &cancel), Err(expected));
+            assert_eq!((on_pc(&world), on_github(&world)), (vec![], vec!["old.png".into()]));
+        }
+    }
+
+    #[test]
+    fn many_wallpapers_arrive_in_several_parts() {
+        let world = connected(&[("old.png", &image(1, 900))]);
+        world.http.forget();
+        world.publish("octo/art", 450);
+        for (to, commits) in [(Destination::Repository, 1 + 3), (Destination::Both, 1 + 3)] {
+            let numbers: Vec<_> = (0..450).collect();
+            let added = pick(&world, &numbers, to);
+            assert_eq!((added.loaded, added.error), (450, None));
+            assert_eq!(world.http.own.lock().unwrap().as_ref().unwrap().messages.len(), commits, "{to:?}");
+        }
+        assert_eq!((on_github(&world).len(), on_pc(&world)[0].1.len()), (451, 450));
     }
 
     #[test]

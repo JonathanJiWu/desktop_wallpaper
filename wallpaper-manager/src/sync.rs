@@ -49,6 +49,10 @@ pub enum Event {
         to_download: usize,
         bytes: u64,
     },
+    /// GitHub wants a break. After that, it goes on.
+    Break {
+        minutes: u64,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]

@@ -14,10 +14,15 @@ use crate::{Error, Result, base64, url};
 /// GitHub takes no larger files.
 const LARGEST: usize = 100 << 20;
 
+/// What to do when GitHub wants a break of so many minutes, which it does if there are many new files at
+/// a time: wait for that long, or fail.
+pub type Wait<'a> = &'a dyn Fn(u64) -> Result<()>;
+
 /// Files on their way into a repository. They get there together with every commit.
 pub struct Upload<'a> {
     github: &'a GitHub<'a>,
     source: &'a Source,
+    wait: Wait<'a>,
     key: String,
     branch: String,
     /// Where the images are that the repository has, by the ids of their contents.
@@ -67,11 +72,12 @@ struct Commit {
 impl<'a> GitHub<'a> {
     /// Begins to add files to a repository. Fails if there is no key for it, but whether the key is
     /// good for more than reading shows only with the first file.
-    pub fn upload(&'a self, source: &'a Source) -> Result<Upload<'a>> {
+    pub fn upload(&'a self, source: &'a Source, wait: Wait<'a>) -> Result<Upload<'a>> {
         let key = self.key().ok_or_else(|| Error::new(format!("There is no key for {} yet.", source.name())))?;
         let mut upload = Upload {
             github: self,
             source,
+            wait,
             key,
             branch: String::new(),
             known: HashMap::new(),
@@ -216,7 +222,14 @@ impl Upload<'_> {
         let Source { owner, repo, .. } = self.source;
         let address = format!("{}/repos/{owner}/{repo}{path}", self.github.api);
         let body = body.map(|body| body.to_string()).unwrap_or_default();
-        self.github.send(method, &address, Some(&self.key), body.as_bytes())
+        let send = || self.github.send(method, &address, Some(&self.key), body.as_bytes());
+        for _ in 0..3 {
+            match send() {
+                Err(Error::RateLimited { minutes: Some(minutes) }) => (self.wait)(minutes)?,
+                result => return result,
+            }
+        }
+        send()
     }
 
     fn ask(&self, method: &str, path: &str, body: Option<Value>) -> Result<Response> {
@@ -258,6 +271,8 @@ mod tests {
         http
     }
 
+    const NEVER: Wait = &|minutes| Err(Error::RateLimited { minutes: Some(minutes) });
+
     fn with_key(http: &FakeHttp) -> GitHub<'_> {
         let github = github(http);
         github.set_key(Some(KEY.into()));
@@ -277,7 +292,7 @@ mod tests {
         let http = host(&[("best/old.png", &image(1, 900)), ("README.md", b"Mine")]);
         let github = with_key(&http);
         let source = Source::parse("me/walls/best").unwrap();
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         assert_eq!(upload.add("sea.png", &image(2, 900), "").unwrap(), ("best/sea.png".into(), true));
         assert_eq!(upload.add("sky.png", &image(3, 900), "").unwrap(), ("best/sky.png".into(), true));
         assert_eq!(files(&http), ["README.md", "best/old.png"], "nothing can be seen yet");
@@ -294,7 +309,7 @@ mod tests {
         let http = host(&[("best/old.png", &image(1, 900))]);
         let github = with_key(&http);
         let source = Source::parse("me/walls").unwrap();
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         assert_eq!(upload.add("other name.png", &image(1, 900), "").unwrap(), ("best/old.png".into(), false));
         upload.commit("Nothing").unwrap();
         assert_eq!(messages(&http), ["Begin"]);
@@ -305,7 +320,7 @@ mod tests {
         let http = host(&[("Sky.png", &image(1, 900))]);
         let github = with_key(&http);
         let source = Source::parse("me/walls").unwrap();
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         let (first, _) = upload.add("sky.png", &image(2, 900), "").unwrap();
         let (second, _) = upload.add("what?.png", &image(3, 900), "").unwrap();
         assert_eq!(first, format!("sky-{}.png", &git_id(&image(2, 900))[..8]));
@@ -319,7 +334,7 @@ mod tests {
         let http = host(&[]);
         let github = with_key(&http);
         let source = Source::parse("me/walls").unwrap();
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         upload.check().unwrap();
         for n in 1..4 {
             upload.add(&format!("{n}.png"), &image(n, 900), "First").unwrap();
@@ -336,7 +351,7 @@ mod tests {
             let files: Vec<_> =
                 paths.iter().zip(&contents).map(|(path, content)| (*path, content.as_slice())).collect();
             let http = host(&files);
-            with_key(&http).upload(&Source::parse("me/walls").unwrap()).unwrap().main_folder()
+            with_key(&http).upload(&Source::parse("me/walls").unwrap(), NEVER).unwrap().main_folder()
         };
         let many: Vec<_> = (0..20).map(|n| format!("wallpapers/{n}.png")).collect();
         let many = || many.iter().map(String::as_str);
@@ -354,16 +369,44 @@ mod tests {
         http.own.lock().unwrap().as_mut().unwrap().races = 2;
         let github = with_key(&http);
         let source = Source::parse("me/walls").unwrap();
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         upload.add("new.png", &image(2, 900), "").unwrap();
         upload.commit("Add 1").unwrap();
         assert_eq!(files(&http), ["new.png", "old.png", "race-0.txt", "race-1.txt"]);
 
         http.own.lock().unwrap().as_mut().unwrap().races = 100;
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         upload.add("newer.png", &image(3, 900), "").unwrap();
         let error = upload.commit("Add 1").unwrap_err().to_string();
         assert!(error.contains("Update is not a fast forward"), "{error}");
+    }
+
+    #[test]
+    fn github_gets_the_break_it_wants() {
+        let http = host(&[("old.png", &image(1, 900))]);
+        let (github, source) = (with_key(&http), Source::parse("me/walls").unwrap());
+        let breaks = std::cell::RefCell::new(Vec::new());
+        let wait = |minutes| {
+            breaks.borrow_mut().push(minutes);
+            Ok(())
+        };
+        let mut upload = github.upload(&source, &wait).unwrap();
+        let blobs = "POST api/repos/me/walls/git/blobs";
+        http.reply_once(blobs, 403, &[("Retry-After", "60")], "");
+        http.reply_once(blobs, 429, &[("Retry-After", "100")], "");
+        assert!(upload.add("new.png", &image(2, 900), "").unwrap().1);
+        http.reply_once("PATCH api/repos/me/walls/git/refs/heads/main", 403, &[("Retry-After", "1")], "");
+        upload.commit("Add 1").unwrap();
+        assert_eq!((breaks.take(), files(&http)), (vec![1, 2, 1], vec!["new.png".into(), "old.png".into()]));
+
+        // Not forever, and not at all if there is no time for that.
+        http.reply(blobs, 403, &[("Retry-After", "60")], "");
+        let limited = Error::RateLimited { minutes: Some(1) };
+        assert_eq!(upload.add("newer.png", &image(3, 900), "").unwrap_err(), limited);
+        assert_eq!(breaks.take(), [1, 1, 1]);
+        http.requests.lock().unwrap().clear();
+        assert_eq!(github.upload(&source, NEVER).unwrap().check().unwrap_err(), limited);
+        assert_eq!(http.requests_containing("/git/blobs"), 1);
     }
 
     #[test]
@@ -371,18 +414,19 @@ mod tests {
         let http = host(&[("old.png", &image(1, 900))]);
         let github = github(&http);
         let source = Source::parse("me/walls").unwrap();
-        let error = |github: &GitHub| github.upload(&source).and_then(|upload| upload.check()).unwrap_err().to_string();
+        let error =
+            |github: &GitHub| github.upload(&source, NEVER).and_then(|upload| upload.check()).unwrap_err().to_string();
         assert_eq!(error(&github), "There is no key for me/walls yet.");
         let other = Source::parse("me/wals").unwrap();
         github.set_key(Some("for-reading".into()));
-        let text = github.upload(&other).err().unwrap().to_string();
+        let text = github.upload(&other, NEVER).err().unwrap().to_string();
         assert_eq!(text, "me/wals wasn't found on GitHub, or the key gives no access to it.");
         assert!(error(&github).contains("Contents: Read and write"), "{}", error(&github));
         http.reply("api/repos/me/walls", 401, &[], r#"{ "message": "Bad credentials" }"#);
         assert!(error(&github).contains("may have expired"), "{}", error(&github));
         github.set_key(Some(KEY.into()));
         http.forget();
-        github.upload(&source).unwrap().check().unwrap();
+        github.upload(&source, NEVER).unwrap().check().unwrap();
         http.reply("api/repos/me/walls", 200, &[], r#"{ "default_branch": "main", "archived": true }"#);
         assert!(error(&github).contains("archived"), "{}", error(&github));
     }
@@ -394,7 +438,7 @@ mod tests {
         let source = Source::parse("me/walls").unwrap();
         let rule = r#"{ "message": "Changes must be made through a pull request." }"#;
         http.reply("PATCH api/repos/me/walls/git/refs/heads/main", 422, &[], rule);
-        let mut upload = github.upload(&source).unwrap();
+        let mut upload = github.upload(&source, NEVER).unwrap();
         upload.add("new.png", &image(2, 900), "").unwrap();
         let error = upload.commit("Add 1").unwrap_err().to_string();
         assert!(error.contains("through a pull request"), "{error}");
@@ -402,7 +446,7 @@ mod tests {
     }
 
     fn upload_too_large(github: &GitHub, source: &Source) -> String {
-        let mut upload = github.upload(source).unwrap();
+        let mut upload = github.upload(source, NEVER).unwrap();
         upload.add("huge.png", &vec![0; LARGEST + 1], "").unwrap_err().to_string()
     }
 }

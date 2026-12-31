@@ -220,10 +220,14 @@ fn work(app: &App, queue: Receiver<Job>, cancel: &AtomicBool, tell: impl Fn(Upda
         };
         let verb = if matches!(job, Job::Pick(..)) { "Adding wallpapers from" } else { "Downloading" };
         let on_event = |event| {
-            if let Event::Progress { done, to_download, bytes } = event {
-                let size = text::size(bytes);
-                tell(Update::Progress(format!("{verb} {name}: {done} of {to_download} ({size})")));
-            }
+            let text = match event {
+                Event::Progress { done, to_download, bytes } => {
+                    format!("{verb} {name}: {done} of {to_download} ({})", text::size(bytes))
+                }
+                Event::Break { minutes } => text::a_break(minutes),
+                Event::Found { .. } => return,
+            };
+            tell(Update::Progress(text));
         };
         let important = !matches!(job, Job::Refresh(_));
         let news = Cell::new(false);

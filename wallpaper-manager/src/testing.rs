@@ -1,6 +1,6 @@
 //! Stand-ins for the network and the disk, used by the unit tests.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -36,10 +36,17 @@ impl Read for BreaksAtTheEnd {
     }
 }
 
+fn answer(status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) -> Reply {
+    let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    Reply::Answer { status, headers, body: body.into() }
+}
+
 /// Serves canned replies and remembers what was requested. Unknown addresses are a 404.
 #[derive(Default)]
 pub struct FakeHttp {
     replies: Mutex<HashMap<String, Vec<Reply>>>,
+    /// Replies that are given only once, and before all others.
+    once: Mutex<HashMap<String, VecDeque<Reply>>>,
     /// The addresses, after the method if that isn't GET.
     pub requests: Mutex<Vec<String>>,
     pub sent_headers: Mutex<Vec<(String, String)>>,
@@ -54,29 +61,24 @@ impl FakeHttp {
     }
 
     pub fn reply(&self, address: &str, status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) {
-        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        self.push(address, Reply::Answer { status, headers, body: body.into() });
+        self.push(address, answer(status, headers, body));
     }
 
-    /// Lets the connection break once before the reply that was already prepared.
+    pub fn reply_once(&self, address: &str, status: u16, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) {
+        self.push_once(address, answer(status, headers, body));
+    }
+
+    /// Lets the connection break once.
     pub fn break_once(&self, address: &str, start: &[u8]) {
-        self.push_first(address, Reply::Broken(start.into()));
+        self.push_once(address, Reply::Broken(start.into()));
     }
 
-    /// Refuses once before the reply that was already prepared.
     pub fn refuse_once(&self, address: &str) {
-        self.push_first(address, Reply::Answer { status: 404, headers: vec![], body: vec![] });
+        self.reply_once(address, 404, &[], "");
     }
 
-    /// Changes how the next request to an address is answered.
-    pub fn replace_status(&self, address: &str, new: u16) {
-        if let Reply::Answer { status, .. } = &mut self.replies.lock().unwrap().get_mut(address).unwrap()[0] {
-            *status = new;
-        }
-    }
-
-    fn push_first(&self, address: &str, reply: Reply) {
-        self.replies.lock().unwrap().get_mut(address).unwrap().insert(0, reply);
+    fn push_once(&self, address: &str, reply: Reply) {
+        self.once.lock().unwrap().entry(address.into()).or_default().push_back(reply);
     }
 
     pub fn offline(&self, address: &str) {
@@ -85,6 +87,7 @@ impl FakeHttp {
 
     pub fn forget(&self) {
         self.replies.lock().unwrap().clear();
+        self.once.lock().unwrap().clear();
         self.requests.lock().unwrap().clear();
     }
 
@@ -111,10 +114,12 @@ impl Http for FakeHttp {
         self.sent_headers.lock().unwrap().extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let mut replies = self.replies.lock().unwrap();
         let mut own = self.own.lock().unwrap();
-        let reply = match replies.get_mut(&address) {
-            Some(queue) if queue.len() > 1 => queue.remove(0),
-            Some(queue) => queue[0].clone(),
-            None => {
+        let first = self.once.lock().unwrap().get_mut(&address).and_then(VecDeque::pop_front);
+        let reply = match (first, replies.get_mut(&address)) {
+            (Some(reply), _) => reply,
+            (_, Some(queue)) if queue.len() > 1 => queue.remove(0),
+            (_, Some(queue)) => queue[0].clone(),
+            (None, None) => {
                 let answer = own.as_mut().and_then(|own| own.answer(request));
                 let (status, body) = answer.unwrap_or((404, b"404: Not Found".to_vec()));
                 Reply::Answer { status, headers: vec![], body }
