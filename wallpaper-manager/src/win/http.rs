@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::github::{Http, Response};
+use crate::github::{Http, Request, Response};
 use crate::{Error, Result};
 
 /// HTTP through WinHTTP, which brings the system's certificates and proxy settings with it.
@@ -63,8 +63,12 @@ fn open_session() -> Result<Handle> {
     }
 }
 
+/// How much is sent at a time. Each part has its own time limit, however large the whole thing is.
+const PART: usize = 64 << 10;
+
 impl Http for WinHttp {
-    fn get(&self, address: &str, headers: &[(&str, &str)]) -> Result<Response> {
+    fn send(&self, request: &Request) -> Result<Response> {
+        let Request { method, address, headers, body } = *request;
         let (secure, host, port, path) = split(address).ok_or_else(|| Error::new(format!("Bad address: {address}")))?;
         let headers: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
         let headers: Vec<u16> = headers.encode_utf16().collect();
@@ -75,12 +79,20 @@ impl Http for WinHttp {
             let session = self.session()?;
             let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), port, 0))?;
             let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-            let path = HSTRING::from(path);
-            let (method, none) = (w!("GET"), PCWSTR::null());
+            let (method, path, none) = (HSTRING::from(method), HSTRING::from(path), PCWSTR::null());
             let request =
-                Handle::new(WinHttpOpenRequest(connection.0, method, &path, none, none, accept.as_ptr(), flags))?;
+                Handle::new(WinHttpOpenRequest(connection.0, &method, &path, none, none, accept.as_ptr(), flags))?;
             let headers = (!headers.is_empty()).then_some(headers.as_slice());
-            WinHttpSendRequest(request.0, headers, None, 0, 0, 0).map_err(offline)?;
+            WinHttpSendRequest(request.0, headers, None, 0, body.len() as u32, 0).map_err(offline)?;
+            for part in body.chunks(PART) {
+                let mut sent = 0;
+                while sent < part.len() {
+                    let (rest, mut count) = (&part[sent..], 0);
+                    WinHttpWriteData(request.0, Some(rest.as_ptr().cast()), rest.len() as u32, &mut count)
+                        .map_err(offline)?;
+                    sent += count as usize;
+                }
+            }
             WinHttpReceiveResponse(request.0, ptr::null_mut()).map_err(offline)?;
 
             let mut lines = raw_headers(&request).into_iter();
@@ -181,6 +193,10 @@ mod tests {
 
     use super::*;
 
+    fn get(http: &WinHttp, address: &str, headers: &[(&str, &str)]) -> Result<Response> {
+        http.send(&Request { method: "GET", address, headers, body: &[] })
+    }
+
     /// Answers one connection per reply and returns the requests it got.
     fn serve(replies: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -209,7 +225,7 @@ mod tests {
         let (address, server) = serve(vec![reply("200 OK", "X-RateLimit-Remaining: 42\r\n", &body)]);
         let http = WinHttp::default();
         let mut response =
-            http.get(&format!("{address}/a%20b.png?x=1&y=2"), &[("Authorization", "Bearer secret")]).unwrap();
+            get(&http, &format!("{address}/a%20b.png?x=1&y=2"), &[("Authorization", "Bearer secret")]).unwrap();
         assert_eq!(response.status, 200);
         assert!(response.headers.contains(&("X-RateLimit-Remaining".into(), "42".into())), "{:?}", response.headers);
         let mut received = Vec::new();
@@ -225,9 +241,35 @@ mod tests {
     }
 
     #[test]
+    fn data_can_be_sent_however_much_it_is() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/new", listener.local_addr().unwrap());
+        let data: Vec<u8> = (0..3_000_000u32).map(|n| (n % 253) as u8).collect();
+        let size = data.len();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                reader.read_line(&mut head).unwrap();
+            }
+            let mut received = vec![0; size];
+            reader.read_exact(&mut received).unwrap();
+            stream.write_all(&reply("201 Created", "", b"{}")).unwrap();
+            (head, received)
+        });
+        let headers = [("Authorization", "Bearer secret")];
+        let request = Request { method: "POST", address: &address, headers: &headers, body: &data };
+        assert_eq!(WinHttp::default().send(&request).unwrap().status, 201);
+        let (head, received) = server.join().unwrap();
+        assert!(head.starts_with("POST /new HTTP/1.1") && head.contains("Content-Length: 3000000"), "{head}");
+        assert!(head.contains("Authorization: Bearer secret") && received == data, "{head}");
+    }
+
+    #[test]
     fn error_pages_are_answers_too() {
         let (address, _server) = serve(vec![reply("404 Not Found", "", b"nope")]);
-        let response = WinHttp::default().get(&format!("{address}/x"), &[]).unwrap();
+        let response = get(&WinHttp::default(), &format!("{address}/x"), &[]).unwrap();
         assert_eq!(response.status, 404);
     }
 
@@ -236,7 +278,7 @@ mod tests {
         let (target, _server) = serve(vec![reply("200 OK", "", b"here")]);
         let (address, _redirect) =
             serve(vec![reply("301 Moved Permanently", &format!("Location: {target}/new\r\n"), b"")]);
-        let mut response = WinHttp::default().get(&format!("{address}/old"), &[]).unwrap();
+        let mut response = get(&WinHttp::default(), &format!("{address}/old"), &[]).unwrap();
         let mut body = String::new();
         response.body.read_to_string(&mut body).unwrap();
         assert_eq!((response.status, body.as_str()), (200, "here"));
@@ -245,9 +287,9 @@ mod tests {
     #[test]
     fn a_dead_server_counts_as_offline() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let error = WinHttp::default().get(&format!("http://127.0.0.1:{port}/"), &[]).err().unwrap();
+        let error = get(&WinHttp::default(), &format!("http://127.0.0.1:{port}/"), &[]).err().unwrap();
         assert!(matches!(&error, Error::Offline(why) if why.contains("connect")), "{error}");
-        let error = WinHttp::default().get("http://does-not-exist.invalid/", &[]).err().unwrap();
+        let error = get(&WinHttp::default(), "http://does-not-exist.invalid/", &[]).err().unwrap();
         assert!(matches!(&error, Error::Offline(_)), "{error}");
     }
 
@@ -256,7 +298,7 @@ mod tests {
         let mut cut = reply("200 OK", "", &[7; 100_000]);
         cut.truncate(50_000);
         let (address, _server) = serve(vec![cut]);
-        let mut response = WinHttp::default().get(&address, &[]).unwrap();
+        let mut response = get(&WinHttp::default(), &address, &[]).unwrap();
         let mut body = Vec::new();
         assert!(response.body.read_to_end(&mut body).is_err() || body.len() < 100_000);
     }
@@ -270,7 +312,7 @@ mod tests {
                 scope.spawn(move || {
                     let (address, _server) = serve(vec![reply("200 OK", "", &vec![n; 200_000])]);
                     let mut body = Vec::new();
-                    http.get(&address, &[]).unwrap().body.read_to_end(&mut body).unwrap();
+                    get(http, &address, &[]).unwrap().body.read_to_end(&mut body).unwrap();
                     assert!(body == vec![n; 200_000]);
                 });
             }

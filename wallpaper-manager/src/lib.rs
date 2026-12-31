@@ -1,6 +1,7 @@
 //! Core of Wallpaper Manager, shared by the `wallpaper` command, the tray and the window.
 
 pub mod app;
+mod base64;
 pub mod cli;
 pub mod desktop;
 pub mod error;
@@ -9,6 +10,7 @@ pub mod github;
 mod hash;
 pub mod monitor;
 pub mod names;
+pub mod own;
 pub mod picture;
 pub mod preview;
 pub mod rotation;
@@ -18,6 +20,7 @@ pub mod sync;
 #[cfg(test)]
 mod testing;
 pub mod text;
+pub mod upload;
 pub mod url;
 #[cfg(windows)]
 pub mod win;

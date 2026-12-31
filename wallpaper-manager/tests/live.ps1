@@ -32,7 +32,7 @@ $ErrorActionPreference = 'Continue'
 function Test-Repository([string] $Link, [string] $Picture) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $answer = (& $Program add $Link 2>&1 | ForEach-Object { "$_" }) -join ' '
-    if ($answer -like '*hourly limit*') {
+    if ($answer -like '*limit for requests*') {
         # Computers in a data center share addresses, and the quota that comes with them.
         Note "SKIP  $Link`: $answer"
         return

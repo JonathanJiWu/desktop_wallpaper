@@ -1,4 +1,6 @@
 use std::io::{Cursor, Read};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -8,7 +10,14 @@ use crate::{Error, Result, url};
 
 /// The one network operation the app needs. Implemented with WinHTTP on Windows.
 pub trait Http: Sync {
-    fn get(&self, address: &str, headers: &[(&str, &str)]) -> Result<Response>;
+    fn send(&self, request: &Request) -> Result<Response>;
+}
+
+pub struct Request<'a> {
+    pub method: &'a str,
+    pub address: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: &'a [u8],
 }
 
 pub struct Response {
@@ -23,7 +32,7 @@ impl Response {
         value.trim().parse().ok()
     }
 
-    fn bytes(mut self) -> Result<Vec<u8>> {
+    pub(crate) fn bytes(mut self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.body.read_to_end(&mut bytes).map_err(|error| Error::Offline(error.to_string()))?;
         Ok(bytes)
@@ -65,7 +74,13 @@ pub struct GitHub<'a> {
     pub api: String,
     pub raw: String,
     pub media: String,
+    /// From the environment. It can also open private repositories.
     pub token: Option<String>,
+    /// For adding files to the user's own repository. Reading with it is allowed more often.
+    key: Mutex<Option<String>>,
+    /// Set once GitHub has refused the key, perhaps because it has expired. Public repositories can
+    /// be read without it.
+    key_refused: AtomicBool,
     pub retry_delay: Duration,
 }
 
@@ -77,8 +92,21 @@ impl<'a> GitHub<'a> {
             raw: "https://raw.githubusercontent.com".into(),
             media: "https://media.githubusercontent.com/media".into(),
             token: None,
+            key: Mutex::default(),
+            key_refused: AtomicBool::new(false),
             retry_delay: Duration::from_secs(1),
         }
+    }
+
+    /// The key for changing something: the one that was given for that, or else that of the
+    /// environment.
+    pub fn key(&self) -> Option<String> {
+        self.key.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone().or_else(|| self.token.clone())
+    }
+
+    pub fn set_key(&self, key: Option<String>) {
+        *self.key.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = key;
+        self.key_refused.store(false, Ordering::Relaxed);
     }
 
     /// Finds the images without downloading anything else: one request returns the names, sizes
@@ -181,18 +209,33 @@ impl<'a> GitHub<'a> {
         if response.status == 200 { Ok(response) } else { Err(unexpected(response.status)) }
     }
 
-    /// Sends a request, trying again a moment later if GitHub or the connection hiccups.
+    /// Reads something. A key that isn't good any more doesn't keep anyone from what is public.
     fn get(&self, address: &str) -> Result<Response> {
-        let bearer = self.token.as_ref().map(|token| format!("Bearer {token}"));
+        let is_good = !self.key_refused.load(Ordering::Relaxed);
+        let key = if self.token.is_none() && is_good { self.key() } else { None };
+        if key.is_some() {
+            let response = self.send("GET", address, key.as_deref(), &[])?;
+            if response.status != 401 {
+                return Ok(response);
+            }
+            self.key_refused.store(true, Ordering::Relaxed);
+        }
+        self.send("GET", address, self.token.as_deref(), &[])
+    }
+
+    /// Sends a request, trying again a moment later if GitHub or the connection hiccups.
+    pub(crate) fn send(&self, method: &str, address: &str, key: Option<&str>, body: &[u8]) -> Result<Response> {
+        let bearer = key.map(|key| format!("Bearer {key}"));
         let headers: Vec<_> = bearer.iter().map(|value| ("Authorization", value.as_str())).collect();
+        let request = Request { method, address, headers: &headers, body };
         for delay in [1, 2] {
-            match self.http.get(address, &headers) {
+            match self.http.send(&request) {
                 Ok(response) if response.status < 500 => return check_rate_limit(response),
                 Ok(_) | Err(Error::Offline(_)) => std::thread::sleep(self.retry_delay * delay),
                 Err(error) => return Err(error),
             }
         }
-        check_rate_limit(self.http.get(address, &headers)?)
+        check_rate_limit(self.http.send(&request)?)
     }
 }
 
@@ -250,7 +293,7 @@ struct FoundRepo {
     size: u64,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
     let bytes = response.bytes()?;
     serde_json::from_slice(&bytes)
         .map_err(|_| Error::new("GitHub sent an answer that makes no sense. Try again later."))
@@ -495,6 +538,40 @@ mod tests {
         assert!(!http.sent_headers.lock().unwrap().iter().any(|(name, _)| name == "Authorization"));
         GitHub { token: Some("secret".into()), ..github(&http) }.list_images(&walls()).unwrap();
         assert!(http.sent_headers.lock().unwrap().contains(&("Authorization".into(), "Bearer secret".into())));
+    }
+
+    #[test]
+    fn a_key_is_used_for_reading_too_until_github_refuses_it() {
+        let http = FakeHttp::default();
+        http.repo("octo/walls", &[("a.png", &image(1, 2000))]);
+        let github = github(&http);
+        github.set_key(Some("key".into()));
+        let sent = || std::mem::take(&mut *http.sent_headers.lock().unwrap()).into_iter().map(|(_, value)| value);
+        github.list_images(&walls()).unwrap();
+        assert_eq!(sent().collect::<Vec<_>>(), ["Bearer key"], "because it is allowed more often");
+
+        // It has expired, but anyone can see this repository.
+        http.refuse_once(TREE);
+        http.replace_status(TREE, 401);
+        github.list_images(&walls()).unwrap();
+        assert_eq!((sent().count(), http.requests_containing(TREE)), (1, 3), "once with it, once without");
+        github.list_images(&walls()).unwrap();
+        assert_eq!((sent().count(), http.requests_containing(TREE)), (0, 4), "that is enough");
+        github.set_key(Some("new key".into()));
+        github.list_images(&walls()).unwrap();
+        assert_eq!(sent().collect::<Vec<_>>(), ["Bearer new key"]);
+    }
+
+    #[test]
+    fn the_token_of_the_environment_comes_first_for_reading_and_last_for_writing() {
+        let http = FakeHttp::default();
+        http.repo("octo/walls", &[("a.png", &image(1, 2000))]);
+        let github = GitHub { token: Some("token".into()), ..github(&http) };
+        assert_eq!(github.key().as_deref(), Some("token"));
+        github.set_key(Some("key".into()));
+        assert_eq!(github.key().as_deref(), Some("key"));
+        github.list_images(&walls()).unwrap();
+        assert_eq!(http.sent_headers.lock().unwrap()[0].1, "Bearer token", "it may open private repositories");
     }
 
     #[test]

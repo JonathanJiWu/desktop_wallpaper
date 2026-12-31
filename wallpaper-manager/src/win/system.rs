@@ -1,11 +1,12 @@
 use std::env;
 use std::ffi::c_void;
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{ptr, slice, thread};
 
 use windows::Win32::Foundation::{E_FAIL, FILETIME, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
+use windows::Win32::Security::Credentials::*;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -119,6 +120,14 @@ impl System for WinSystem {
         launch("")
     }
 
+    fn key(&self) -> Option<String> {
+        read_key(KEY_NAME)
+    }
+
+    fn set_key(&self, key: Option<&str>) -> Result<()> {
+        write_key(KEY_NAME, key)
+    }
+
     fn now(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
     }
@@ -143,6 +152,46 @@ impl System for WinSystem {
             format!("{} {clock}", text(&buffer, length))
         }
     }
+}
+
+/// What the key is called in the Credential Manager of Windows.
+const KEY_NAME: PCWSTR = w!("WallpaperManager:github.com");
+
+fn read_key(name: PCWSTR) -> Option<String> {
+    let mut credential = ptr::null_mut();
+    // SAFETY: if this works, the credential is ours until it is freed, and it knows its size.
+    unsafe {
+        CredReadW(name, CRED_TYPE_GENERIC, None, &mut credential).ok()?;
+        let CREDENTIALW { CredentialBlob: start, CredentialBlobSize: size, .. } = *credential;
+        let key = if start.is_null() { Vec::new() } else { slice::from_raw_parts(start, size as usize).to_vec() };
+        CredFree(credential.cast());
+        String::from_utf8(key).ok().filter(|key| !key.is_empty())
+    }
+}
+
+/// None deletes it.
+fn write_key(name: PCWSTR, key: Option<&str>) -> Result<()> {
+    let Some(key) = key else {
+        // SAFETY: plain call. It fails if there is none, which is just as well.
+        let _ = unsafe { CredDeleteW(name, CRED_TYPE_GENERIC, None) };
+        return Ok(());
+    };
+    let mut content = key.as_bytes().to_vec();
+    let mut user = HSTRING::from("GitHub").to_vec();
+    user.push(0);
+    let credential = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: PWSTR(name.0.cast_mut()),
+        CredentialBlobSize: content.len() as u32,
+        CredentialBlob: content.as_mut_ptr(),
+        // On this PC, for this user.
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        UserName: PWSTR(user.as_mut_ptr()),
+        ..Default::default()
+    };
+    // SAFETY: everything the credential points to outlives the call.
+    unsafe { CredWriteW(&credential, 0) }
+        .map_err(|error| Error::new(format!("Windows couldn't keep the key: {}", error.message())))
 }
 
 /// The monitors that are on. Windows also knows some that have been unplugged.
@@ -344,6 +393,20 @@ mod tests {
         }
         assert!(!starts_this_program(&entry(r#""C:\Elsewhere\WallpaperManager.exe" --tray"#)));
         assert!(!starts_this_program(&entry(&command.replace(" --tray", ""))));
+    }
+
+    #[test]
+    fn a_key_is_kept_and_deleted() {
+        const NAME: PCWSTR = w!("WallpaperManager:test");
+        write_key(NAME, None).unwrap();
+        assert_eq!(read_key(NAME), None);
+        for key in ["github_pat_11ABC_xyz", "another"] {
+            write_key(NAME, Some(key)).unwrap();
+            assert_eq!(read_key(NAME).as_deref(), Some(key));
+        }
+        write_key(NAME, None).unwrap();
+        assert_eq!(read_key(NAME), None);
+        write_key(NAME, None).unwrap();
     }
 
     #[test]

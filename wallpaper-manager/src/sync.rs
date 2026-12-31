@@ -486,6 +486,69 @@ pub fn scan(dir: &Path) -> Vec<LocalImage> {
     images
 }
 
+/// A file that is to become part of a collection without being downloaded by a refresh.
+pub struct Arrival {
+    /// Where it should go within the collection.
+    pub name: String,
+    pub content: Vec<u8>,
+}
+
+/// Puts files into a collection, except those it has already. Returns how many are new.
+pub fn put(dir: &Path, arrivals: &[Arrival]) -> Result<usize> {
+    fs::create_dir_all(dir).map_err(|error| files::cannot_save(dir, error))?;
+    let _lock = lock(dir)?;
+    delete_partial_downloads(dir);
+    let mut manifest = Manifest::load(dir)?;
+    let mut taken: HashSet<_> = manifest.images.values().map(|entry| entry.file.to_lowercase()).collect();
+    let mut count = 0;
+    let result = arrivals.iter().try_for_each(|Arrival { name, content }| {
+        let id = git_id(content);
+        if manifest.images.get(&id).is_some_and(|entry| Entry::of(dir, &entry.file).is_some()) {
+            return Ok(());
+        }
+        loop {
+            let path = unique_local_path(name, &id, &mut taken);
+            let (part, target) = (dir.join(part_name(0)), files::join(dir, &path));
+            if Entry::of(dir, &path).is_none() {
+                let save = || {
+                    let mut file = File::create(&part)?;
+                    file.write_all(content)?;
+                    file.sync_all()?;
+                    drop(file);
+                    fs::create_dir_all(target.parent().unwrap_or(dir))?;
+                    files::replace(&part, &target)
+                };
+                save().map_err(|error| files::cannot_save(&target, error))?;
+                count += 1;
+            } else if !has_content(&target, &id) {
+                // The user's own, so try another name.
+                continue;
+            }
+            manifest.images.extend(Entry::of(dir, &path).map(|entry| (id, entry)));
+            return Ok(());
+        }
+    });
+    // Also if something went wrong halfway.
+    manifest.save(dir)?;
+    result.map(|()| count)
+}
+
+/// The ids of the contents that are on record in a collection and really there.
+pub fn ids(dir: &Path) -> HashSet<String> {
+    let images = Manifest::load(dir).unwrap_or_default().images;
+    images.into_iter().filter(|(_, entry)| Entry::of(dir, &entry.file).is_some()).map(|(id, _)| id).collect()
+}
+
+/// Deletes the images with these contents, unless the user has edited them.
+pub fn discard(dir: &Path, ids: &HashSet<String>) -> Result<()> {
+    let _lock = lock(dir)?;
+    let mut manifest = Manifest::load(dir)?;
+    for id in ids {
+        manifest.discard(dir, id);
+    }
+    manifest.save(dir)
+}
+
 /// Deletes what was downloaded. Files that came from elsewhere or were edited stay. If one can't
 /// be deleted, everything that is left stays on record for another attempt.
 pub fn remove(dir: &Path) -> Result<()> {
@@ -644,6 +707,61 @@ mod tests {
 
     fn many(count: usize) -> Vec<(&'static str, Vec<u8>)> {
         (0..count).map(|n| (&*Box::leak(format!("{n:03}.png").into_boxed_str()), image(n, 2000))).collect()
+    }
+
+    /// Files to put into a collection, each with a name and a number that decides its content.
+    fn arrivals(files: &[(&str, usize)]) -> Vec<Arrival> {
+        files.iter().map(|(name, number)| Arrival { name: name.to_string(), content: image(*number, 2000) }).collect()
+    }
+
+    #[test]
+    fn single_files_can_be_put_into_a_collection() {
+        let fixture = Fixture::new();
+        let dir = fixture.dir.path();
+        assert_eq!(put(dir, &arrivals(&[("sky.png", 1), ("best/sea.png", 2)])).unwrap(), 2);
+        assert_eq!(fixture.images(), ["best/sea.png", "sky.png"]);
+        assert_eq!(ids(dir), HashSet::from([sha(&image(1, 2000)), sha(&image(2, 2000))]));
+        // Once more, one of them with another name, and something new that is called the same.
+        assert_eq!(put(dir, &arrivals(&[("other.png", 1), ("Sky.png", 3)])).unwrap(), 1);
+        let name = format!("Sky-{}.png", &sha(&image(3, 2000))[..8]);
+        assert_eq!(fixture.images(), ["best/sea.png".into(), name.clone(), "sky.png".into()]);
+        assert_eq!(fixture.read(&name), image(3, 2000));
+        remove(dir).unwrap();
+        assert_eq!(fixture.images(), Vec::<String>::new(), "they count as downloaded");
+    }
+
+    #[test]
+    fn files_of_the_user_are_neither_replaced_nor_doubled_by_single_files() {
+        let fixture = Fixture::new();
+        let dir = fixture.dir.path();
+        std::fs::write(dir.join("mine.png"), image(7, 2000)).unwrap();
+        std::fs::write(dir.join("same.png"), image(8, 2000)).unwrap();
+        assert_eq!(put(dir, &arrivals(&[("mine.png", 1), ("same.png", 8)])).unwrap(), 1);
+        assert_eq!(fixture.read("mine.png"), image(7, 2000));
+        let name = format!("mine-{}.png", &sha(&image(1, 2000))[..8]);
+        assert_eq!(fixture.images(), [name, "mine.png".into(), "same.png".into()]);
+    }
+
+    #[test]
+    fn a_refresh_keeps_single_files_that_the_repository_has_by_now() {
+        let fixture = Fixture::new();
+        fixture.publish(&[("walls/a.png", image(1, 2000))]);
+        fixture.sync().unwrap();
+        put(fixture.dir.path(), &arrivals(&[("walls/b.png", 2)])).unwrap();
+        fixture.publish(&[("walls/a.png", image(1, 2000)), ("walls/b.png", image(2, 2000))]);
+        assert_eq!(fixture.sync().unwrap(), Report { total: 2, ..Report::default() });
+        assert_eq!(fixture.downloads(), 0);
+        assert_eq!(fixture.images(), ["walls/a.png", "walls/b.png"]);
+    }
+
+    #[test]
+    fn images_can_be_taken_out_again_by_their_content() {
+        let fixture = Fixture::new();
+        let dir = fixture.dir.path();
+        put(dir, &arrivals(&[("a.png", 1), ("b.png", 2), ("c.png", 3)])).unwrap();
+        std::fs::write(dir.join("b.png"), image(9, 2500)).unwrap();
+        discard(dir, &[1, 2].map(|number| sha(&image(number, 2000))).into()).unwrap();
+        assert_eq!(fixture.images(), ["b.png", "c.png"], "the user has edited b.png");
     }
 
     #[test]

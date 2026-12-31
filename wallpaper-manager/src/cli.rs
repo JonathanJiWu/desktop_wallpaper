@@ -328,7 +328,7 @@ fn list(app: &App, json: bool, out: &mut dyn Write) -> Result<(), Failure> {
             json!({
                 "number": number,
                 "name": collection.name(),
-                "link": collection.source.url(),
+                "link": collection.source.as_ref().map(Source::url),
                 "enabled": collection.enabled,
                 "wallpapers": count,
                 "available": collection.total,

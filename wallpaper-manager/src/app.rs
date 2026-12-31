@@ -27,6 +27,9 @@ pub trait System: Sync {
     fn starts_with_windows(&self) -> bool;
     fn set_starts_with_windows(&self, on: bool) -> Result<()>;
     fn open_window(&self) -> Result<()>;
+    /// The key for the user's repository, which is kept where Windows keeps passwords.
+    fn key(&self) -> Option<String>;
+    fn set_key(&self, key: Option<&str>) -> Result<()>;
     /// Seconds since 1970.
     fn now(&self) -> u64;
     /// A time of day the way the user writes it.
@@ -41,7 +44,7 @@ pub struct App<'a> {
     pub default_folder: PathBuf,
 }
 
-type OnEvent<'a> = &'a (dyn Fn(Event) + Sync);
+pub(crate) type OnEvent<'a> = &'a (dyn Fn(Event) + Sync);
 
 impl App<'_> {
     /// For showing them. What changes something must not go on without the real settings and uses
@@ -117,25 +120,31 @@ impl App<'_> {
         }
         let mut collection = self.store.update(|settings, _| {
             check_new(settings)?;
-            let dir = new_dir(&source, &settings.collections);
-            let collection = Collection { source: source.clone(), dir, enabled: true, total: 0 };
+            let dir = new_dir(&source.name(), &settings.collections);
+            let collection = Collection { source: Some(source.clone()), dir, enabled: true, total: 0 };
             settings.collections.push(collection.clone());
             Ok(collection)
         })?;
         self.system.announce();
-        let report = self.sync(&collection, listing, on_event, cancel)?;
+        let report = self.sync(&collection, &source, listing, on_event, cancel)?;
         collection.total = report.total;
         Ok((collection, report))
     }
 
     /// Downloads what is new or missing and deletes what the repository no longer has.
     pub fn refresh(&self, collection: &Collection, on_event: OnEvent, cancel: &AtomicBool) -> Result<Report> {
-        self.sync(collection, self.github.list_images(&collection.source)?, on_event, cancel)
+        let Some(source) = &collection.source else {
+            // Nobody but the user adds or removes anything here.
+            let total = self.images(&self.store.load()?.0, collection).len();
+            return Ok(Report { total, ..Report::default() });
+        };
+        self.sync(collection, source, self.github.list_images(source)?, on_event, cancel)
     }
 
     fn sync(
         &self,
         collection: &Collection,
+        source: &Source,
         listing: Listing,
         on_event: OnEvent,
         cancel: &AtomicBool,
@@ -155,7 +164,7 @@ impl App<'_> {
         };
         let report = Job {
             github: &self.github,
-            source: &collection.source,
+            source,
             dir: &self.folder(&settings).join(&collection.dir),
             limit: settings.limit_mb.map(|megabytes| u64::from(megabytes) << 20),
             on_event: &|event| {
@@ -167,6 +176,7 @@ impl App<'_> {
             cancel,
         }
         .run(listing)?;
+        self.leave_no_doubles(collection, source);
         if waiting.load(Ordering::Relaxed) {
             self.fill_gaps();
         }
@@ -195,7 +205,11 @@ impl App<'_> {
         self.change_collection(collection, |collection| collection.enabled = on)
     }
 
-    fn change_collection(&self, collection: &Collection, change: impl FnOnce(&mut Collection)) -> Result<()> {
+    pub(crate) fn change_collection(
+        &self,
+        collection: &Collection,
+        change: impl FnOnce(&mut Collection),
+    ) -> Result<()> {
         self.change_settings(|settings| {
             // It may have been removed in the meantime.
             if let Some(found) = settings.collections.iter_mut().find(|other| other.dir == collection.dir) {
@@ -204,7 +218,7 @@ impl App<'_> {
         })
     }
 
-    fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
+    pub(crate) fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
         self.store.update(|settings, _| {
             change(settings);
             Ok(())
@@ -375,8 +389,8 @@ const LONGEST_REST: u64 = 10 * 60;
 const SHORTEST_REST: u64 = 60;
 
 /// A folder name for a new collection that no other collection uses.
-fn new_dir(source: &Source, collections: &[Collection]) -> String {
-    let name: String = source.name().replace('/', "__").chars().take(50).collect();
+pub(crate) fn new_dir(name: &str, collections: &[Collection]) -> String {
+    let name: String = name.replace('/', "__").chars().take(50).collect();
     let name = safe_component(&name);
     let mut dir = name.clone();
     let mut number = 2;
